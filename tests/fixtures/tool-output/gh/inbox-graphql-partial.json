@@ -5,14 +5,14 @@
       "nodes": [
         {
           "number": 51,
-          "title": "Bump the parser version",
-          "url": "https://github.com/example-org/widget-tools/pull/51",
+          "title": "Consectetur adipiscing elit",
+          "url": "https://github.com/example-org/lorem-ipsum/pull/51",
           "updatedAt": "2026-12-09T06:21:52Z",
           "isDraft": false,
           "reviewDecision": "APPROVED",
           "repository": {
-            "name": "widget-tools",
-            "nameWithOwner": "example-org/widget-tools"
+            "name": "lorem-ipsum",
+            "nameWithOwner": "example-org/lorem-ipsum"
           },
           "author": {
             "login": "carol-example"
@@ -42,12 +42,12 @@
       "nodes": [
         {
           "number": 60,
-          "title": "Retry budget is not configurable",
-          "url": "https://github.com/example-org/widget-tools/issues/60",
+          "title": "Magna aliqua ut enim",
+          "url": "https://github.com/example-org/lorem-ipsum/issues/60",
           "updatedAt": "2026-12-07T18:45:10Z",
           "repository": {
-            "name": "widget-tools",
-            "nameWithOwner": "example-org/widget-tools"
+            "name": "lorem-ipsum",
+            "nameWithOwner": "example-org/lorem-ipsum"
           },
           "author": null
         }

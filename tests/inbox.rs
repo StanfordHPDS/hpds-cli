@@ -224,7 +224,7 @@ fn the_default_org_is_searched_in_one_graphql_request() {
     assert!(stdout.contains("Assigned PRs (1)\n"), "{stdout}");
     assert!(stdout.contains("Assigned issues (2)\n"), "{stdout}");
     assert!(
-        stdout.contains("  widget-tools#51 Bump the parser version\n"),
+        stdout.contains("  lorem-ipsum#51 Consectetur adipiscing elit\n"),
         "{stdout}"
     );
     assert_eq!(stderr_of(&assert), "");
@@ -272,7 +272,7 @@ fn the_all_flag_searches_all_of_github() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("  example-org/widget-tools#51 Bump the parser version\n"),
+        stdout.contains("  example-org/lorem-ipsum#51 Consectetur adipiscing elit\n"),
         "{stdout}"
     );
 }
@@ -376,7 +376,7 @@ fn json_output_follows_the_schema() {
 
     let newest = &reviews[0];
     assert_eq!(newest["number"], 51);
-    assert_eq!(newest["repo"], "example-org/widget-tools");
+    assert_eq!(newest["repo"], "example-org/lorem-ipsum");
     assert_eq!(newest["review_decision"], "APPROVED");
     assert_eq!(newest["direct"], true);
     let team_only = &reviews[2];
@@ -384,7 +384,7 @@ fn json_output_follows_the_schema() {
     assert_eq!(team_only["direct"], false);
     assert_eq!(
         team_only["teams"],
-        serde_json::json!(["methods-core", "data-science"])
+        serde_json::json!(["ipsum-team", "lorem-team"])
     );
     assert_eq!(prs[0]["review_decision"], "REVIEW_REQUIRED");
     assert_eq!(issues[0]["number"], 60);
@@ -432,8 +432,8 @@ fn markdown_output_is_a_linked_report() {
     );
     assert!(
         stdout.contains(
-            "- [widget-tools#51](https://github.com/example-org/widget-tools/pull/51) \
-             Bump the parser version (by @carol-example"
+            "- [lorem-ipsum#51](https://github.com/example-org/lorem-ipsum/pull/51) \
+             Consectetur adipiscing elit (by @carol-example"
         ),
         "{stdout}"
     );
@@ -449,7 +449,7 @@ fn piped_and_no_color_output_has_no_escape_bytes_and_shows_urls() {
         let stdout = stdout_of(&assert);
         assert!(!stdout.contains('\x1b'), "{args:?}: {stdout:?}");
         assert!(
-            stdout.contains("    https://github.com/example-org/widget-tools/pull/51\n"),
+            stdout.contains("    https://github.com/example-org/lorem-ipsum/pull/51\n"),
             "{args:?}: {stdout}"
         );
         assert!(!stderr_of(&assert).contains('\x1b'), "{args:?}");
@@ -532,7 +532,7 @@ fn errors_alongside_data_render_the_data_and_warn() {
     let stdout = stdout_of(&assert);
     assert!(stdout.contains("Review requests (1)\n"), "{stdout}");
     assert!(
-        stdout.contains("  example-org/widget-tools#51 Bump the parser version\n"),
+        stdout.contains("  example-org/lorem-ipsum#51 Consectetur adipiscing elit\n"),
         "{stdout}"
     );
     assert!(stdout.contains("Assigned PRs (0)\n"), "{stdout}");

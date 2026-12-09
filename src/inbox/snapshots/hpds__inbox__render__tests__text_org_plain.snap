@@ -5,25 +5,25 @@ expression: "render_text(&org_inbox(), NOW, false)"
 example-org: waiting on @alice-example
 
 Review requests (3)
-  widget-tools#51 Bump the parser version
+  lorem-ipsum#51 Consectetur adipiscing elit
     by @carol-example · updated today · approved
-    https://github.com/example-org/widget-tools/pull/51
-  widget-tools#42 Add a retry budget to the fetcher
+    https://github.com/example-org/lorem-ipsum/pull/51
+  lorem-ipsum#42 Lorem ipsum dolor sit amet
     by @bob-example · updated 1 day ago
-    https://github.com/example-org/widget-tools/pull/42
-  survey-pipeline#7 Document the weighting step
-    by @ghost · updated 19 days ago · draft · changes requested · via team methods-core, data-science
-    https://github.com/example-org/survey-pipeline/pull/7
+    https://github.com/example-org/lorem-ipsum/pull/42
+  dolor-sit#7 Sed do eiusmod tempor
+    by @ghost · updated 19 days ago · draft · changes requested · via team ipsum-team, lorem-team
+    https://github.com/example-org/dolor-sit/pull/7
 
 Assigned PRs (1)
-  notes-site#3 Fix broken links on the about page
+  amet-elit#3 Incididunt ut labore et dolore
     by @alice-example · updated 8 days ago
-    https://github.com/example-org/notes-site/pull/3
+    https://github.com/example-org/amet-elit/pull/3
 
 Assigned issues (2)
-  widget-tools#60 Retry budget is not configurable
+  lorem-ipsum#60 Magna aliqua ut enim
     updated 1 day ago
-    https://github.com/example-org/widget-tools/issues/60
-  survey-pipeline#12 Weights drift after the refresh
+    https://github.com/example-org/lorem-ipsum/issues/60
+  dolor-sit#12 Quis nostrud exercitation
     updated 69 days ago
-    https://github.com/example-org/survey-pipeline/issues/12
+    https://github.com/example-org/dolor-sit/issues/12

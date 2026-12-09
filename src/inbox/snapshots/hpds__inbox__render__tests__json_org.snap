@@ -10,9 +10,9 @@ expression: "render_json(&org_inbox()).expect(\"render json\")"
   "review_requests": [
     {
       "number": 51,
-      "title": "Bump the parser version",
-      "url": "https://github.com/example-org/widget-tools/pull/51",
-      "repo": "example-org/widget-tools",
+      "title": "Consectetur adipiscing elit",
+      "url": "https://github.com/example-org/lorem-ipsum/pull/51",
+      "repo": "example-org/lorem-ipsum",
       "author": "carol-example",
       "updated_at": "2026-12-09T06:21:52Z",
       "is_draft": false,
@@ -22,40 +22,40 @@ expression: "render_json(&org_inbox()).expect(\"render json\")"
     },
     {
       "number": 42,
-      "title": "Add a retry budget to the fetcher",
-      "url": "https://github.com/example-org/widget-tools/pull/42",
-      "repo": "example-org/widget-tools",
+      "title": "Lorem ipsum dolor sit amet",
+      "url": "https://github.com/example-org/lorem-ipsum/pull/42",
+      "repo": "example-org/lorem-ipsum",
       "author": "bob-example",
       "updated_at": "2026-12-08T09:30:00Z",
       "is_draft": false,
       "review_decision": null,
       "direct": true,
       "teams": [
-        "data-science"
+        "lorem-team"
       ]
     },
     {
       "number": 7,
-      "title": "Document the weighting step",
-      "url": "https://github.com/example-org/survey-pipeline/pull/7",
-      "repo": "example-org/survey-pipeline",
+      "title": "Sed do eiusmod tempor",
+      "url": "https://github.com/example-org/dolor-sit/pull/7",
+      "repo": "example-org/dolor-sit",
       "author": "ghost",
       "updated_at": "2026-11-20T09:00:00Z",
       "is_draft": true,
       "review_decision": "CHANGES_REQUESTED",
       "direct": false,
       "teams": [
-        "methods-core",
-        "data-science"
+        "ipsum-team",
+        "lorem-team"
       ]
     }
   ],
   "assigned_prs": [
     {
       "number": 3,
-      "title": "Fix broken links on the about page",
-      "url": "https://github.com/example-org/notes-site/pull/3",
-      "repo": "example-org/notes-site",
+      "title": "Incididunt ut labore et dolore",
+      "url": "https://github.com/example-org/amet-elit/pull/3",
+      "repo": "example-org/amet-elit",
       "author": "alice-example",
       "updated_at": "2026-12-01T12:00:00Z",
       "is_draft": false,
@@ -65,17 +65,17 @@ expression: "render_json(&org_inbox()).expect(\"render json\")"
   "assigned_issues": [
     {
       "number": 60,
-      "title": "Retry budget is not configurable",
-      "url": "https://github.com/example-org/widget-tools/issues/60",
-      "repo": "example-org/widget-tools",
+      "title": "Magna aliqua ut enim",
+      "url": "https://github.com/example-org/lorem-ipsum/issues/60",
+      "repo": "example-org/lorem-ipsum",
       "author": "ghost",
       "updated_at": "2026-12-07T18:45:10Z"
     },
     {
       "number": 12,
-      "title": "Weights drift after the refresh",
-      "url": "https://github.com/example-org/survey-pipeline/issues/12",
-      "repo": "example-org/survey-pipeline",
+      "title": "Quis nostrud exercitation",
+      "url": "https://github.com/example-org/dolor-sit/issues/12",
+      "repo": "example-org/dolor-sit",
       "author": "erin-example",
       "updated_at": "2026-10-01T08:15:00Z"
     }

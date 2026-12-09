@@ -263,16 +263,16 @@ $ hpds inbox
 StanfordHPDS: waiting on @alice-example
 
 Review requests (2)
-  widget-tools#51 Bump the parser version
+  lorem-ipsum#51 Consectetur adipiscing elit
     by @carol-example · updated today · approved
-  survey-pipeline#7 Document the weighting step
-    by @bob-example · updated 19 days ago · draft · via team methods-core
+  dolor-sit#7 Sed do eiusmod tempor
+    by @bob-example · updated 19 days ago · draft · via team ipsum-team
 
 Assigned PRs (0)
   none
 
 Assigned issues (1)
-  widget-tools#60 Retry budget is not configurable
+  lorem-ipsum#60 Magna aliqua ut enim
     updated 1 day ago
 ```
 

@@ -441,8 +441,8 @@ mod tests {
             text.starts_with("GitHub: waiting on @alice-example\n"),
             "{text}"
         );
-        assert!(text.contains("  example-org/widget-tools#51 "), "{text}");
-        assert!(!text.contains("  widget-tools#51 "), "{text}");
+        assert!(text.contains("  example-org/lorem-ipsum#51 "), "{text}");
+        assert!(!text.contains("  lorem-ipsum#51 "), "{text}");
     }
 
     #[test]
@@ -463,7 +463,7 @@ mod tests {
         let text = render_text(&org_inbox(), NOW, true);
         assert!(
             text.contains(
-                "\x1b]8;;https://github.com/example-org/widget-tools/pull/51\x1b\\widget-tools#51\x1b]8;;\x1b\\"
+                "\x1b]8;;https://github.com/example-org/lorem-ipsum/pull/51\x1b\\lorem-ipsum#51\x1b]8;;\x1b\\"
             ),
             "{text:?}"
         );
@@ -472,7 +472,7 @@ mod tests {
         assert!(text.contains("\x1b[1m\x1b[35mReview requests"), "{text:?}");
         // With hyperlinks, the bare URL line is left out.
         assert!(
-            !text.contains("    https://github.com/example-org/widget-tools/pull/51"),
+            !text.contains("    https://github.com/example-org/lorem-ipsum/pull/51"),
             "{text:?}"
         );
     }
@@ -502,7 +502,7 @@ mod tests {
         let text = render_text(&org_inbox(), NOW, false);
         assert!(
             text.contains(
-                "    by @ghost · updated 19 days ago · draft · changes requested · via team methods-core, data-science"
+                "    by @ghost · updated 19 days ago · draft · changes requested · via team ipsum-team, lorem-team"
             ),
             "{text}"
         );
@@ -521,9 +521,7 @@ mod tests {
     fn issues_leave_out_the_author() {
         let text = render_text(&org_inbox(), NOW, false);
         assert!(
-            text.contains(
-                "  widget-tools#60 Retry budget is not configurable\n    updated 1 day ago\n"
-            ),
+            text.contains("  lorem-ipsum#60 Magna aliqua ut enim\n    updated 1 day ago\n"),
             "{text}"
         );
     }
@@ -713,7 +711,7 @@ mod tests {
         );
         assert!(
             markdown.contains(
-                "- [example-org/widget-tools#51](https://github.com/example-org/widget-tools/pull/51) "
+                "- [example-org/lorem-ipsum#51](https://github.com/example-org/lorem-ipsum/pull/51) "
             ),
             "{markdown}"
         );
@@ -813,7 +811,7 @@ mod tests {
         assert_eq!(value["user"], "alice-example");
         assert_eq!(
             value["review_requests"][0]["repo"],
-            "example-org/widget-tools"
+            "example-org/lorem-ipsum"
         );
     }
 

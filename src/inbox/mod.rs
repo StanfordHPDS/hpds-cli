@@ -144,9 +144,9 @@ pub fn search_queries(login: &str, scope: &Scope) -> SearchQueries {
 /// A repository as GitHub names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Repo {
-    /// The short name, such as `widget-tools`.
+    /// The short name, such as `lorem-ipsum`.
     pub name: String,
-    /// The `owner/name` form, such as `example-org/widget-tools`.
+    /// The `owner/name` form, such as `example-org/lorem-ipsum`.
     pub name_with_owner: String,
 }
 
@@ -824,11 +824,11 @@ mod tests {
             pr.item,
             Item {
                 number: 3,
-                title: "Fix broken links on the about page".to_string(),
-                url: "https://github.com/example-org/notes-site/pull/3".to_string(),
+                title: "Incididunt ut labore et dolore".to_string(),
+                url: "https://github.com/example-org/amet-elit/pull/3".to_string(),
                 repo: Repo {
-                    name: "notes-site".to_string(),
-                    name_with_owner: "example-org/notes-site".to_string(),
+                    name: "amet-elit".to_string(),
+                    name_with_owner: "example-org/amet-elit".to_string(),
                 },
                 author: "alice-example".to_string(),
                 updated_at: "2026-12-01T12:00:00Z".to_string(),
@@ -854,7 +854,7 @@ mod tests {
         let team_only = &inbox.review_requests[2];
         assert_eq!(team_only.pr.item.number, 7);
         assert!(!team_only.direct);
-        assert_eq!(team_only.teams, ["methods-core", "data-science"]);
+        assert_eq!(team_only.teams, ["ipsum-team", "lorem-team"]);
         assert!(team_only.pr.is_draft);
         assert_eq!(
             team_only.pr.review_decision.as_deref(),
@@ -868,7 +868,7 @@ mod tests {
         let both = &inbox.review_requests[1];
         assert_eq!(both.pr.item.number, 42);
         assert!(both.direct);
-        assert_eq!(both.teams, ["data-science"]);
+        assert_eq!(both.teams, ["lorem-team"]);
 
         let named = &inbox.review_requests[0];
         assert_eq!(named.pr.item.number, 51);
