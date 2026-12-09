@@ -40,6 +40,7 @@ help_snapshot!(help_repo_create, "repo", "create");
 help_snapshot!(help_audit, "audit");
 help_snapshot!(help_audit_all, "audit", "all");
 help_snapshot!(help_audit_report_github, "audit", "report-github");
+help_snapshot!(help_inbox, "inbox");
 help_snapshot!(help_config, "config");
 help_snapshot!(help_completions, "completions");
 help_snapshot!(help_version, "version");

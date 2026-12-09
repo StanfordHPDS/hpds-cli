@@ -5,6 +5,7 @@ mod audit_all;
 mod completions;
 mod config;
 mod git;
+mod inbox;
 mod init;
 mod install;
 mod project;
@@ -109,6 +110,16 @@ pub enum Command {
     /// `create` makes a GitHub repo for the current project following the
     /// lab-manual flow.
     Repo(repo::RepoArgs),
+    /// List open GitHub work waiting on you: review requests, assigned PRs, assigned issues
+    ///
+    /// Searches one GitHub organization (--org), or all of GitHub with
+    /// --all, for open pull requests requesting your review (by name or
+    /// through a team), open pull requests assigned to you, and open issues
+    /// assigned to you. The searches travel in one request through `gh`,
+    /// which must be authenticated. Each section lists the most recently
+    /// updated work first. --format markdown prints a linked report;
+    /// --format json prints a stable schema for scripts.
+    Inbox(inbox::InboxArgs),
     /// Audit the current repo (or the whole org) against lab standards
     ///
     /// With no subcommand, audits the current repo and exits 1 on any
@@ -186,6 +197,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Setup(args) => setup::run(args, &global),
         Command::Git(args) => git::run(args),
         Command::Repo(args) => repo::run(args, &global),
+        Command::Inbox(args) => inbox::run(args),
         Command::Audit(args) => audit::run(args, &global),
         Command::Config(args) => config::run(args, &global),
         Command::Completions(args) => completions::run(args),

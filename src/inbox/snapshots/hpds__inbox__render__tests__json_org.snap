@@ -1,0 +1,83 @@
+---
+source: src/inbox/render.rs
+expression: "render_json(&org_inbox()).expect(\"render json\")"
+---
+{
+  "user": "alice-example",
+  "org": "example-org",
+  "truncated": false,
+  "warnings": [],
+  "review_requests": [
+    {
+      "number": 51,
+      "title": "Consectetur adipiscing elit",
+      "url": "https://github.com/example-org/lorem-ipsum/pull/51",
+      "repo": "example-org/lorem-ipsum",
+      "author": "carol-example",
+      "updated_at": "2026-12-09T06:21:52Z",
+      "is_draft": false,
+      "review_decision": "APPROVED",
+      "direct": true,
+      "teams": []
+    },
+    {
+      "number": 42,
+      "title": "Lorem ipsum dolor sit amet",
+      "url": "https://github.com/example-org/lorem-ipsum/pull/42",
+      "repo": "example-org/lorem-ipsum",
+      "author": "bob-example",
+      "updated_at": "2026-12-08T09:30:00Z",
+      "is_draft": false,
+      "review_decision": null,
+      "direct": true,
+      "teams": [
+        "lorem-team"
+      ]
+    },
+    {
+      "number": 7,
+      "title": "Sed do eiusmod tempor",
+      "url": "https://github.com/example-org/dolor-sit/pull/7",
+      "repo": "example-org/dolor-sit",
+      "author": "ghost",
+      "updated_at": "2026-11-20T09:00:00Z",
+      "is_draft": true,
+      "review_decision": "CHANGES_REQUESTED",
+      "direct": false,
+      "teams": [
+        "ipsum-team",
+        "lorem-team"
+      ]
+    }
+  ],
+  "assigned_prs": [
+    {
+      "number": 3,
+      "title": "Incididunt ut labore et dolore",
+      "url": "https://github.com/example-org/amet-elit/pull/3",
+      "repo": "example-org/amet-elit",
+      "author": "alice-example",
+      "updated_at": "2026-12-01T12:00:00Z",
+      "is_draft": false,
+      "review_decision": "REVIEW_REQUIRED"
+    }
+  ],
+  "assigned_issues": [
+    {
+      "number": 60,
+      "title": "Magna aliqua ut enim",
+      "url": "https://github.com/example-org/lorem-ipsum/issues/60",
+      "repo": "example-org/lorem-ipsum",
+      "author": "ghost",
+      "updated_at": "2026-12-07T18:45:10Z"
+    },
+    {
+      "number": 12,
+      "title": "Quis nostrud exercitation",
+      "url": "https://github.com/example-org/dolor-sit/issues/12",
+      "repo": "example-org/dolor-sit",
+      "author": "erin-example",
+      "updated_at": "2026-10-01T08:15:00Z"
+    }
+  ]
+}

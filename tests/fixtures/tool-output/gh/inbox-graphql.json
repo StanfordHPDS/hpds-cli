@@ -1,0 +1,155 @@
+{
+  "data": {
+    "repositoryOwner": {
+      "login": "example-org"
+    },
+    "reviews": {
+      "issueCount": 3,
+      "nodes": [
+        {
+          "number": 7,
+          "title": "Sed do eiusmod tempor",
+          "url": "https://github.com/example-org/dolor-sit/pull/7",
+          "updatedAt": "2026-11-20T09:00:00Z",
+          "isDraft": true,
+          "reviewDecision": "CHANGES_REQUESTED",
+          "repository": {
+            "name": "dolor-sit",
+            "nameWithOwner": "example-org/dolor-sit"
+          },
+          "author": null,
+          "reviewRequests": {
+            "nodes": [
+              {
+                "requestedReviewer": {
+                  "__typename": "Team",
+                  "slug": "ipsum-team"
+                }
+              },
+              {
+                "requestedReviewer": {
+                  "__typename": "Team",
+                  "slug": "lorem-team"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "number": 51,
+          "title": "Consectetur adipiscing elit",
+          "url": "https://github.com/example-org/lorem-ipsum/pull/51",
+          "updatedAt": "2026-12-09T06:21:52Z",
+          "isDraft": false,
+          "reviewDecision": "APPROVED",
+          "repository": {
+            "name": "lorem-ipsum",
+            "nameWithOwner": "example-org/lorem-ipsum"
+          },
+          "author": {
+            "login": "carol-example"
+          },
+          "reviewRequests": {
+            "nodes": [
+              {
+                "requestedReviewer": {
+                  "__typename": "User",
+                  "login": "alice-example"
+                }
+              },
+              {
+                "requestedReviewer": {
+                  "__typename": "User",
+                  "login": "dave-example"
+                }
+              }
+            ]
+          }
+        },
+        {
+          "number": 42,
+          "title": "Lorem ipsum dolor sit amet",
+          "url": "https://github.com/example-org/lorem-ipsum/pull/42",
+          "updatedAt": "2026-12-08T09:30:00Z",
+          "isDraft": false,
+          "reviewDecision": null,
+          "repository": {
+            "name": "lorem-ipsum",
+            "nameWithOwner": "example-org/lorem-ipsum"
+          },
+          "author": {
+            "login": "bob-example"
+          },
+          "reviewRequests": {
+            "nodes": [
+              {
+                "requestedReviewer": {
+                  "__typename": "User",
+                  "login": "alice-example"
+                }
+              },
+              {
+                "requestedReviewer": {
+                  "__typename": "Team",
+                  "slug": "lorem-team"
+                }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "prs": {
+      "issueCount": 1,
+      "nodes": [
+        {
+          "number": 3,
+          "title": "Incididunt ut labore et dolore",
+          "url": "https://github.com/example-org/amet-elit/pull/3",
+          "updatedAt": "2026-12-01T12:00:00Z",
+          "isDraft": false,
+          "reviewDecision": "REVIEW_REQUIRED",
+          "repository": {
+            "name": "amet-elit",
+            "nameWithOwner": "example-org/amet-elit"
+          },
+          "author": {
+            "login": "alice-example"
+          },
+          "reviewRequests": {
+            "nodes": []
+          }
+        }
+      ]
+    },
+    "issues": {
+      "issueCount": 2,
+      "nodes": [
+        {
+          "number": 12,
+          "title": "Quis nostrud exercitation",
+          "url": "https://github.com/example-org/dolor-sit/issues/12",
+          "updatedAt": "2026-10-01T08:15:00Z",
+          "repository": {
+            "name": "dolor-sit",
+            "nameWithOwner": "example-org/dolor-sit"
+          },
+          "author": {
+            "login": "erin-example"
+          }
+        },
+        {
+          "number": 60,
+          "title": "Magna aliqua ut enim",
+          "url": "https://github.com/example-org/lorem-ipsum/issues/60",
+          "updatedAt": "2026-12-07T18:45:10Z",
+          "repository": {
+            "name": "lorem-ipsum",
+            "nameWithOwner": "example-org/lorem-ipsum"
+          },
+          "author": null
+        }
+      ]
+    }
+  }
+}

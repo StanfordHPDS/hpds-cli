@@ -1,0 +1,20 @@
+---
+source: src/inbox/render.rs
+expression: "render_markdown(&org_inbox(), NOW)"
+---
+# example-org dashboard for @alice-example
+
+## Review requests (3)
+
+- [lorem-ipsum#51](https://github.com/example-org/lorem-ipsum/pull/51) Consectetur adipiscing elit (by @carol-example · updated today · approved)
+- [lorem-ipsum#42](https://github.com/example-org/lorem-ipsum/pull/42) Lorem ipsum dolor sit amet (by @bob-example · updated 1 day ago)
+- [dolor-sit#7](https://github.com/example-org/dolor-sit/pull/7) Sed do eiusmod tempor (by @ghost · updated 19 days ago · draft · changes requested · via team ipsum-team, lorem-team)
+
+## Assigned PRs (1)
+
+- [amet-elit#3](https://github.com/example-org/amet-elit/pull/3) Incididunt ut labore et dolore (by @alice-example · updated 8 days ago)
+
+## Assigned issues (2)
+
+- [lorem-ipsum#60](https://github.com/example-org/lorem-ipsum/issues/60) Magna aliqua ut enim (updated 1 day ago)
+- [dolor-sit#12](https://github.com/example-org/dolor-sit/issues/12) Quis nostrud exercitation (updated 69 days ago)

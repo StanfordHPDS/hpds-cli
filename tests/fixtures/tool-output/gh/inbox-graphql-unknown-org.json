@@ -1,0 +1,17 @@
+{
+  "data": {
+    "repositoryOwner": null,
+    "reviews": {
+      "issueCount": 0,
+      "nodes": []
+    },
+    "prs": {
+      "issueCount": 0,
+      "nodes": []
+    },
+    "issues": {
+      "issueCount": 0,
+      "nodes": []
+    }
+  }
+}
