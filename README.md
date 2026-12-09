@@ -285,6 +285,10 @@ $ hpds inbox --all
 $ hpds inbox --format json
 ```
 
+When GitHub returns only part of the results, for example because an organization requires single sign-on for your token, `hpds inbox` lists what came back and warns on stderr.
+The markdown report then ends with a note, and the JSON document lists GitHub's messages in its `warnings` array, which is empty when the results are complete.
+A name given to `--org` that matches no organization or user on GitHub is an error, not an empty list.
+
 ## Documentation
 
 - [docs/audit-bot.md](docs/audit-bot.md): how the audit bot files issues and comments on pull requests.

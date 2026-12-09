@@ -1,11 +1,12 @@
-//! `hpds inbox`: command layer for the inbox -- check gh, resolve the
-//! signed-in login, send the single GraphQL request, and print the
+//! `hpds inbox`: the command layer for the inbox. It checks gh, resolves
+//! the signed-in login, sends the single GraphQL request, and prints the
 //! listing, markdown report, or JSON.
 
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
+use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, ValueEnum};
 
 use crate::gitx::{self, GhAuth, repo::DEFAULT_ORG};
@@ -15,7 +16,13 @@ use crate::ui::{self, HintExt};
 #[derive(Debug, Args)]
 pub struct InboxArgs {
     /// GitHub organization to search
-    #[arg(long, value_name = "ORG", default_value = DEFAULT_ORG, conflicts_with = "all")]
+    #[arg(
+        long,
+        value_name = "ORG",
+        default_value = DEFAULT_ORG,
+        conflicts_with = "all",
+        value_parser = NonEmptyStringValueParser::new()
+    )]
     org: String,
 
     /// Search all of GitHub instead of one organization
@@ -46,6 +53,8 @@ pub fn run(args: InboxArgs) -> anyhow::Result<()> {
     };
 
     let inbox = fetch(&login, scope)?;
+    // Every format warns on stderr; the markdown and JSON views also carry
+    // the warnings themselves, for a reader who sees only stdout.
     for warning in &inbox.warnings {
         ui::warn(&format!(
             "GitHub left some results out of the inbox: {warning}"
@@ -90,19 +99,38 @@ fn ensure_gh_ready() -> anyhow::Result<()> {
 /// `gh api graphql` exits non-zero whenever the response carries GraphQL
 /// errors, even when it carries data too, so a failed exit whose output
 /// still parses with GitHub's errors attached is a partial result, not a
-/// failure.
+/// failure. Its warnings then also carry what only gh said on stderr,
+/// such as the URL that authorizes a token for single sign-on.
 fn fetch(login: &str, scope: Scope) -> anyhow::Result<Inbox> {
     let queries = inbox::search_queries(login, &scope);
+    let searches_an_org = matches!(scope, Scope::Org(_));
     let out = Command::new(gitx::gh_program())
         .args(queries.gh_args())
         .output()
         .context("could not run `gh api graphql`")
         .hint("install the GitHub CLI from https://cli.github.com/ and run `gh auth login`")?;
     let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     match inbox::parse_response(&stdout, login, scope) {
-        Ok(inbox) if out.status.success() || !inbox.warnings.is_empty() => Ok(inbox),
+        Ok(mut inbox) if out.status.success() || !inbox.warnings.is_empty() => {
+            if !inbox.warnings.is_empty() {
+                let extras = inbox::gh_stderr_extras(&stderr, &inbox.warnings);
+                inbox.warnings.extend(extras);
+            }
+            Ok(inbox)
+        }
+        // GitHub's own account of a failure says more than gh's exit
+        // status, so it is reported whether or not gh also failed.
+        Err(err @ (InboxError::Api(_) | InboxError::OrgNotFound { .. })) => {
+            let mut message = err.to_string();
+            for line in inbox::gh_stderr_extras(&stderr, err.messages()) {
+                message.push('\n');
+                message.push_str(&line);
+            }
+            Err(anyhow::anyhow!(message)).hint(parse_failure_hint(&err, searches_an_org))
+        }
         Err(err) if out.status.success() => {
-            let hint = parse_failure_hint(&err);
+            let hint = parse_failure_hint(&err, searches_an_org);
             Err(anyhow::Error::new(err)).hint(hint)
         }
         _ => Err(anyhow::anyhow!(
@@ -113,13 +141,18 @@ fn fetch(login: &str, scope: Scope) -> anyhow::Result<Inbox> {
     }
 }
 
-/// What to do about a response `gh` reported as a success that did not
-/// become an inbox.
-fn parse_failure_hint(err: &InboxError) -> &'static str {
+/// What to do about a response that did not become an inbox, given
+/// whether the request searched one organization.
+fn parse_failure_hint(err: &InboxError, searches_an_org: bool) -> &'static str {
     match err {
-        InboxError::Api(_) => {
+        InboxError::OrgNotFound { .. } => {
+            "check the name given to `--org` and that `gh auth status` shows an account \
+             that can see it, then re-run `hpds inbox`"
+        }
+        InboxError::Api(_) if searches_an_org => {
             "check `gh auth status` and the organization name, then re-run `hpds inbox`"
         }
+        InboxError::Api(_) => "check `gh auth status`, then re-run `hpds inbox`",
         InboxError::Malformed(_) | InboxError::NoData => {
             "re-run `hpds inbox`; if this keeps happening, update gh and report it"
         }

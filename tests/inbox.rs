@@ -66,11 +66,30 @@ exit 0
 
 /// The recorded `gh api graphql` output for a user with work waiting.
 const FIXTURE: &str = "inbox-graphql.json";
-/// A recorded response where SAML enforcement hid one search and one node.
+/// A response in the shape GitHub gives when SAML enforcement hides
+/// individual results: a `null` node in each of two searches, beside
+/// usable data, with one error per hidden node.
 const PARTIAL_FIXTURE: &str = "inbox-graphql-partial.json";
+/// A response for a login that is neither an organization nor a user: a
+/// `null` repository owner beside three empty searches, with no errors.
+const UNKNOWN_ORG_FIXTURE: &str = "inbox-graphql-unknown-org.json";
 
 const SAML_MESSAGE: &str = "Resource protected by organization SAML enforcement. \
                             You must grant your Personal Access token access to this organization.";
+
+/// The line gh adds to its stderr when an organization wants the token
+/// authorized for single sign-on.
+const SSO_LINE: &str = "Authorize in your web browser:  \
+                        https://github.com/orgs/example-org/sso?authorization_request=EXAMPLE";
+
+/// gh's stderr for [`PARTIAL_FIXTURE`]: every GraphQL message, the first
+/// behind a `gh: ` prefix, then the single sign-on line.
+fn partial_stderr() -> String {
+    format!("gh: {SAML_MESSAGE}\n{SAML_MESSAGE}\n{SSO_LINE}")
+}
+
+const PARTIAL_NOTE: &str =
+    "GitHub returned partial results; entries may be missing from this report.";
 
 struct ShimEnv {
     /// Keeps the temp dir alive for the duration of the test.
@@ -141,19 +160,29 @@ fn stderr_of(assert: &assert_cmd::assert::Assert) -> String {
     String::from_utf8(assert.get_output().stderr.clone()).expect("stderr is UTF-8")
 }
 
-/// The `api graphql` arguments the shim logged for the given qualifier
-/// prefix (`"org:StanfordHPDS "` or `""`).
-fn expected_fields(prefix: &str) -> Vec<String> {
-    vec![
-        "-f".to_string(),
-        "query=<document>".to_string(),
-        "-f".to_string(),
+/// The `api graphql` arguments the shim logged for a search of `org`, or
+/// of all of GitHub for `None`.
+fn expected_fields(org: Option<&str>) -> Vec<String> {
+    let prefix = org.map_or_else(String::new, |org| format!("org:{org} "));
+    let mut fields = vec!["query=<document>".to_string()];
+    fields.extend(org.map(|org| format!("org={org}")));
+    fields.extend([
         format!("reviews={prefix}is:pr is:open archived:false review-requested:alice-example"),
-        "-f".to_string(),
         format!("prs={prefix}is:pr is:open archived:false assignee:alice-example"),
-        "-f".to_string(),
         format!("issues={prefix}is:issue is:open archived:false assignee:alice-example"),
-    ]
+    ]);
+    fields
+        .into_iter()
+        .flat_map(|field| ["-f".to_string(), field])
+        .collect()
+}
+
+/// How many `api graphql` requests the shim logged.
+fn graphql_requests(env: &ShimEnv) -> usize {
+    lines(&env.log)
+        .iter()
+        .filter(|line| *line == "api graphql")
+        .count()
 }
 
 /// Write `stdout` to a file in the test's temp dir and return its path,
@@ -172,10 +201,17 @@ fn the_default_org_is_searched_in_one_graphql_request() {
     let assert = hpds(&env).arg("inbox").assert().success();
 
     assert_eq!(lines(&env.log), ["auth status", "api user", "api graphql"]);
-    assert_eq!(lines(&env.fields), expected_fields("org:StanfordHPDS "));
+    assert_eq!(lines(&env.fields), expected_fields(Some("StanfordHPDS")));
     let query = fs::read_to_string(&env.query).expect("the shim saved the document");
     assert!(
         query.contains("reviews: search(query: $reviews, type: ISSUE, first: 100)"),
+        "{query}"
+    );
+    // The same request asks for the owner of the repositories searched,
+    // so a login GitHub cannot resolve shows in the response.
+    assert!(query.contains("$org: String!"), "{query}");
+    assert!(
+        query.contains("repositoryOwner(login: $org) { login }"),
         "{query}"
     );
 
@@ -202,14 +238,8 @@ fn the_org_flag_replaces_the_default_org() {
         .assert()
         .success();
 
-    assert_eq!(
-        lines(&env.log)
-            .iter()
-            .filter(|l| *l == "api graphql")
-            .count(),
-        1
-    );
-    assert_eq!(lines(&env.fields), expected_fields("org:example-org "));
+    assert_eq!(graphql_requests(&env), 1);
+    assert_eq!(lines(&env.fields), expected_fields(Some("example-org")));
     assert!(
         stdout_of(&assert).starts_with("example-org: waiting on @alice-example\n"),
         "{}",
@@ -224,11 +254,17 @@ fn the_all_flag_searches_all_of_github() {
 
     assert_eq!(lines(&env.log), ["auth status", "api user", "api graphql"]);
     let fields = lines(&env.fields);
-    assert_eq!(fields, expected_fields(""));
+    assert_eq!(fields, expected_fields(None));
     assert!(
-        fields.iter().all(|field| !field.contains("org:")),
+        fields
+            .iter()
+            .all(|field| !field.contains("org:") && !field.starts_with("org=")),
         "{fields:?}"
     );
+    // No owner is asked for, so the document declares no `$org`.
+    let query = fs::read_to_string(&env.query).expect("the shim saved the document");
+    assert!(!query.contains("repositoryOwner"), "{query}");
+    assert!(!query.contains("$org"), "{query}");
 
     let stdout = stdout_of(&assert);
     assert!(
@@ -249,6 +285,18 @@ fn all_and_org_together_are_a_usage_error() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains("cannot be used with"));
+    assert!(lines(&env.log).is_empty(), "{:?}", lines(&env.log));
+}
+
+#[test]
+fn an_empty_org_is_a_usage_error() {
+    let env = setup();
+    hpds(&env)
+        .args(["inbox", "--org", ""])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--org"))
+        .stdout("");
     assert!(lines(&env.log).is_empty(), "{:?}", lines(&env.log));
 }
 
@@ -284,6 +332,7 @@ fn json_output_follows_the_schema() {
         "user",
         "org",
         "truncated",
+        "warnings",
         "review_requests",
         "assigned_prs",
         "assigned_issues",
@@ -296,6 +345,7 @@ fn json_output_follows_the_schema() {
     assert_eq!(value["user"], "alice-example");
     assert_eq!(value["org"], "StanfordHPDS");
     assert_eq!(value["truncated"], false);
+    assert_eq!(value["warnings"], serde_json::json!([]));
 
     let reviews = value["review_requests"].as_array().expect("an array");
     let prs = value["assigned_prs"].as_array().expect("an array");
@@ -475,7 +525,7 @@ fn errors_alongside_data_render_the_data_and_warn() {
     let assert = hpds(&env)
         .args(["inbox", "--all"])
         .env("GH_GRAPHQL_STDOUT", fixture_path(PARTIAL_FIXTURE))
-        .env("GH_GRAPHQL_STDERR", format!("gh: {SAML_MESSAGE}"))
+        .env("GH_GRAPHQL_STDERR", partial_stderr())
         .env("GH_GRAPHQL_EXIT", "1")
         .assert()
         .success();
@@ -488,18 +538,45 @@ fn errors_alongside_data_render_the_data_and_warn() {
     assert!(stdout.contains("Assigned PRs (0)\n"), "{stdout}");
     assert!(stdout.contains("Assigned issues (1)\n"), "{stdout}");
 
-    // Both errors carry the same message; it is reported once.
-    let stderr = stderr_of(&assert);
-    let warnings: Vec<&str> = stderr
-        .lines()
-        .filter(|line| line.starts_with("warning:"))
-        .collect();
-    assert_eq!(warnings.len(), 1, "{stderr}");
-    assert!(warnings[0].contains(SAML_MESSAGE), "{stderr}");
+    // Both errors carry the same message, and gh repeats it on stderr; it
+    // is reported once, followed by what only gh said.
+    assert_eq!(
+        stderr_of(&assert),
+        format!(
+            "warning: GitHub left some results out of the inbox: {SAML_MESSAGE}\n\
+             warning: GitHub left some results out of the inbox: {SSO_LINE}\n"
+        )
+    );
+    assert_eq!(graphql_requests(&env), 1);
 }
 
 #[test]
-fn errors_alongside_data_still_give_valid_json() {
+fn partial_json_carries_the_warnings() {
+    let env = setup();
+    let assert = hpds(&env)
+        .args(["inbox", "--all", "--format", "json"])
+        .env("GH_GRAPHQL_STDOUT", fixture_path(PARTIAL_FIXTURE))
+        .env("GH_GRAPHQL_STDERR", partial_stderr())
+        .env("GH_GRAPHQL_EXIT", "1")
+        .assert()
+        .success();
+    let value: serde_json::Value =
+        serde_json::from_str(&stdout_of(&assert)).expect("stdout is one JSON document");
+    assert_eq!(value["review_requests"].as_array().map(Vec::len), Some(1));
+    assert_eq!(value["assigned_prs"], serde_json::json!([]));
+    assert_eq!(
+        value["warnings"],
+        serde_json::json!([SAML_MESSAGE, SSO_LINE])
+    );
+    assert!(
+        stderr_of(&assert).contains(SAML_MESSAGE),
+        "{}",
+        stderr_of(&assert)
+    );
+}
+
+#[test]
+fn partial_json_without_gh_stderr_carries_githubs_messages() {
     let env = setup();
     let assert = hpds(&env)
         .args(["inbox", "--all", "--format", "json"])
@@ -509,12 +586,47 @@ fn errors_alongside_data_still_give_valid_json() {
         .success();
     let value: serde_json::Value =
         serde_json::from_str(&stdout_of(&assert)).expect("stdout is one JSON document");
-    assert_eq!(value["review_requests"].as_array().map(Vec::len), Some(1));
-    assert_eq!(value["assigned_prs"], serde_json::json!([]));
+    assert_eq!(value["warnings"], serde_json::json!([SAML_MESSAGE]));
+}
+
+#[test]
+fn partial_markdown_ends_with_a_note_listing_the_warnings() {
+    let env = setup();
+    let assert = hpds(&env)
+        .args(["inbox", "--all", "--format", "markdown"])
+        .env("GH_GRAPHQL_STDOUT", fixture_path(PARTIAL_FIXTURE))
+        .env("GH_GRAPHQL_STDERR", partial_stderr())
+        .env("GH_GRAPHQL_EXIT", "1")
+        .assert()
+        .success();
+    let stdout = stdout_of(&assert);
+    assert!(stdout.contains("## Assigned PRs (0)\n"), "{stdout}");
+    // The single sign-on URL is escaped like any other text from GitHub.
+    let sso_line = SSO_LINE.replace('_', "\\_");
+    assert!(
+        stdout.trim_end().ends_with(&format!(
+            "\n\n{PARTIAL_NOTE}\n\n- Message: {SAML_MESSAGE}\n- Message: {sso_line}"
+        )),
+        "{stdout}"
+    );
     assert!(
         stderr_of(&assert).contains(SAML_MESSAGE),
         "{}",
         stderr_of(&assert)
+    );
+}
+
+#[test]
+fn complete_markdown_has_no_partial_results_note() {
+    let env = setup();
+    let assert = hpds(&env)
+        .args(["inbox", "--format", "markdown"])
+        .assert()
+        .success();
+    assert!(
+        !stdout_of(&assert).contains("partial results"),
+        "{}",
+        stdout_of(&assert)
     );
 }
 
@@ -575,6 +687,70 @@ fn an_unknown_login_is_a_hinted_error() {
 }
 
 #[test]
+fn an_unknown_org_is_a_hinted_error() {
+    // GitHub answers a login it cannot resolve with a `null` owner and no
+    // errors, and gh exits 0; the empty searches must not pass for an
+    // empty inbox.
+    let env = setup();
+    hpds(&env)
+        .args(["inbox", "--org", "no-such-org-example"])
+        .env("GH_GRAPHQL_STDOUT", fixture_path(UNKNOWN_ORG_FIXTURE))
+        .assert()
+        .code(1)
+        .stderr(
+            predicate::str::contains(
+                "error: GitHub has no user or organization `no-such-org-example`",
+            )
+            .and(predicate::str::contains("hint:"))
+            .and(predicate::str::contains("--org"))
+            .and(predicate::str::contains("gh auth status")),
+        )
+        .stdout("");
+    assert_eq!(lines(&env.log), ["auth status", "api user", "api graphql"]);
+}
+
+#[test]
+fn an_unknown_org_is_an_error_in_every_format() {
+    let env = setup();
+    for format in ["json", "markdown"] {
+        hpds(&env)
+            .args(["inbox", "--org", "no-such-org-example", "--format", format])
+            .env("GH_GRAPHQL_STDOUT", fixture_path(UNKNOWN_ORG_FIXTURE))
+            .assert()
+            .code(1)
+            .stdout("");
+    }
+}
+
+#[test]
+fn a_user_login_is_searched_like_an_organization() {
+    // GitHub's `org:` qualifier matches user accounts too, and the owner
+    // the request asks for resolves for either kind of account.
+    let env = setup();
+    let owner = canned(
+        &env,
+        "user-owner.json",
+        r#"{"data": {"repositoryOwner": {"login": "alice-example"},
+                     "reviews": {"issueCount": 0, "nodes": []},
+                     "prs": {"issueCount": 0, "nodes": []},
+                     "issues": {"issueCount": 0, "nodes": []}}}"#,
+    );
+    let assert = hpds(&env)
+        .args(["inbox", "--org", "alice-example"])
+        .env("GH_GRAPHQL_STDOUT", &owner)
+        .assert()
+        .success();
+    assert_eq!(lines(&env.fields), expected_fields(Some("alice-example")));
+    assert_eq!(graphql_requests(&env), 1);
+    assert!(
+        stdout_of(&assert).starts_with("alice-example: waiting on @alice-example\n"),
+        "{}",
+        stdout_of(&assert)
+    );
+    assert_eq!(stderr_of(&assert), "");
+}
+
+#[test]
 fn a_failed_graphql_request_surfaces_ghs_stderr() {
     let env = setup();
     let empty = canned(&env, "empty.json", "");
@@ -605,21 +781,66 @@ fn a_graphql_error_without_data_is_a_hinted_error() {
         "errors.json",
         r#"{"errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded for user ID 1."}]}"#,
     );
+    let rate_limited = |args: &[&str]| {
+        let assert = hpds(&env)
+            .args(args)
+            .env("GH_GRAPHQL_STDOUT", &errors)
+            .env(
+                "GH_GRAPHQL_STDERR",
+                "gh: API rate limit exceeded for user ID 1.\n\
+                 gh: Try again in a few minutes.",
+            )
+            .env("GH_GRAPHQL_EXIT", "1")
+            .assert()
+            .code(1)
+            .stdout("");
+        stderr_of(&assert)
+    };
+
+    // GitHub's message is reported once, with what only gh said after it.
+    let stderr = rate_limited(&["inbox"]);
+    assert!(
+        stderr.starts_with(
+            "error: GitHub returned an error: API rate limit exceeded for user ID 1.\n\
+             Try again in a few minutes.\n"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches("API rate limit exceeded").count(), 1);
+    let hint = stderr
+        .lines()
+        .find(|line| line.starts_with("hint:"))
+        .expect("a hint line");
+    assert!(hint.contains("gh auth status"), "{hint}");
+    assert!(hint.contains("organization name"), "{hint}");
+
+    // With no organization in play, the hint does not send the user to
+    // check one.
+    let stderr = rate_limited(&["inbox", "--all"]);
+    let hint = stderr
+        .lines()
+        .find(|line| line.starts_with("hint:"))
+        .expect("a hint line");
+    assert!(hint.contains("gh auth status"), "{hint}");
+    assert!(!hint.contains("organization"), "{hint}");
+}
+
+#[test]
+fn a_response_missing_a_search_is_a_hinted_error() {
+    let env = setup();
+    let missing = canned(
+        &env,
+        "missing.json",
+        r#"{"data": {"repositoryOwner": {"login": "example-org"},
+                     "reviews": {"issueCount": 0, "nodes": []},
+                     "issues": {"issueCount": 0, "nodes": []}}}"#,
+    );
     hpds(&env)
         .arg("inbox")
-        .env("GH_GRAPHQL_STDOUT", &errors)
-        .env(
-            "GH_GRAPHQL_STDERR",
-            "gh: API rate limit exceeded for user ID 1.",
-        )
-        .env("GH_GRAPHQL_EXIT", "1")
+        .env("GH_GRAPHQL_STDOUT", &missing)
         .assert()
         .code(1)
-        .stderr(
-            predicate::str::contains("error:")
-                .and(predicate::str::contains("API rate limit exceeded"))
-                .and(predicate::str::contains("hint:")),
-        )
+        .stderr(predicate::str::contains("could not parse").and(predicate::str::contains("hint:")))
         .stdout("");
 }
 

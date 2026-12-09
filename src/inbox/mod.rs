@@ -4,26 +4,50 @@
 //! Three searches (pull requests requesting the user's review, pull
 //! requests assigned to the user, and issues assigned to the user) travel
 //! in one `gh api graphql` call, because several `gh search` calls in a
-//! burst trip GitHub's secondary rate limit. This module builds the search
-//! strings and the GraphQL document, parses the response into an [`Inbox`],
-//! and renders it as text, markdown, or JSON. It never spawns `gh` and
-//! never prints; the command layer does both.
+//! burst trip GitHub's secondary rate limit. A search of one organization
+//! asks for the owner of that login in the same call, because a search
+//! scoped to a login GitHub cannot resolve matches nothing without saying
+//! why.
+//! This module builds the search strings and the GraphQL document, parses
+//! the response into an [`Inbox`], and renders it as text, markdown, or
+//! JSON. It never spawns `gh` and never prints; the command layer does
+//! both.
 
 mod age;
 pub mod render;
 
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Error as _, IgnoredAny};
 
 /// How many results each search returns. A search reporting more matches
 /// than this marks the inbox as truncated.
 pub const PAGE_SIZE: u64 = 100;
 
-/// The GraphQL document sent to `gh api graphql`. It takes the three search
-/// strings from [`search_queries`] as the `$reviews`, `$prs`, and `$issues`
-/// variables and returns one aliased search per section.
-pub const GRAPHQL_QUERY: &str = r#"query($reviews: String!, $prs: String!, $issues: String!) {
-  reviews: search(query: $reviews, type: ISSUE, first: 100) { issueCount nodes { ...pr } }
+/// The GraphQL document sent to `gh api graphql` for a search in `scope`.
+/// It takes the three search strings from [`search_queries`] as the
+/// `$reviews`, `$prs`, and `$issues` variables and returns one aliased
+/// search per section. For [`Scope::Org`] it also takes the login as
+/// `$org` and asks for the repository owner with that login, which comes
+/// back as `null` in the same request when GitHub cannot resolve it. The
+/// owner may be an organization or a user, as the `org:` search qualifier
+/// matches both.
+pub fn graphql_query(scope: &Scope) -> String {
+    let (variables, owner) = match scope {
+        Scope::Org(_) => (
+            "$org: String!, ",
+            "  repositoryOwner(login: $org) { login }\n",
+        ),
+        Scope::All => ("", ""),
+    };
+    format!(
+        "query({variables}$reviews: String!, $prs: String!, $issues: String!) {{\n\
+         {owner}{SEARCHES_AND_FRAGMENT}"
+    )
+}
+
+/// The part of the GraphQL document every scope shares: the three aliased
+/// searches, the brace closing the query, and the pull request fragment.
+const SEARCHES_AND_FRAGMENT: &str = r#"  reviews: search(query: $reviews, type: ISSUE, first: 100) { issueCount nodes { ...pr } }
   prs: search(query: $prs, type: ISSUE, first: 100) { issueCount nodes { ...pr } }
   issues: search(query: $issues, type: ISSUE, first: 100) {
     issueCount
@@ -43,14 +67,15 @@ fragment pr on PullRequest {
 /// Where the searches look.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
-    /// Repositories owned by one GitHub organization.
+    /// Repositories owned by one GitHub organization, or by one user:
+    /// the login names either kind of account.
     Org(String),
     /// Every repository on GitHub the user can see.
     All,
 }
 
 impl Scope {
-    /// The name shown in report headers: the organization, or `GitHub`.
+    /// The name shown in report headers: the login searched, or `GitHub`.
     pub fn label(&self) -> &str {
         match self {
             Scope::Org(org) => org,
@@ -59,9 +84,12 @@ impl Scope {
     }
 }
 
-/// The three GitHub search strings, one per inbox section.
+/// The three GitHub search strings, one per inbox section, and the scope
+/// they search.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchQueries {
+    /// Where the searches look.
+    pub scope: Scope,
     /// Open pull requests requesting the user's review.
     pub reviews: String,
     /// Open pull requests assigned to the user.
@@ -72,16 +100,22 @@ pub struct SearchQueries {
 
 impl SearchQueries {
     /// The arguments to pass to `gh` for the single GraphQL request:
-    /// `api graphql` with the document and each search string as raw
+    /// `api graphql` with the document for the scope, the login when the
+    /// scope is one organization, and each search string, all as raw
     /// (`-f`) fields.
     pub fn gh_args(&self) -> Vec<String> {
-        let mut args = vec!["api".to_string(), "graphql".to_string()];
-        for field in [
-            format!("query={GRAPHQL_QUERY}"),
+        let mut fields = vec![format!("query={}", graphql_query(&self.scope))];
+        if let Scope::Org(org) = &self.scope {
+            fields.push(format!("org={org}"));
+        }
+        fields.extend([
             format!("reviews={}", self.reviews),
             format!("prs={}", self.prs),
             format!("issues={}", self.issues),
-        ] {
+        ]);
+
+        let mut args = vec!["api".to_string(), "graphql".to_string()];
+        for field in fields {
             args.push("-f".to_string());
             args.push(field);
         }
@@ -100,6 +134,7 @@ pub fn search_queries(login: &str, scope: &Scope) -> SearchQueries {
         format!("{prefix}is:{kind} is:open archived:false {qualifier}:{login}")
     };
     SearchQueries {
+        scope: scope.clone(),
         reviews: search("pr", "review-requested"),
         prs: search("pr", "assignee"),
         issues: search("issue", "assignee"),
@@ -172,9 +207,12 @@ pub struct Inbox {
     pub assigned_prs: Vec<PullRequest>,
     /// Issues assigned to the user.
     pub assigned_issues: Vec<Item>,
-    /// GitHub's messages for errors that came back alongside usable data,
-    /// such as an organization that hides its results behind SAML single
-    /// sign-on. The sections still list what GitHub did return.
+    /// Why the sections may be incomplete: GitHub's messages for errors
+    /// that came back alongside usable data, such as an organization that
+    /// hides its results behind SAML single sign-on. The sections still
+    /// list what GitHub did return. The command layer adds what only `gh`
+    /// said about the same response (see [`gh_stderr_extras`]). No entry
+    /// carries a control character.
     pub warnings: Vec<String>,
 }
 
@@ -188,21 +226,65 @@ pub enum InboxError {
     /// messages carry no control characters.
     #[error("GitHub returned an error: {}", .0.join("; "))]
     Api(Vec<String>),
+    /// GitHub did not return the owner the searches are scoped to. It
+    /// reports no error for a login that belongs to no organization or
+    /// user, so the `null` owner is the only sign, and `messages` is
+    /// empty; errors beside a `null` owner mean GitHub withheld it. The
+    /// searches match nothing either way, so their empty results say
+    /// nothing about the user's work. Neither the login nor GitHub's
+    /// messages carry control characters.
+    #[error("{}", owner_not_found(.org, .messages))]
+    OrgNotFound {
+        /// The login the searches were scoped to.
+        org: String,
+        /// GitHub's messages for the errors in the response, if any.
+        messages: Vec<String>,
+    },
     /// The response carries neither search results nor errors.
     #[error("the GitHub GraphQL response has no data")]
     NoData,
 }
 
-/// Parse the stdout of `gh api graphql` (run with [`GRAPHQL_QUERY`] and
+impl InboxError {
+    /// GitHub's messages for the errors in the response, when the failure
+    /// carries any.
+    pub fn messages(&self) -> &[String] {
+        match self {
+            InboxError::Api(messages) | InboxError::OrgNotFound { messages, .. } => messages,
+            InboxError::Malformed(_) | InboxError::NoData => &[],
+        }
+    }
+}
+
+/// The message for [`InboxError::OrgNotFound`]: no account has the login
+/// when GitHub gave no reason, and GitHub's reasons when it gave some.
+fn owner_not_found(org: &str, messages: &[String]) -> String {
+    if messages.is_empty() {
+        format!("GitHub has no user or organization `{org}`")
+    } else {
+        format!(
+            "GitHub did not return the user or organization `{org}`: {}",
+            messages.join("; ")
+        )
+    }
+}
+
+/// Parse the stdout of `gh api graphql` (run with [`graphql_query`] and
 /// the strings from [`search_queries`]) into an [`Inbox`] for `login` in
 /// `scope`.
 ///
 /// GitHub can answer with errors alongside data, for example when an
-/// organization's SAML single sign-on hides some results. While at least
-/// one search came back, the inbox holds what did, and GitHub's messages
-/// become its [`Inbox::warnings`]; a search that came back as `null`
-/// leaves its section empty. With no search results at all, errors make
-/// this an [`InboxError::Api`].
+/// organization's SAML single sign-on hides some results: each hidden
+/// result is a `null` node with an error of its own. While at least one
+/// search came back, the inbox holds what did, and GitHub's messages
+/// become its [`Inbox::warnings`]. With no search results at all, errors
+/// make this an [`InboxError::Api`].
+///
+/// A response must name every field the document asks for. A field that
+/// is missing from a response without errors makes it
+/// [`InboxError::Malformed`]. In [`Scope::Org`], a repository owner that
+/// came back as `null` makes it [`InboxError::OrgNotFound`], whatever the
+/// searches returned.
 pub fn parse_response(stdout: &str, login: &str, scope: Scope) -> Result<Inbox, InboxError> {
     // Read an object first: serde would also accept a JSON array as the
     // fields of `RawResponse` in order.
@@ -211,20 +293,36 @@ pub fn parse_response(stdout: &str, login: &str, scope: Scope) -> Result<Inbox, 
     let response: RawResponse =
         serde_json::from_value(serde_json::Value::Object(object)).map_err(InboxError::Malformed)?;
     let errors = error_messages(response.errors.as_deref().unwrap_or_default());
-    let data = match response.data {
-        None | Some(serde_json::Value::Null) => RawData::default(),
-        Some(data) => serde_json::from_value(data).map_err(InboxError::Malformed)?,
-    };
-    if data.is_empty() {
-        return Err(if errors.is_empty() {
+    let no_results = |errors: Vec<String>| {
+        if errors.is_empty() {
             InboxError::NoData
         } else {
             InboxError::Api(errors)
-        });
+        }
+    };
+    let mut data: serde_json::Map<String, serde_json::Value> = match response.data {
+        None | Some(serde_json::Value::Null) => return Err(no_results(errors)),
+        Some(data) => serde_json::from_value(data).map_err(InboxError::Malformed)?,
+    };
+
+    let has_errors = !errors.is_empty();
+    let reviews: Option<RawSearch> = field(&mut data, "reviews", has_errors)?;
+    let prs: Option<RawSearch> = field(&mut data, "prs", has_errors)?;
+    let issues: Option<RawSearch> = field(&mut data, "issues", has_errors)?;
+    if reviews.is_none() && prs.is_none() && issues.is_none() {
+        return Err(no_results(errors));
+    }
+    if let Scope::Org(org) = &scope {
+        let owner: Option<IgnoredAny> = field(&mut data, "repositoryOwner", has_errors)?;
+        if owner.is_none() {
+            return Err(InboxError::OrgNotFound {
+                org: printable(org),
+                messages: errors,
+            });
+        }
     }
 
-    let [reviews, prs, issues] =
-        [data.reviews, data.prs, data.issues].map(Option::unwrap_or_default);
+    let [reviews, prs, issues] = [reviews, prs, issues].map(Option::unwrap_or_default);
     let truncated = [&reviews, &prs, &issues]
         .iter()
         .any(|search| search.issue_count > PAGE_SIZE);
@@ -266,6 +364,24 @@ pub fn printable(text: &str) -> String {
         .collect()
 }
 
+/// What `gh` printed on stderr about a response that `known` does not
+/// already say: each line made [`printable`], without the `gh: ` prefix
+/// gh puts before its own messages, and kept once. gh repeats GitHub's
+/// GraphQL messages there, which `known` (the messages read from the
+/// response) filters out, and adds lines of its own, such as the URL that
+/// authorizes a token for an organization's single sign-on.
+pub fn gh_stderr_extras(stderr: &str, known: &[String]) -> Vec<String> {
+    let mut extras: Vec<String> = Vec::new();
+    for line in stderr.lines() {
+        let line = line.trim();
+        let line = printable(line.strip_prefix("gh:").unwrap_or(line).trim());
+        if !(line.is_empty() || known.contains(&line) || extras.contains(&line)) {
+            extras.push(line);
+        }
+    }
+    extras
+}
+
 /// The login GitHub shows for an account that no longer exists.
 const GHOST: &str = "ghost";
 
@@ -286,6 +402,32 @@ fn error_messages(errors: &[serde_json::Value]) -> Vec<String> {
         }
     }
     messages
+}
+
+/// Take the field `key` out of the response's `data` object, where `null`
+/// is `None`.
+///
+/// GitHub's schema makes `search` non-null, so a search that fails takes
+/// the whole of `data` with it and never arrives as a `null` of its own;
+/// a `null` is accepted all the same, so that a change on GitHub's side
+/// empties a section instead of failing the command. A missing key is
+/// accepted the same way while the response carries errors
+/// (`has_errors`), which then explain it; without errors it means the
+/// response is not an answer to the document, which is an error.
+fn field<T: DeserializeOwned>(
+    data: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    has_errors: bool,
+) -> Result<Option<T>, InboxError> {
+    match data.remove(key) {
+        None if !has_errors => Err(InboxError::Malformed(serde_json::Error::custom(format!(
+            "missing field `{key}`"
+        )))),
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => serde_json::from_value(value)
+            .map(Some)
+            .map_err(InboxError::Malformed),
+    }
 }
 
 /// The search result nodes of type `T`, where `null` or a missing list is
@@ -358,25 +500,6 @@ struct RawResponse {
     data: Option<serde_json::Value>,
     #[serde(default)]
     errors: Option<Vec<serde_json::Value>>,
-}
-
-/// The three aliased searches; GitHub sends `null` for one it could not
-/// run.
-#[derive(Deserialize, Default)]
-struct RawData {
-    #[serde(default)]
-    reviews: Option<RawSearch>,
-    #[serde(default)]
-    prs: Option<RawSearch>,
-    #[serde(default)]
-    issues: Option<RawSearch>,
-}
-
-impl RawData {
-    /// Whether no search came back at all.
-    fn is_empty(&self) -> bool {
-        self.reviews.is_none() && self.prs.is_none() && self.issues.is_none()
-    }
 }
 
 #[derive(Deserialize, Default)]
@@ -503,6 +626,7 @@ mod tests {
     fn response_with(node: &str, counts: [u64; 3]) -> String {
         format!(
             r#"{{"data": {{
+                "repositoryOwner": {{"login": "example-org"}},
                 "reviews": {{"issueCount": {}, "nodes": [{node}]}},
                 "prs": {{"issueCount": {}, "nodes": []}},
                 "issues": {{"issueCount": {}, "nodes": []}}
@@ -559,7 +683,8 @@ mod tests {
 
     #[test]
     fn gh_args_send_the_document_and_searches_as_raw_fields() {
-        let queries = search_queries("alice-example", &org());
+        let queries = search_queries("alice-example", &Scope::All);
+        assert_eq!(queries.scope, Scope::All);
         let args = queries.gh_args();
         assert_eq!(
             args,
@@ -567,7 +692,31 @@ mod tests {
                 "api".to_string(),
                 "graphql".to_string(),
                 "-f".to_string(),
-                format!("query={GRAPHQL_QUERY}"),
+                format!("query={}", graphql_query(&Scope::All)),
+                "-f".to_string(),
+                format!("reviews={}", queries.reviews),
+                "-f".to_string(),
+                format!("prs={}", queries.prs),
+                "-f".to_string(),
+                format!("issues={}", queries.issues),
+            ]
+        );
+    }
+
+    #[test]
+    fn gh_args_for_an_org_send_its_login_and_the_org_document() {
+        let queries = search_queries("alice-example", &org());
+        assert_eq!(queries.scope, org());
+        let args = queries.gh_args();
+        assert_eq!(
+            args,
+            [
+                "api".to_string(),
+                "graphql".to_string(),
+                "-f".to_string(),
+                format!("query={}", graphql_query(&org())),
+                "-f".to_string(),
+                "org=example-org".to_string(),
                 "-f".to_string(),
                 format!("reviews={}", queries.reviews),
                 "-f".to_string(),
@@ -580,22 +729,60 @@ mod tests {
 
     #[test]
     fn graphql_document_declares_the_variables_and_aliased_searches() {
-        for needle in [
-            "$reviews: String!",
-            "$prs: String!",
-            "$issues: String!",
-            "reviews: search(query: $reviews, type: ISSUE, first: 100)",
-            "prs: search(query: $prs, type: ISSUE, first: 100)",
-            "issues: search(query: $issues, type: ISSUE, first: 100)",
-        ] {
-            assert!(GRAPHQL_QUERY.contains(needle), "missing {needle:?}");
+        for document in [graphql_query(&org()), graphql_query(&Scope::All)] {
+            for needle in [
+                "$reviews: String!",
+                "$prs: String!",
+                "$issues: String!",
+                "reviews: search(query: $reviews, type: ISSUE, first: 100)",
+                "prs: search(query: $prs, type: ISSUE, first: 100)",
+                "issues: search(query: $issues, type: ISSUE, first: 100)",
+            ] {
+                assert!(document.contains(needle), "missing {needle:?}");
+            }
+            assert_eq!(document.matches("issueCount").count(), 3);
+            assert!(document.contains(&format!("first: {PAGE_SIZE}")));
         }
-        assert_eq!(GRAPHQL_QUERY.matches("issueCount").count(), 3);
-        assert!(GRAPHQL_QUERY.contains(&format!("first: {PAGE_SIZE}")));
+    }
+
+    #[test]
+    fn the_org_document_asks_for_the_owner_in_the_same_query() {
+        let document = graphql_query(&org());
+        assert!(
+            document.starts_with(
+                "query($org: String!, $reviews: String!, $prs: String!, $issues: String!) {\n  \
+                 repositoryOwner(login: $org) { login }\n  \
+                 reviews: search("
+            ),
+            "{document}"
+        );
+        // One operation: the owner rides in the request that carries the
+        // searches.
+        assert_eq!(document.matches("query(").count(), 1, "{document}");
+        // `organization(login:)` resolves no user account, which the
+        // `org:` search qualifier does match.
+        assert!(!document.contains("organization("), "{document}");
+    }
+
+    #[test]
+    fn the_all_document_names_no_owner() {
+        // GraphQL rejects a declared variable that the document never
+        // uses, so `$org` must go when the owner field does.
+        let document = graphql_query(&Scope::All);
+        assert!(
+            document.starts_with(
+                "query($reviews: String!, $prs: String!, $issues: String!) {\n  \
+                 reviews: search("
+            ),
+            "{document}"
+        );
+        assert!(!document.contains("repositoryOwner"), "{document}");
+        assert!(!document.contains("$org"), "{document}");
     }
 
     #[test]
     fn graphql_document_selects_every_field_the_parser_reads() {
+        let document = graphql_query(&org());
         for needle in [
             "fragment pr on PullRequest",
             "... on Issue",
@@ -610,7 +797,7 @@ mod tests {
             "reviewRequests(first: 50)",
             "requestedReviewer { __typename ... on User { login } ... on Team { slug } }",
         ] {
-            assert!(GRAPHQL_QUERY.contains(needle), "missing {needle:?}");
+            assert!(document.contains(needle), "missing {needle:?}");
         }
     }
 
@@ -793,7 +980,9 @@ mod tests {
     }
 
     #[test]
-    fn errors_alongside_usable_data_become_warnings() {
+    fn a_null_search_beside_errors_leaves_its_section_empty() {
+        // GitHub's schema does not allow a search to be `null` beside
+        // data; the parser accepts one all the same.
         let node = pr_node("2026-12-09T06:21:52Z", "");
         let stdout = format!(
             r#"{{"data": {{
@@ -824,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn errors_alongside_complete_data_become_warnings() {
+    fn errors_for_hidden_nodes_become_warnings() {
         let stdout = r#"{"data": {
             "reviews": {"issueCount": 1, "nodes": [null]},
             "prs": {"issueCount": 0, "nodes": []},
@@ -857,6 +1046,7 @@ mod tests {
             "reviewRequests": {"nodes": null}}"#;
         let stdout = format!(
             r#"{{"data": {{
+                "repositoryOwner": {{"login": "example-org"}},
                 "reviews": {{"issueCount": 1, "nodes": [{node}]}},
                 "prs": {{"issueCount": 0, "nodes": null}},
                 "issues": {{"issueCount": 0}}
@@ -880,6 +1070,7 @@ mod tests {
         assert!(message.contains("bad"), "{message}");
 
         let partial = r#"{"data": {
+            "repositoryOwner": {"login": "example-org"},
             "reviews": {"issueCount": 0, "nodes": []},
             "prs": null,
             "issues": {"issueCount": 0, "nodes": []}
@@ -903,6 +1094,7 @@ mod tests {
     #[test]
     fn an_empty_errors_array_is_not_an_error() {
         let stdout = r#"{"data": {
+            "repositoryOwner": {"login": "example-org"},
             "reviews": {"issueCount": 0, "nodes": []},
             "prs": {"issueCount": 0, "nodes": []},
             "issues": {"issueCount": 0, "nodes": []}
@@ -920,6 +1112,168 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_search_without_errors_is_malformed() {
+        let search = r#"{"issueCount": 0, "nodes": []}"#;
+        for present in [["prs", "issues"], ["reviews", "issues"], ["reviews", "prs"]] {
+            let stdout = format!(
+                r#"{{"data": {{"{}": {search}, "{}": {search}}}}}"#,
+                present[0], present[1]
+            );
+            let err = parse_response(&stdout, "alice-example", Scope::All).expect_err("missing");
+            assert!(
+                matches!(err, InboxError::Malformed(_)),
+                "{stdout} gave {err:?}"
+            );
+        }
+        let err = parse_response(r#"{"data": {}}"#, "alice-example", Scope::All)
+            .expect_err("no searches");
+        assert!(matches!(err, InboxError::Malformed(_)), "{err:?}");
+    }
+
+    #[test]
+    fn a_missing_search_beside_errors_is_tolerated_like_a_null_one() {
+        let stdout = r#"{"data": {
+            "reviews": {"issueCount": 0, "nodes": []},
+            "issues": {"issueCount": 0, "nodes": []}
+        }, "errors": [{"message": "Something went wrong"}]}"#;
+        let inbox = parse_response(stdout, "alice-example", Scope::All).expect("usable data");
+        assert!(inbox.assigned_prs.is_empty());
+        assert_eq!(inbox.warnings, ["Something went wrong"]);
+    }
+
+    // ---- the owner of the repositories searched ---------------------------
+
+    fn unknown_org_fixture() -> String {
+        std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/tool-output/gh/inbox-graphql-unknown-org.json"),
+        )
+        .expect("read recorded gh api graphql output")
+    }
+
+    /// A response with three empty searches and the given `repositoryOwner`
+    /// member (`""` leaves the key out) and `errors` array.
+    fn owner_response(owner: &str, errors: &str) -> String {
+        format!(
+            r#"{{"data": {{{owner}
+                "reviews": {{"issueCount": 0, "nodes": []}},
+                "prs": {{"issueCount": 0, "nodes": []}},
+                "issues": {{"issueCount": 0, "nodes": []}}
+            }}, "errors": {errors}}}"#
+        )
+    }
+
+    #[test]
+    fn an_unresolved_owner_is_an_error_not_an_empty_inbox() {
+        // GitHub reports no error for a login it cannot resolve: the
+        // `null` owner is the only sign.
+        let scope = Scope::Org("no-such-org-example".to_string());
+        let err = parse_response(&unknown_org_fixture(), "alice-example", scope)
+            .expect_err("unknown owner");
+        let InboxError::OrgNotFound { org, messages } = &err else {
+            panic!("expected OrgNotFound, got {err:?}");
+        };
+        assert_eq!(org, "no-such-org-example");
+        assert!(messages.is_empty(), "{messages:?}");
+        assert!(err.messages().is_empty());
+        assert_eq!(
+            err.to_string(),
+            "GitHub has no user or organization `no-such-org-example`"
+        );
+    }
+
+    #[test]
+    fn a_null_owner_beside_errors_reports_githubs_messages() {
+        let stdout = owner_response(
+            r#""repositoryOwner": null,"#,
+            r#"[{"path": ["repositoryOwner"], "message": "Resource protected by SAML."}]"#,
+        );
+        let err = parse_response(&stdout, "alice-example", org()).expect_err("null owner");
+        assert!(matches!(err, InboxError::OrgNotFound { .. }), "{err:?}");
+        assert_eq!(err.messages(), ["Resource protected by SAML."]);
+        assert_eq!(
+            err.to_string(),
+            "GitHub did not return the user or organization `example-org`: \
+             Resource protected by SAML."
+        );
+    }
+
+    #[test]
+    fn a_user_account_as_the_owner_parses_normally() {
+        // `repositoryOwner` resolves users as well as organizations, so a
+        // user's login in `--org` searches that user's repositories.
+        for owner in [
+            r#""repositoryOwner": {"login": "alice-example"},"#,
+            r#""repositoryOwner": {"login": "alice-example", "__typename": "User"},"#,
+        ] {
+            let scope = Scope::Org("alice-example".to_string());
+            let inbox = parse_response(&owner_response(owner, "[]"), "alice-example", scope)
+                .expect("a user owns repositories too");
+            assert_eq!(inbox.scope, Scope::Org("alice-example".to_string()));
+            assert!(inbox.warnings.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_missing_owner_without_errors_is_malformed() {
+        let err = parse_response(&owner_response("", "[]"), "alice-example", org())
+            .expect_err("no owner");
+        assert!(matches!(err, InboxError::Malformed(_)), "{err:?}");
+    }
+
+    #[test]
+    fn all_of_github_needs_no_owner_in_the_response() {
+        let inbox =
+            parse_response(&owner_response("", "[]"), "alice-example", Scope::All).expect("parse");
+        assert!(inbox.warnings.is_empty());
+    }
+
+    #[test]
+    fn the_owner_in_an_error_carries_no_control_characters() {
+        let scope = Scope::Org("no-such\u{1b}[2J-org".to_string());
+        let err = parse_response(&unknown_org_fixture(), "alice-example", scope)
+            .expect_err("unknown owner");
+        let message = err.to_string();
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+    }
+
+    // ---- what gh adds on stderr -------------------------------------------
+
+    #[test]
+    fn gh_stderr_extras_drop_what_github_already_said() {
+        let known = ["Resource protected by organization SAML enforcement.".to_string()];
+        let stderr = "gh: Resource protected by organization SAML enforcement.\n\
+                      Resource protected by organization SAML enforcement.\n\
+                      Authorize in your web browser:  https://sso.example/authorize\n";
+        assert_eq!(
+            gh_stderr_extras(stderr, &known),
+            ["Authorize in your web browser:  https://sso.example/authorize"]
+        );
+    }
+
+    #[test]
+    fn gh_stderr_extras_keep_each_line_once_without_ghs_prefix() {
+        let stderr = "gh: first\r\n\n  gh: second  \nfirst\ngh:\nsecond\n";
+        assert_eq!(gh_stderr_extras(stderr, &[]), ["first", "second"]);
+        assert!(gh_stderr_extras("", &[]).is_empty());
+        assert!(gh_stderr_extras(" \n\n", &[]).is_empty());
+    }
+
+    #[test]
+    fn gh_stderr_extras_carry_no_control_characters() {
+        let extras = gh_stderr_extras("gh: bad\u{1b}[2J\u{7} news", &[]);
+        assert_eq!(extras.len(), 1);
+        assert!(!extras[0].chars().any(char::is_control), "{extras:?}");
+        assert!(extras[0].starts_with("bad"), "{extras:?}");
+    }
+
+    #[test]
+    fn only_errors_from_github_carry_messages() {
+        assert_eq!(InboxError::Api(vec!["a".to_string()]).messages(), ["a"]);
+        assert!(InboxError::NoData.messages().is_empty());
+    }
+
+    #[test]
     fn malformed_output_is_an_error_not_a_panic() {
         let fixture = fixture();
         let cut = &fixture[..fixture.len() / 2];
@@ -930,7 +1284,8 @@ mod tests {
             "[]",
             cut,
             r#"{"data": {"reviews": 5, "prs": 5, "issues": 5}}"#,
-            r#"{"data": {"reviews": {"issueCount": 1, "nodes": [{"number": "one"}]},
+            r#"{"data": {"repositoryOwner": {"login": "example-org"},
+                         "reviews": {"issueCount": 1, "nodes": [{"number": "one"}]},
                          "prs": {"issueCount": 0, "nodes": []},
                          "issues": {"issueCount": 0, "nodes": []}}}"#,
             r#"{"data": {"reviews": {"issueCount": -1, "nodes": []},

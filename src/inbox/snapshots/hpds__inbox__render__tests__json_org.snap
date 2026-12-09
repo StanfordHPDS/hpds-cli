@@ -6,6 +6,7 @@ expression: "render_json(&org_inbox()).expect(\"render json\")"
   "user": "alice-example",
   "org": "example-org",
   "truncated": false,
+  "warnings": [],
   "review_requests": [
     {
       "number": 51,

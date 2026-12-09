@@ -6,8 +6,9 @@
 //! Text from GitHub (titles, logins, slugs, URLs) passes through
 //! [`printable`] before it reaches the text or markdown views, so a title
 //! carrying escape sequences cannot restyle or rewrite the terminal. The
-//! markdown view also escapes markdown syntax in titles, so a title cannot
-//! hide a link behind other text, embed HTML, or add formatting.
+//! markdown view also escapes markdown syntax in link labels, titles, and
+//! warnings, so none of them can hide a link behind other text, embed
+//! HTML, or add formatting.
 
 use anstyle::{AnsiColor, Color, Style};
 use anyhow::Context;
@@ -83,9 +84,12 @@ pub fn render_text(inbox: &Inbox, now_unix_secs: i64, use_color: bool) -> String
 
 /// Render the markdown report: a `#` title, a `##` section per list, and
 /// one bullet per entry linking `repo#number` to the entry, followed by
-/// the title (with its markdown syntax escaped) and the meta line in
-/// parentheses. A truncated report ends with the [`truncation_note`]. The
-/// result has no trailing newline.
+/// the title and the meta line in parentheses, with the markdown syntax
+/// in the link label and the title escaped. A report with
+/// [`Inbox::warnings`] closes with the [`partial_results_note`] and one
+/// bullet per warning, so a reader cannot take an incomplete section for
+/// a complete one; a truncated report ends with the [`truncation_note`].
+/// The result has no trailing newline.
 pub fn render_markdown(inbox: &Inbox, now_unix_secs: i64) -> String {
     let mut lines = vec![
         format!(
@@ -104,7 +108,7 @@ pub fn render_markdown(inbox: &Inbox, now_unix_secs: i64) -> String {
         for entry in &entries {
             let mut line = format!(
                 "- [{}]({}) {}",
-                entry.label(&inbox.scope),
+                escape_markdown(&entry.label(&inbox.scope)),
                 printable(&entry.item.url),
                 escape_markdown(&printable(&entry.item.title)),
             );
@@ -116,14 +120,30 @@ pub fn render_markdown(inbox: &Inbox, now_unix_secs: i64) -> String {
         }
         lines.push(String::new());
     }
+    if !inbox.warnings.is_empty() {
+        lines.push(partial_results_note());
+        lines.push(String::new());
+        // The fixed lead-in keeps each message in the middle of its line,
+        // where `escape_markdown` covers everything it could start.
+        for warning in &inbox.warnings {
+            lines.push(format!(
+                "- Message: {}",
+                escape_markdown(&printable(warning))
+            ));
+        }
+        lines.push(String::new());
+    }
     finish(lines, inbox.truncated)
 }
 
 /// Render the inbox as pretty-printed JSON.
 ///
 /// STABLE schema (consumed by tooling): `user`; `org` (the organization
-/// searched, or null when searching all of GitHub); `truncated`; and three
-/// arrays sorted newest update first. `assigned_issues` entries have
+/// searched, or null when searching all of GitHub); `truncated`;
+/// `warnings` (an array of strings, empty for a complete result: the
+/// messages from GitHub and `gh` when GitHub returned partial results, so
+/// the arrays may be missing entries); and three arrays sorted newest
+/// update first. `assigned_issues` entries have
 /// `number`, `title`, `url`, `repo` (`owner/name`), `author` (`ghost` for
 /// a deleted account), and `updated_at` (RFC 3339, as GitHub sent it).
 /// `assigned_prs` entries add `is_draft` and `review_decision` (GitHub's
@@ -162,6 +182,7 @@ pub fn render_json(inbox: &Inbox) -> anyhow::Result<String> {
         user: &'a str,
         org: Option<&'a str>,
         truncated: bool,
+        warnings: &'a [String],
         review_requests: Vec<ReviewRequestJson<'a>>,
         assigned_prs: Vec<PullRequestJson<'a>>,
         assigned_issues: Vec<ItemJson<'a>>,
@@ -193,6 +214,7 @@ pub fn render_json(inbox: &Inbox) -> anyhow::Result<String> {
             Scope::All => None,
         },
         truncated: inbox.truncated,
+        warnings: &inbox.warnings,
         review_requests: inbox
             .review_requests
             .iter()
@@ -311,8 +333,8 @@ fn meta_style(days: Option<i64>) -> Style {
     }
 }
 
-/// End a view: the truncation note after the last section's blank line,
-/// or nothing after the last section.
+/// End a view, whose last line is the blank one after its last block:
+/// the truncation note goes after that line, or the line goes.
 fn finish(mut lines: Vec<String>, truncated: bool) -> String {
     if truncated {
         lines.push(truncation_note());
@@ -320,6 +342,12 @@ fn finish(mut lines: Vec<String>, truncated: bool) -> String {
         lines.pop();
     }
     lines.join("\n")
+}
+
+/// The note for an inbox with [`Inbox::warnings`], which says that
+/// GitHub returned partial results, so sections may be missing entries.
+pub fn partial_results_note() -> String {
+    "GitHub returned partial results; entries may be missing from this report.".to_string()
 }
 
 /// The note for a truncated inbox, which says that a section shows only
@@ -526,6 +554,52 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_markdown_report_ends_with_a_note_listing_the_warnings() {
+        let mut inbox = empty_inbox();
+        assert!(!render_markdown(&inbox, NOW).contains("partial results"));
+        inbox.warnings = vec![
+            "Resource protected by organization SAML enforcement.".to_string(),
+            "# Not a heading: see <https://sso.example/a_b> *now*".to_string(),
+        ];
+        let markdown = render_markdown(&inbox, NOW);
+        assert!(
+            markdown.ends_with(
+                "## Assigned issues (0)\n\n_None._\n\
+                 \n\
+                 GitHub returned partial results; entries may be missing from this report.\n\
+                 \n\
+                 - Message: Resource protected by organization SAML enforcement.\n\
+                 - Message: # Not a heading: see \\<https://sso.example/a\\_b\\> \\*now\\*"
+            ),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn a_partial_and_truncated_markdown_report_carries_both_notes() {
+        let mut inbox = empty_inbox();
+        inbox.warnings = vec!["Could not resolve a node".to_string()];
+        inbox.truncated = true;
+        let markdown = render_markdown(&inbox, NOW);
+        assert!(
+            markdown.ends_with(&format!(
+                "\n\n{}\n\n- Message: Could not resolve a node\n\n{}",
+                partial_results_note(),
+                truncation_note()
+            )),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn the_text_listing_leaves_the_warnings_to_the_caller() {
+        let mut inbox = empty_inbox();
+        let complete = render_text(&inbox, NOW, false);
+        inbox.warnings = vec!["Could not resolve a node".to_string()];
+        assert_eq!(render_text(&inbox, NOW, false), complete);
+    }
+
+    #[test]
     fn the_text_listing_leaves_the_truncation_note_to_the_caller() {
         // The command layer prints the note as a warning on stderr, so
         // the listing itself ends with its last section either way.
@@ -678,6 +752,32 @@ mod tests {
     }
 
     #[test]
+    fn markdown_escapes_formatting_in_link_labels() {
+        let mut inbox = empty_inbox();
+        let mut sneaky = item("A title", "2026-12-09T06:21:52Z");
+        sneaky.repo.name = "my_repo](https://evil.example) [x".to_string();
+        sneaky.repo.name_with_owner = "example_org/my_repo*".to_string();
+        inbox.assigned_issues.push(sneaky);
+
+        let markdown = render_markdown(&inbox, NOW);
+        assert!(
+            markdown.contains(
+                r"- [my\_repo\](https://evil.example) \[x#9](https://github.com/example-org/demo/issues/9) A title"
+            ),
+            "{markdown}"
+        );
+
+        inbox.scope = Scope::All;
+        let markdown = render_markdown(&inbox, NOW);
+        assert!(
+            markdown.contains(
+                r"- [example\_org/my\_repo\*#9](https://github.com/example-org/demo/issues/9) A title"
+            ),
+            "{markdown}"
+        );
+    }
+
+    #[test]
     fn markdown_leaves_ordinary_titles_alone() {
         let mut inbox = empty_inbox();
         inbox.assigned_issues.push(item(
@@ -714,6 +814,28 @@ mod tests {
         assert_eq!(
             value["review_requests"][0]["repo"],
             "example-org/widget-tools"
+        );
+    }
+
+    #[test]
+    fn json_carries_the_warnings() {
+        let mut inbox = empty_inbox();
+        let complete: serde_json::Value =
+            serde_json::from_str(&render_json(&inbox).expect("render json")).expect("valid json");
+        assert_eq!(complete["warnings"], serde_json::json!([]));
+
+        inbox.warnings = vec![
+            "Resource protected by organization SAML enforcement.".to_string(),
+            "Authorize in your web browser:  https://sso.example/a_b".to_string(),
+        ];
+        let partial: serde_json::Value =
+            serde_json::from_str(&render_json(&inbox).expect("render json")).expect("valid json");
+        assert_eq!(
+            partial["warnings"],
+            serde_json::json!([
+                "Resource protected by organization SAML enforcement.",
+                "Authorize in your web browser:  https://sso.example/a_b"
+            ])
         );
     }
 

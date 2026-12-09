@@ -31,7 +31,12 @@
         null
       ]
     },
-    "prs": null,
+    "prs": {
+      "issueCount": 1,
+      "nodes": [
+        null
+      ]
+    },
     "issues": {
       "issueCount": 1,
       "nodes": [
@@ -71,7 +76,9 @@
     {
       "type": "FORBIDDEN",
       "path": [
-        "prs"
+        "prs",
+        "nodes",
+        0
       ],
       "extensions": {
         "saml_failure": true

@@ -1,5 +1,8 @@
 {
   "data": {
+    "repositoryOwner": {
+      "login": "example-org"
+    },
     "reviews": {
       "issueCount": 3,
       "nodes": [
