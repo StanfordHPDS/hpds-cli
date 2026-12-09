@@ -183,6 +183,86 @@ mod tests {
     }
 
     #[test]
+    fn quarto_repo_without_the_quarto_pattern_warns_and_names_it() {
+        let (_tmp, repo) = init_repo();
+        write(&repo, "report.qmd", "---\ntitle: report\n---\n");
+        commit_all(&repo, "add report", None);
+
+        let findings = GitignoreHygiene.run(&ctx(&repo));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Warn);
+        assert_eq!(
+            findings[0].message,
+            ".gitignore is missing the recommended Quarto patterns: .quarto/"
+        );
+        assert!(
+            findings[0]
+                .remediation
+                .contains("hpds git vaccinate --project"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn quarto_repo_ignoring_the_quarto_directory_is_clean() {
+        // With and without the trailing slash, and root-anchored, which is
+        // the form Quarto itself appends to a project's .gitignore.
+        for line in [".quarto", ".quarto/", "/.quarto/"] {
+            let (_tmp, repo) = init_repo();
+            write(&repo, "report.qmd", "---\ntitle: report\n---\n");
+            write(&repo, ".gitignore", &format!("{line}\n"));
+            commit_all(&repo, "add report", None);
+            assert_eq!(GitignoreHygiene.run(&ctx(&repo)), Vec::new(), "{line}");
+        }
+    }
+
+    #[test]
+    fn qmd_detection_ignores_extension_case_and_directory() {
+        let (_tmp, repo) = init_repo();
+        write(&repo, "slides/Deck.QMD", "---\ntitle: deck\n---\n");
+        commit_all(&repo, "add deck", None);
+
+        let findings = GitignoreHygiene.run(&ctx(&repo));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(
+            findings[0].message.contains("Quarto patterns"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn repos_without_qmd_files_get_no_quarto_finding() {
+        let (_tmp, repo) = init_repo();
+        write(&repo, "analysis.R", "1 + 1\n");
+        write(&repo, "script.py", "print(1)\n");
+        write(&repo, "notes/qmd", "a file named qmd, with no extension\n");
+        commit_all(&repo, "add code", None);
+
+        let findings = GitignoreHygiene.run(&ctx(&repo));
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(
+            findings.iter().all(|f| !f.message.contains("Quarto")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn quarto_and_r_repo_warns_once_for_each() {
+        let (_tmp, repo) = init_repo();
+        write(&repo, "analysis.R", "1 + 1\n");
+        write(&repo, "report.qmd", "---\ntitle: report\n---\n");
+        commit_all(&repo, "add both", None);
+
+        let findings = GitignoreHygiene.run(&ctx(&repo));
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings[0].message.contains("R patterns"), "{findings:?}");
+        assert!(
+            findings[1].message.contains("Quarto patterns"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
     fn plain_directory_yields_a_git_error_finding() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let findings = GitignoreHygiene.run(&ctx(tmp.path()));

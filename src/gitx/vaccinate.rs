@@ -279,6 +279,33 @@ mod tests {
     }
 
     #[test]
+    fn quarto_working_state_is_among_the_vaccinated_patterns() {
+        let outcome = apply_patterns("");
+        assert!(outcome.added.contains(&".quarto/"), "{:?}", outcome.added);
+        assert_eq!(line_count(&outcome.content, ".quarto/"), 1);
+    }
+
+    #[test]
+    fn a_block_written_before_the_quarto_pattern_gains_it() {
+        // The block an hpds without the Quarto pattern wrote.
+        let older: Vec<&str> = all_patterns().filter(|p| *p != ".quarto/").collect();
+        let content = format!("{MARKER_BEGIN}\n{}\n{MARKER_END}\n", older.join("\n"));
+
+        let outcome = apply_patterns(&content);
+        assert_eq!(outcome.added, vec![".quarto/"]);
+        assert_eq!(outcome.already_present, older);
+        assert_eq!(line_count(&outcome.content, MARKER_BEGIN), 1);
+        assert_eq!(line_count(&outcome.content, MARKER_END), 1);
+        assert!(
+            outcome
+                .content
+                .ends_with(&format!(".quarto/\n{MARKER_END}\n")),
+            "{}",
+            outcome.content
+        );
+    }
+
+    #[test]
     fn tilde_expansion_covers_bare_and_slash_forms() {
         let home = Path::new("/home/hpds");
         assert_eq!(expand_tilde("~", home), PathBuf::from("/home/hpds"));

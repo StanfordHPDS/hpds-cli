@@ -179,6 +179,124 @@ mod tests {
     }
 
     #[test]
+    fn committed_quarto_working_state_is_one_warning_per_directory() {
+        let (_tmp, repo) = init_repo();
+        write(&repo, ".quarto/vdoc/.vdoc.1.r", "x");
+        write(&repo, ".quarto/vdoc/.vdoc.2.r", "x");
+        write(&repo, ".quarto/idx/report.qmd.json", "{}");
+        commit_all(&repo, "oops", None);
+
+        let findings = JunkFiles.run(&ctx(&repo));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        let finding = &findings[0];
+        assert_eq!(finding.check_id, "junk-files");
+        assert_eq!(finding.severity, Severity::Warn);
+        assert_eq!(
+            finding.message,
+            "`.quarto/` is committed (Quarto working state, 3 files)"
+        );
+        assert_eq!(
+            finding.remediation,
+            "run `git rm -r --cached .quarto` and add `.quarto/` to .gitignore \
+             (`hpds git vaccinate --project` adds the common patterns)"
+        );
+    }
+
+    #[test]
+    fn quarto_working_state_nested_in_a_subproject_is_flagged() {
+        let (_tmp, repo) = init_repo();
+        write(&repo, ".quarto/vdoc/.vdoc.1.r", "x");
+        write(&repo, "slides/.quarto/vdoc/.vdoc.1.r", "x");
+        commit_all(&repo, "oops", None);
+
+        let findings = JunkFiles.run(&ctx(&repo));
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        let nested = findings
+            .iter()
+            .find(|f| f.message.contains("`slides/.quarto/`"))
+            .unwrap_or_else(|| panic!("no finding for slides/.quarto: {findings:?}"));
+        assert_eq!(
+            nested.message,
+            "`slides/.quarto/` is committed (Quarto working state, 1 file)"
+        );
+        assert!(
+            nested
+                .remediation
+                .contains("`git rm -r --cached slides/.quarto`"),
+            "{nested:?}"
+        );
+        assert!(
+            nested.remediation.contains("add `.quarto/` to .gitignore"),
+            "{nested:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_merely_named_quarto_is_not_junk() {
+        let (_tmp, repo) = init_repo();
+        write(&repo, "notes/.quarto", "a FILE named like the dir\n");
+        commit_all(&repo, "odd name", None);
+        assert_eq!(JunkFiles.run(&ctx(&repo)), Vec::new());
+    }
+
+    #[test]
+    fn a_junk_directory_inside_a_junk_directory_is_reported_once() {
+        let (_tmp, repo) = init_repo();
+        write(&repo, ".quarto/a.json", "{}");
+        write(&repo, ".quarto/cache/.quarto/b.json", "{}");
+        commit_all(&repo, "oops", None);
+
+        let findings = JunkFiles.run(&ctx(&repo));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(
+            findings[0].message.contains("`.quarto/`") && findings[0].message.contains("2 files"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn cache_directory_fixes_remove_the_whole_directory() {
+        let (_tmp, repo) = init_repo();
+        write(&repo, "src/__pycache__/a.cpython-312.pyc", "x");
+        write(&repo, "src/__pycache__/b.cpython-312.pyc", "x");
+        commit_all(&repo, "oops", None);
+
+        let findings = JunkFiles.run(&ctx(&repo));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(
+            findings[0].message,
+            "`src/__pycache__/` is committed (Python bytecode cache, 2 files)"
+        );
+        assert_eq!(
+            findings[0].remediation,
+            "run `git rm -r --cached src/__pycache__` and add `__pycache__/` to .gitignore \
+             (`hpds git vaccinate --project` adds the common patterns)"
+        );
+    }
+
+    #[test]
+    fn a_secret_inside_a_junk_directory_is_still_an_error() {
+        let (_tmp, repo) = init_repo();
+        write(&repo, ".quarto/vdoc/.vdoc.1.r", "x");
+        write(&repo, ".quarto/key.pem", "SECRET");
+        commit_all(&repo, "oops", None);
+
+        let findings = JunkFiles.run(&ctx(&repo));
+        assert!(
+            findings.iter().any(|f| f.severity == Severity::Error
+                && f.message.contains("`.quarto/key.pem`")
+                && f.remediation.contains("rotate")),
+            "{findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.severity == Severity::Warn && f.message.contains("`.quarto/`")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
     fn rendered_outputs_are_not_junk() {
         let (_tmp, repo) = init_repo();
         write(&repo, "report.qmd", "src\n");

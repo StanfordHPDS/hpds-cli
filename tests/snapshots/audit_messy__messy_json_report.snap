@@ -48,6 +48,12 @@ expression: messy.redact(&stdout)
       "remediation": "run `hpds git vaccinate --project` to add them"
     },
     {
+      "check_id": "gitignore-hygiene",
+      "severity": "warn",
+      "message": ".gitignore is missing the recommended Quarto patterns: .quarto/",
+      "remediation": "run `hpds git vaccinate --project` to add them"
+    },
+    {
       "check_id": "readme",
       "severity": "error",
       "message": "the repo has no README",
@@ -74,7 +80,7 @@ expression: messy.redact(&stdout)
   ],
   "summary": {
     "errors": 4,
-    "warnings": 4,
+    "warnings": 5,
     "infos": 3
   }
 }
