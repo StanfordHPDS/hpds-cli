@@ -319,6 +319,12 @@ fn finish(mut lines: Vec<String>, truncated: bool) -> String {
     lines.join("\n")
 }
 
+/// The note for a truncated inbox, which says that a section shows only
+/// its first page of results.
+pub fn truncation_note() -> String {
+    todo!()
+}
+
 /// An OSC 8 terminal hyperlink: `text`, clickable through to `url` in
 /// terminals that support it and shown as plain `text` elsewhere.
 fn hyperlink(url: &str, text: &str) -> String {
@@ -363,6 +369,7 @@ mod tests {
             review_requests: vec![],
             assigned_prs: vec![],
             assigned_issues: vec![],
+            warnings: vec![],
         }
     }
 
@@ -497,14 +504,29 @@ mod tests {
     }
 
     #[test]
-    fn a_truncated_inbox_ends_with_a_note() {
+    fn a_truncated_markdown_report_ends_with_the_note() {
         let mut inbox = empty_inbox();
         let note = "A section has more than 100 items; showing the first 100.";
-        assert!(!render_text(&inbox, NOW, false).contains(note));
+        assert_eq!(truncation_note(), note);
         assert!(!render_markdown(&inbox, NOW).contains(note));
         inbox.truncated = true;
-        assert!(render_text(&inbox, NOW, false).ends_with(&format!("\n\n{note}")));
         assert!(render_markdown(&inbox, NOW).ends_with(&format!("\n\n{note}")));
+    }
+
+    #[test]
+    fn the_text_listing_leaves_the_truncation_note_to_the_caller() {
+        // The command layer prints the note as a warning on stderr, so
+        // the listing itself ends with its last section either way.
+        let mut inbox = empty_inbox();
+        let untruncated = render_text(&inbox, NOW, false);
+        inbox.truncated = true;
+        let truncated = render_text(&inbox, NOW, false);
+        assert_eq!(truncated, untruncated);
+        assert!(!truncated.contains(&truncation_note()), "{truncated}");
+        assert!(
+            truncated.ends_with("Assigned issues (0)\n  none"),
+            "{truncated}"
+        );
     }
 
     #[test]
@@ -622,6 +644,38 @@ mod tests {
              ## Assigned PRs (0)\n\n_None._\n\
              \n\
              ## Assigned issues (0)\n\n_None._"
+        );
+    }
+
+    #[test]
+    fn markdown_escapes_formatting_in_titles() {
+        let mut inbox = empty_inbox();
+        inbox.assigned_issues.push(item(
+            r"Use [this](https://evil.example) *now* `x` <b>_y_</b> & ~z~ \",
+            "2026-12-09T06:21:52Z",
+        ));
+        let markdown = render_markdown(&inbox, NOW);
+        let line = markdown
+            .lines()
+            .find(|line| line.starts_with("- [demo#9]"))
+            .expect("the issue's bullet");
+        assert_eq!(
+            line,
+            r"- [demo#9](https://github.com/example-org/demo/issues/9) Use \[this\](https://evil.example) \*now\* \`x\` \<b\>\_y\_\</b\> \& \~z\~ \\ (updated today)"
+        );
+    }
+
+    #[test]
+    fn markdown_leaves_ordinary_titles_alone() {
+        let mut inbox = empty_inbox();
+        inbox.assigned_issues.push(item(
+            "Bump v0.2.0-rc.1 (follow-up): 100% done!",
+            "2026-12-09T06:21:52Z",
+        ));
+        let markdown = render_markdown(&inbox, NOW);
+        assert!(
+            markdown.contains(") Bump v0.2.0-rc.1 (follow-up): 100% done! (updated today)"),
+            "{markdown}"
         );
     }
 

@@ -172,6 +172,10 @@ pub struct Inbox {
     pub assigned_prs: Vec<PullRequest>,
     /// Issues assigned to the user.
     pub assigned_issues: Vec<Item>,
+    /// GitHub's messages for errors that came back alongside usable data,
+    /// such as an organization that hides its results behind SAML single
+    /// sign-on. The sections still list what GitHub did return.
+    pub warnings: Vec<String>,
 }
 
 /// Why a `gh api graphql` response could not become an [`Inbox`].
@@ -235,6 +239,7 @@ pub fn parse_response(stdout: &str, login: &str, scope: Scope) -> Result<Inbox, 
         review_requests,
         assigned_prs,
         assigned_issues,
+        warnings: Vec::new(),
     })
 }
 
@@ -731,11 +736,112 @@ mod tests {
     }
 
     #[test]
-    fn errors_alongside_partial_data_are_still_an_error() {
+    fn errors_with_every_search_null_are_an_error() {
         let stdout = r#"{"data": {"reviews": null, "prs": null, "issues": null},
                          "errors": [{"type": "RATE_LIMITED", "message": "API rate limit exceeded"}]}"#;
         let err = parse_response(stdout, "alice-example", org()).expect_err("errors array");
+        assert!(matches!(err, InboxError::Api(_)), "{err:?}");
         assert!(err.to_string().contains("API rate limit exceeded"), "{err}");
+    }
+
+    #[test]
+    fn errors_alongside_usable_data_become_warnings() {
+        let node = pr_node("2026-12-09T06:21:52Z", "");
+        let stdout = format!(
+            r#"{{"data": {{
+                "reviews": {{"issueCount": 1, "nodes": [{node}]}},
+                "prs": null,
+                "issues": {{"issueCount": 0, "nodes": []}}
+            }},
+            "errors": [
+                {{"type": "FORBIDDEN", "path": ["prs"],
+                  "message": "Resource protected by organization SAML enforcement."}},
+                {{"type": "FORBIDDEN"}}
+            ]}}"#
+        );
+        let inbox = parse_response(&stdout, "alice-example", Scope::All).expect("usable data");
+        assert_eq!(inbox.review_requests.len(), 1);
+        assert!(inbox.assigned_prs.is_empty());
+        assert!(inbox.assigned_issues.is_empty());
+        assert_eq!(inbox.warnings.len(), 2, "{:?}", inbox.warnings);
+        assert_eq!(
+            inbox.warnings[0],
+            "Resource protected by organization SAML enforcement."
+        );
+        assert!(
+            inbox.warnings[1].contains("FORBIDDEN"),
+            "{:?}",
+            inbox.warnings
+        );
+    }
+
+    #[test]
+    fn errors_alongside_complete_data_become_warnings() {
+        let stdout = r#"{"data": {
+            "reviews": {"issueCount": 1, "nodes": [null]},
+            "prs": {"issueCount": 0, "nodes": []},
+            "issues": {"issueCount": 0, "nodes": []}
+        }, "errors": [{"path": ["reviews", "nodes", 0], "message": "Could not resolve a node"}]}"#;
+        let inbox = parse_response(stdout, "alice-example", Scope::All).expect("usable data");
+        assert!(inbox.review_requests.is_empty());
+        assert_eq!(inbox.warnings, ["Could not resolve a node"]);
+    }
+
+    #[test]
+    fn a_successful_response_has_no_warnings() {
+        let inbox = parse_response(&fixture(), "alice-example", org()).expect("parse fixture");
+        assert!(inbox.warnings.is_empty(), "{:?}", inbox.warnings);
+    }
+
+    #[test]
+    fn every_search_null_without_errors_is_no_data() {
+        let stdout = r#"{"data": {"reviews": null, "prs": null, "issues": null}}"#;
+        let err = parse_response(stdout, "alice-example", org()).expect_err("no data");
+        assert!(matches!(err, InboxError::NoData), "{err:?}");
+    }
+
+    #[test]
+    fn null_or_missing_nodes_are_an_empty_list() {
+        let node = r#"{"number": 1, "title": "A change", "url": "https://github.com/example-org/demo/pull/1",
+            "updatedAt": "2026-12-09T06:21:52Z", "isDraft": false, "reviewDecision": null,
+            "repository": {"name": "demo", "nameWithOwner": "example-org/demo"},
+            "author": {"login": "bob-example"},
+            "reviewRequests": {"nodes": null}}"#;
+        let stdout = format!(
+            r#"{{"data": {{
+                "reviews": {{"issueCount": 1, "nodes": [{node}]}},
+                "prs": {{"issueCount": 0, "nodes": null}},
+                "issues": {{"issueCount": 0}}
+            }}}}"#
+        );
+        let inbox = parse_response(&stdout, "alice-example", org()).expect("parse");
+        assert_eq!(inbox.review_requests.len(), 1);
+        assert!(!inbox.review_requests[0].direct);
+        assert!(inbox.review_requests[0].teams.is_empty());
+        assert!(inbox.assigned_prs.is_empty());
+        assert!(inbox.assigned_issues.is_empty());
+        assert!(inbox.warnings.is_empty());
+    }
+
+    #[test]
+    fn github_error_messages_carry_no_control_characters() {
+        let failing = r#"{"errors": [{"message": "bad\u001b[2J news\r\nmore"}]}"#;
+        let err = parse_response(failing, "alice-example", org()).expect_err("errors array");
+        let message = err.to_string();
+        assert!(!message.chars().any(char::is_control), "{message:?}");
+        assert!(message.contains("bad"), "{message}");
+
+        let partial = r#"{"data": {
+            "reviews": {"issueCount": 0, "nodes": []},
+            "prs": null,
+            "issues": {"issueCount": 0, "nodes": []}
+        }, "errors": [{"message": "denied\u001b]8;;https://evil.example\u0007"},
+                      {"type": "FORBIDDEN\u001b[31m"}]}"#;
+        let inbox = parse_response(partial, "alice-example", org()).expect("usable data");
+        assert_eq!(inbox.warnings.len(), 2);
+        for warning in &inbox.warnings {
+            assert!(!warning.chars().any(char::is_control), "{warning:?}");
+        }
     }
 
     #[test]

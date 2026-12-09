@@ -1,0 +1,88 @@
+{
+  "data": {
+    "reviews": {
+      "issueCount": 2,
+      "nodes": [
+        {
+          "number": 51,
+          "title": "Bump the parser version",
+          "url": "https://github.com/example-org/widget-tools/pull/51",
+          "updatedAt": "2026-12-09T06:21:52Z",
+          "isDraft": false,
+          "reviewDecision": "APPROVED",
+          "repository": {
+            "name": "widget-tools",
+            "nameWithOwner": "example-org/widget-tools"
+          },
+          "author": {
+            "login": "carol-example"
+          },
+          "reviewRequests": {
+            "nodes": [
+              {
+                "requestedReviewer": {
+                  "__typename": "User",
+                  "login": "alice-example"
+                }
+              }
+            ]
+          }
+        },
+        null
+      ]
+    },
+    "prs": null,
+    "issues": {
+      "issueCount": 1,
+      "nodes": [
+        {
+          "number": 60,
+          "title": "Retry budget is not configurable",
+          "url": "https://github.com/example-org/widget-tools/issues/60",
+          "updatedAt": "2026-12-07T18:45:10Z",
+          "repository": {
+            "name": "widget-tools",
+            "nameWithOwner": "example-org/widget-tools"
+          },
+          "author": null
+        }
+      ]
+    }
+  },
+  "errors": [
+    {
+      "type": "FORBIDDEN",
+      "path": [
+        "reviews",
+        "nodes",
+        1
+      ],
+      "extensions": {
+        "saml_failure": true
+      },
+      "locations": [
+        {
+          "line": 2,
+          "column": 3
+        }
+      ],
+      "message": "Resource protected by organization SAML enforcement. You must grant your Personal Access token access to this organization."
+    },
+    {
+      "type": "FORBIDDEN",
+      "path": [
+        "prs"
+      ],
+      "extensions": {
+        "saml_failure": true
+      },
+      "locations": [
+        {
+          "line": 3,
+          "column": 3
+        }
+      ],
+      "message": "Resource protected by organization SAML enforcement. You must grant your Personal Access token access to this organization."
+    }
+  ]
+}
