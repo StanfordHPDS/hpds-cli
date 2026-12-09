@@ -1,12 +1,13 @@
 //! `gitignore-hygiene`: the repo's `.gitignore` is missing vaccinate
-//! patterns for the languages the repo actually uses. The pattern lists
-//! are the ones `hpds git vaccinate` writes, defined once, in `gitx`.
+//! patterns for the languages and tools the repo actually uses (R, Python,
+//! Quarto). The pattern lists are the ones `hpds git vaccinate` writes,
+//! defined once, in `gitx`.
 
 use std::collections::HashSet;
 
 use super::{Check, Finding, Severity, git_failed_finding, tracked_files};
 use crate::audit::AuditCtx;
-use crate::gitx::{PYTHON_PATTERNS, R_PATTERNS};
+use crate::gitx::{PYTHON_PATTERNS, QUARTO_PATTERNS, R_PATTERNS};
 
 pub(super) struct GitignoreHygiene;
 
@@ -28,6 +29,11 @@ impl Check for GitignoreHygiene {
                 PYTHON_PATTERNS,
                 tracked.iter().any(|p| is_python_file(p)),
             ),
+            (
+                "Quarto",
+                QUARTO_PATTERNS,
+                tracked.iter().any(|p| is_quarto_file(p)),
+            ),
         ]
         .into_iter()
         .filter_map(|(name, patterns, detected)| detected.then_some((name, patterns)))
@@ -38,9 +44,11 @@ impl Check for GitignoreHygiene {
 
         let gitignore = std::fs::read_to_string(ctx.repo.join(".gitignore")).unwrap_or_default();
         // Trailing-slash-insensitive: `__pycache__` covers `__pycache__/`.
+        // Leading-slash-insensitive too: a root-anchored `/.quarto/`, the
+        // form Quarto itself appends to a project's .gitignore, counts.
         let present: HashSet<&str> = gitignore
             .lines()
-            .map(|line| line.trim().trim_end_matches('/'))
+            .map(|line| line.trim().trim_start_matches('/').trim_end_matches('/'))
             .collect();
 
         let mut findings = Vec::new();
@@ -91,6 +99,11 @@ fn is_python_file(path: &str) -> bool {
         || name == "uv.lock"
         || name == "requirements.txt"
         || matches!(extension(path), Some("py" | "ipynb"))
+}
+
+/// Does this tracked path indicate the repo uses Quarto?
+fn is_quarto_file(path: &str) -> bool {
+    extension(path).is_some_and(|ext| ext.eq_ignore_ascii_case("qmd"))
 }
 
 #[cfg(test)]
@@ -180,6 +193,86 @@ mod tests {
 
         let findings = GitignoreHygiene.run(&ctx(&repo));
         assert_eq!(findings.len(), 2, "{findings:?}");
+    }
+
+    #[test]
+    fn quarto_repo_without_the_quarto_pattern_warns_and_names_it() {
+        let (_tmp, repo) = init_repo();
+        write(&repo, "report.qmd", "---\ntitle: report\n---\n");
+        commit_all(&repo, "add report", None);
+
+        let findings = GitignoreHygiene.run(&ctx(&repo));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Warn);
+        assert_eq!(
+            findings[0].message,
+            ".gitignore is missing the recommended Quarto patterns: .quarto/"
+        );
+        assert!(
+            findings[0]
+                .remediation
+                .contains("hpds git vaccinate --project"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn quarto_repo_ignoring_the_quarto_directory_is_clean() {
+        // With and without the trailing slash, and root-anchored, which is
+        // the form Quarto itself appends to a project's .gitignore.
+        for line in [".quarto", ".quarto/", "/.quarto/"] {
+            let (_tmp, repo) = init_repo();
+            write(&repo, "report.qmd", "---\ntitle: report\n---\n");
+            write(&repo, ".gitignore", &format!("{line}\n"));
+            commit_all(&repo, "add report", None);
+            assert_eq!(GitignoreHygiene.run(&ctx(&repo)), Vec::new(), "{line}");
+        }
+    }
+
+    #[test]
+    fn qmd_detection_ignores_extension_case_and_directory() {
+        let (_tmp, repo) = init_repo();
+        write(&repo, "slides/Deck.QMD", "---\ntitle: deck\n---\n");
+        commit_all(&repo, "add deck", None);
+
+        let findings = GitignoreHygiene.run(&ctx(&repo));
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(
+            findings[0].message.contains("Quarto patterns"),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn repos_without_qmd_files_get_no_quarto_finding() {
+        let (_tmp, repo) = init_repo();
+        write(&repo, "analysis.R", "1 + 1\n");
+        write(&repo, "script.py", "print(1)\n");
+        write(&repo, "notes/qmd", "a file named qmd, with no extension\n");
+        commit_all(&repo, "add code", None);
+
+        let findings = GitignoreHygiene.run(&ctx(&repo));
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(
+            findings.iter().all(|f| !f.message.contains("Quarto")),
+            "{findings:?}"
+        );
+    }
+
+    #[test]
+    fn quarto_and_r_repo_warns_once_for_each() {
+        let (_tmp, repo) = init_repo();
+        write(&repo, "analysis.R", "1 + 1\n");
+        write(&repo, "report.qmd", "---\ntitle: report\n---\n");
+        commit_all(&repo, "add both", None);
+
+        let findings = GitignoreHygiene.run(&ctx(&repo));
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings[0].message.contains("R patterns"), "{findings:?}");
+        assert!(
+            findings[1].message.contains("Quarto patterns"),
+            "{findings:?}"
+        );
     }
 
     #[test]

@@ -130,6 +130,12 @@ fn global_vaccinate_creates_home_gitignore_and_sets_config() {
     ] {
         assert_eq!(count_occurrences(&content, pat), 1, "missing {pat}");
     }
+    // Quarto working state.
+    assert_eq!(
+        count_occurrences(&content, ".quarto/"),
+        1,
+        "missing .quarto/"
+    );
     // core.excludesFile now points at the file we created.
     let configured = sb.excludes_file_config().expect("config should be set");
     assert_eq!(PathBuf::from(configured), ignore);
@@ -258,6 +264,41 @@ fn project_vaccinate_appends_to_repo_gitignore() {
     // The global ignore is untouched in --project mode.
     assert!(!sb.home().join(".gitignore").exists());
     assert_eq!(sb.excludes_file_config(), None);
+}
+
+#[test]
+fn project_vaccinate_adds_the_quarto_pattern_to_an_older_block() {
+    let sb = Sandbox::new();
+    sb.git(sb.work(), &["init"]);
+    // A block written before `.quarto/` joined the list: vaccinate once,
+    // then take the pattern back out.
+    sb.hpds(sb.work())
+        .args(["git", "vaccinate", "--project"])
+        .assert()
+        .success();
+    let ignore = sb.work().join(".gitignore");
+    let older: String = read(&ignore)
+        .lines()
+        .filter(|line| line.trim() != ".quarto/")
+        .map(|line| format!("{line}\n"))
+        .collect();
+    std::fs::write(&ignore, &older).unwrap();
+
+    sb.hpds(sb.work())
+        .args(["git", "vaccinate", "--project"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("added 1 ignore pattern(s)"))
+        .stdout(predicate::str::contains("already present"));
+
+    let content = read(&ignore);
+    assert_eq!(count_occurrences(&content, MARKER_BEGIN), 1);
+    assert_eq!(count_occurrences(&content, MARKER_END), 1);
+    assert_eq!(count_occurrences(&content, ".quarto/"), 1);
+    assert!(
+        content.ends_with(&format!(".quarto/\n{MARKER_END}\n")),
+        "{content}"
+    );
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! `hpds git vaccinate`: append R/Python/editor junk patterns to
+//! `hpds git vaccinate`: append R/Python/Quarto/editor junk patterns to
 //! the global git ignore (or the repo's `.gitignore` with `--project`),
 //! idempotently via a marker block.
 
@@ -35,6 +35,11 @@ pub(crate) const PYTHON_PATTERNS: &[&str] = &[
     ".ruff_cache/",
 ];
 
+/// Quarto ignore patterns: the `.quarto/` directory holds Quarto's working
+/// state (editor virtual documents, freeze and index data). Also consumed by
+/// the audit's gitignore-hygiene check.
+pub(crate) const QUARTO_PATTERNS: &[&str] = &[".quarto/"];
+
 /// General editor junk, vaccinated but not language-specific.
 const EDITOR_PATTERNS: &[&str] = &["*.swp", "*.swo", "*~", ".idea/", ".vscode/", "Thumbs.db"];
 
@@ -43,6 +48,7 @@ fn all_patterns() -> impl Iterator<Item = &'static str> {
     R_PATTERNS
         .iter()
         .chain(PYTHON_PATTERNS)
+        .chain(QUARTO_PATTERNS)
         .chain(EDITOR_PATTERNS)
         .copied()
 }
@@ -276,6 +282,33 @@ mod tests {
         let end_pos = outcome.content.find(MARKER_END).unwrap();
         let py_pos = outcome.content.find("__pycache__/").unwrap();
         assert!(py_pos < end_pos);
+    }
+
+    #[test]
+    fn quarto_working_state_is_among_the_vaccinated_patterns() {
+        let outcome = apply_patterns("");
+        assert!(outcome.added.contains(&".quarto/"), "{:?}", outcome.added);
+        assert_eq!(line_count(&outcome.content, ".quarto/"), 1);
+    }
+
+    #[test]
+    fn a_block_written_before_the_quarto_pattern_gains_it() {
+        // The block an hpds without the Quarto pattern wrote.
+        let older: Vec<&str> = all_patterns().filter(|p| *p != ".quarto/").collect();
+        let content = format!("{MARKER_BEGIN}\n{}\n{MARKER_END}\n", older.join("\n"));
+
+        let outcome = apply_patterns(&content);
+        assert_eq!(outcome.added, vec![".quarto/"]);
+        assert_eq!(outcome.already_present, older);
+        assert_eq!(line_count(&outcome.content, MARKER_BEGIN), 1);
+        assert_eq!(line_count(&outcome.content, MARKER_END), 1);
+        assert!(
+            outcome
+                .content
+                .ends_with(&format!(".quarto/\n{MARKER_END}\n")),
+            "{}",
+            outcome.content
+        );
     }
 
     #[test]

@@ -4,13 +4,13 @@ expression: "help_output(& [\"git\", \"--help\"])"
 ---
 Git helpers: sensible defaults and global ignore vaccination
 
-`setup` configures sensible git defaults and points you at gh auth; `vaccinate` adds R/Python/editor junk patterns to your global git ignore so they can never be committed.
+`setup` configures sensible git defaults and points you at gh auth; `vaccinate` adds R/Python/Quarto/editor junk patterns to your global git ignore so they can never be committed.
 
 Usage: hpds git [OPTIONS] <COMMAND>
 
 Commands:
   setup      Configure sensible git defaults and gh auth guidance
-  vaccinate  Add R/Python/editor junk patterns to the global git ignore
+  vaccinate  Add R/Python/Quarto/editor junk patterns to the global git ignore
   help       Print this message or the help of the given subcommand(s)
 
 Options:

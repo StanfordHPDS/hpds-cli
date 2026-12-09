@@ -246,7 +246,7 @@ Apply the lab's global git ignore patterns, configure sensible git defaults, and
 
 ```console
 $ hpds git vaccinate
-✓ added 21 ignore pattern(s) to ~/.gitignore
+✓ added 22 ignore pattern(s) to ~/.gitignore
 
 $ hpds git setup
 $ hpds repo create
