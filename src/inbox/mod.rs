@@ -12,6 +12,9 @@
 mod age;
 pub mod render;
 
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+
 /// How many results each search returns. A search reporting more matches
 /// than this marks the inbox as truncated.
 pub const PAGE_SIZE: u64 = 100;
@@ -19,7 +22,23 @@ pub const PAGE_SIZE: u64 = 100;
 /// The GraphQL document sent to `gh api graphql`. It takes the three search
 /// strings from [`search_queries`] as the `$reviews`, `$prs`, and `$issues`
 /// variables and returns one aliased search per section.
-pub const GRAPHQL_QUERY: &str = "";
+pub const GRAPHQL_QUERY: &str = r#"query($reviews: String!, $prs: String!, $issues: String!) {
+  reviews: search(query: $reviews, type: ISSUE, first: 100) { issueCount nodes { ...pr } }
+  prs: search(query: $prs, type: ISSUE, first: 100) { issueCount nodes { ...pr } }
+  issues: search(query: $issues, type: ISSUE, first: 100) {
+    issueCount
+    nodes { ... on Issue { number title url updatedAt repository { name nameWithOwner } author { login } } }
+  }
+}
+fragment pr on PullRequest {
+  number title url updatedAt isDraft reviewDecision
+  repository { name nameWithOwner }
+  author { login }
+  reviewRequests(first: 50) {
+    nodes { requestedReviewer { __typename ... on User { login } ... on Team { slug } } }
+  }
+}
+"#;
 
 /// Where the searches look.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,7 +52,10 @@ pub enum Scope {
 impl Scope {
     /// The name shown in report headers: the organization, or `GitHub`.
     pub fn label(&self) -> &str {
-        todo!()
+        match self {
+            Scope::Org(org) => org,
+            Scope::All => "GitHub",
+        }
     }
 }
 
@@ -53,15 +75,35 @@ impl SearchQueries {
     /// `api graphql` with the document and each search string as raw
     /// (`-f`) fields.
     pub fn gh_args(&self) -> Vec<String> {
-        todo!()
+        let mut args = vec!["api".to_string(), "graphql".to_string()];
+        for field in [
+            format!("query={GRAPHQL_QUERY}"),
+            format!("reviews={}", self.reviews),
+            format!("prs={}", self.prs),
+            format!("issues={}", self.issues),
+        ] {
+            args.push("-f".to_string());
+            args.push(field);
+        }
+        args
     }
 }
 
 /// Build the three search strings for `login` in `scope`. Archived
 /// repositories are excluded.
 pub fn search_queries(login: &str, scope: &Scope) -> SearchQueries {
-    let _ = (login, scope);
-    todo!()
+    let prefix = match scope {
+        Scope::Org(org) => format!("org:{org} "),
+        Scope::All => String::new(),
+    };
+    let search = |kind: &str, qualifier: &str| {
+        format!("{prefix}is:{kind} is:open archived:false {qualifier}:{login}")
+    };
+    SearchQueries {
+        reviews: search("pr", "review-requested"),
+        prs: search("pr", "assignee"),
+        issues: search("issue", "assignee"),
+    }
 }
 
 /// A repository as GitHub names it.
@@ -150,8 +192,238 @@ pub enum InboxError {
 /// the strings from [`search_queries`]) into an [`Inbox`] for `login` in
 /// `scope`.
 pub fn parse_response(stdout: &str, login: &str, scope: Scope) -> Result<Inbox, InboxError> {
-    let _ = (stdout, login, scope);
-    todo!()
+    // Read an object first: serde would also accept a JSON array as the
+    // fields of `RawResponse` in order.
+    let object: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(stdout).map_err(InboxError::Malformed)?;
+    let response: RawResponse =
+        serde_json::from_value(serde_json::Value::Object(object)).map_err(InboxError::Malformed)?;
+    if let Some(errors) = response.errors.filter(|errors| !errors.is_empty()) {
+        return Err(InboxError::Api(errors.iter().map(error_message).collect()));
+    }
+    let data = match response.data {
+        None | Some(serde_json::Value::Null) => return Err(InboxError::NoData),
+        Some(data) => data,
+    };
+    let data: RawData = serde_json::from_value(data).map_err(InboxError::Malformed)?;
+
+    let truncated = [&data.reviews, &data.prs, &data.issues]
+        .iter()
+        .any(|search| search.issue_count > PAGE_SIZE);
+
+    let mut review_requests = nodes::<RawPr>(data.reviews.nodes)?
+        .into_iter()
+        .map(|raw| review_request(raw, login))
+        .collect::<Vec<_>>();
+    let mut assigned_prs = nodes::<RawPr>(data.prs.nodes)?
+        .into_iter()
+        .map(pull_request)
+        .collect::<Vec<_>>();
+    let mut assigned_issues = nodes::<RawIssue>(data.issues.nodes)?
+        .into_iter()
+        .map(RawIssue::into_item)
+        .collect::<Vec<_>>();
+
+    sort_newest_first(&mut review_requests, |request| &request.pr.item);
+    sort_newest_first(&mut assigned_prs, |pr| &pr.item);
+    sort_newest_first(&mut assigned_issues, |item| item);
+
+    Ok(Inbox {
+        user: login.to_string(),
+        scope,
+        truncated,
+        review_requests,
+        assigned_prs,
+        assigned_issues,
+    })
+}
+
+/// The login GitHub shows for an account that no longer exists.
+const GHOST: &str = "ghost";
+
+/// GitHub's message for one GraphQL error, or the whole error object when
+/// it carries none.
+fn error_message(error: &serde_json::Value) -> String {
+    error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .map_or_else(|| error.to_string(), str::to_string)
+}
+
+/// The search result nodes of type `T`. GitHub returns `null` for a node
+/// it cannot show and `{}` for a node of a type the query does not select
+/// fields on; both are skipped. Any other node must have the shape `T`.
+fn nodes<T: DeserializeOwned>(raw: Vec<serde_json::Value>) -> Result<Vec<T>, InboxError> {
+    raw.into_iter()
+        .filter(|node| !(node.is_null() || node.as_object().is_some_and(|o| o.is_empty())))
+        .map(|node| serde_json::from_value(node).map_err(InboxError::Malformed))
+        .collect()
+}
+
+/// Sort entries by update time, newest first. Entries whose timestamp does
+/// not parse go last, in their original order.
+fn sort_newest_first<T>(entries: &mut [T], item: impl Fn(&T) -> &Item) {
+    entries
+        .sort_by_cached_key(|entry| std::cmp::Reverse(age::parse_rfc3339(&item(entry).updated_at)));
+}
+
+fn review_request(raw: RawPr, login: &str) -> ReviewRequest {
+    let mut direct = false;
+    let mut teams = Vec::new();
+    let reviewers = raw
+        .review_requests
+        .iter()
+        .flat_map(|requests| requests.nodes.iter().flatten())
+        .filter_map(|request| request.requested_reviewer.as_ref());
+    for reviewer in reviewers {
+        match reviewer {
+            RawReviewer::User { login: reviewer } => {
+                direct |= reviewer.eq_ignore_ascii_case(login);
+            }
+            RawReviewer::Team { slug } => teams.push(slug.clone()),
+            RawReviewer::Other => {}
+        }
+    }
+    ReviewRequest {
+        pr: pull_request(raw),
+        direct,
+        teams,
+    }
+}
+
+fn pull_request(raw: RawPr) -> PullRequest {
+    PullRequest {
+        item: Item {
+            number: raw.number,
+            title: raw.title,
+            url: raw.url,
+            repo: raw.repository.into_repo(),
+            author: author_login(raw.author),
+            updated_at: raw.updated_at,
+        },
+        is_draft: raw.is_draft,
+        review_decision: raw.review_decision,
+    }
+}
+
+fn author_login(author: Option<RawAuthor>) -> String {
+    author.map_or_else(|| GHOST.to_string(), |author| author.login)
+}
+
+// ---- the response as GitHub sends it ----------------------------------
+
+#[derive(Deserialize)]
+struct RawResponse {
+    #[serde(default)]
+    data: Option<serde_json::Value>,
+    #[serde(default)]
+    errors: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Deserialize)]
+struct RawData {
+    reviews: RawSearch,
+    prs: RawSearch,
+    issues: RawSearch,
+}
+
+#[derive(Deserialize)]
+struct RawSearch {
+    #[serde(rename = "issueCount")]
+    issue_count: u64,
+    nodes: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPr {
+    number: u64,
+    title: String,
+    url: String,
+    updated_at: String,
+    #[serde(default)]
+    is_draft: bool,
+    #[serde(default)]
+    review_decision: Option<String>,
+    repository: RawRepo,
+    #[serde(default)]
+    author: Option<RawAuthor>,
+    #[serde(default)]
+    review_requests: Option<RawReviewRequests>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawIssue {
+    number: u64,
+    title: String,
+    url: String,
+    updated_at: String,
+    repository: RawRepo,
+    #[serde(default)]
+    author: Option<RawAuthor>,
+}
+
+impl RawIssue {
+    fn into_item(self) -> Item {
+        Item {
+            number: self.number,
+            title: self.title,
+            url: self.url,
+            repo: self.repository.into_repo(),
+            author: author_login(self.author),
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawRepo {
+    name: String,
+    name_with_owner: String,
+}
+
+impl RawRepo {
+    fn into_repo(self) -> Repo {
+        Repo {
+            name: self.name,
+            name_with_owner: self.name_with_owner,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RawAuthor {
+    login: String,
+}
+
+#[derive(Deserialize)]
+struct RawReviewRequests {
+    #[serde(default)]
+    nodes: Vec<Option<RawReviewRequest>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawReviewRequest {
+    #[serde(default)]
+    requested_reviewer: Option<RawReviewer>,
+}
+
+/// A requested reviewer, told apart by its GraphQL `__typename`. Bots,
+/// mannequins, and any future reviewer type are ignored.
+#[derive(Deserialize)]
+#[serde(tag = "__typename")]
+enum RawReviewer {
+    User {
+        login: String,
+    },
+    Team {
+        slug: String,
+    },
+    #[serde(other)]
+    Other,
 }
 
 #[cfg(test)]
@@ -405,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unparseable_timestamp_sorts_last() {
+    fn an_unparsable_timestamp_sorts_last() {
         let node = format!(
             "{}, {}",
             pr_node("not a time", ""),

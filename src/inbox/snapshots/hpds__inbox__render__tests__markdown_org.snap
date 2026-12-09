@@ -1,0 +1,20 @@
+---
+source: src/inbox/render.rs
+expression: "render_markdown(&org_inbox(), NOW)"
+---
+# example-org dashboard for @alice-example
+
+## Review requests (3)
+
+- [widget-tools#51](https://github.com/example-org/widget-tools/pull/51) Bump the parser version (by @carol-example · updated today · approved)
+- [widget-tools#42](https://github.com/example-org/widget-tools/pull/42) Add a retry budget to the fetcher (by @bob-example · updated 1 day ago)
+- [survey-pipeline#7](https://github.com/example-org/survey-pipeline/pull/7) Document the weighting step (by @ghost · updated 19 days ago · draft · changes requested · via team methods-core, data-science)
+
+## Assigned PRs (1)
+
+- [notes-site#3](https://github.com/example-org/notes-site/pull/3) Fix broken links on the about page (by @alice-example · updated 8 days ago)
+
+## Assigned issues (2)
+
+- [widget-tools#60](https://github.com/example-org/widget-tools/issues/60) Retry budget is not configurable (updated 1 day ago)
+- [survey-pipeline#12](https://github.com/example-org/survey-pipeline/issues/12) Weights drift after the refresh (updated 69 days ago)

@@ -1,25 +1,337 @@
 //! The three inbox views: a terminal listing, a markdown report, and a
-//! stable JSON document. Every renderer takes the time it measures ages
-//! against, so output is deterministic.
+//! stable JSON document. The text and markdown renderers take the time
+//! they measure ages against, and the text renderer takes whether to use
+//! color, so output is deterministic.
+//!
+//! Text from GitHub (titles, logins, slugs, URLs) passes through
+//! [`printable`] before it reaches the text or markdown views, so a title
+//! carrying escape sequences cannot restyle or rewrite the terminal.
 
-use super::Inbox;
+use anstyle::{AnsiColor, Color, Style};
+use anyhow::Context;
+use serde::Serialize;
 
-/// Render the terminal listing.
+use super::age::{self, Freshness};
+use super::{Inbox, Item, PAGE_SIZE, PullRequest, ReviewRequest, Scope};
+use crate::ui::{HINT_STYLE, SUCCESS_STYLE, paint};
+
+const HEADER_STYLE: Style = Style::new().bold();
+const SECTION_STYLE: Style = Style::new()
+    .bold()
+    .fg_color(Some(Color::Ansi(AnsiColor::Magenta)));
+const LINK_STYLE: Style = HINT_STYLE.bold();
+const FRESH_STYLE: Style = SUCCESS_STYLE;
+const RECENT_STYLE: Style = Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow)));
+const DIM_STYLE: Style = Style::new().dimmed();
+
+/// Separates the parts of an entry's meta line.
+const META_SEPARATOR: &str = " · ";
+
+/// Render the terminal listing: a header, then the review requests,
+/// assigned pull requests, and assigned issues, each entry on two lines
+/// (`repo#number title`, then who opened it, how long ago it was updated,
+/// and its tags). With color, `repo#number` is an OSC 8 hyperlink to the
+/// entry; without it, the URL is printed on a third line and the output
+/// holds no escape sequences. The result has no trailing newline.
 pub fn render_text(inbox: &Inbox, now_unix_secs: i64, use_color: bool) -> String {
-    let _ = (inbox, now_unix_secs, use_color);
-    todo!()
+    let mut lines = vec![
+        format!(
+            "{}{}",
+            paint(HEADER_STYLE, &printable(inbox.scope.label()), use_color),
+            paint(
+                DIM_STYLE,
+                &format!(": waiting on @{}", printable(&inbox.user)),
+                use_color
+            ),
+        ),
+        String::new(),
+    ];
+    for (title, entries) in sections(inbox) {
+        lines.push(format!(
+            "{} {}",
+            paint(SECTION_STYLE, title, use_color),
+            paint(DIM_STYLE, &format!("({})", entries.len()), use_color),
+        ));
+        if entries.is_empty() {
+            lines.push(format!("  {}", paint(DIM_STYLE, "none", use_color)));
+        }
+        for entry in &entries {
+            let url = printable(&entry.item.url);
+            let label = entry.label(&inbox.scope);
+            let label = if use_color {
+                paint(LINK_STYLE, &hyperlink(&url, &label), true)
+            } else {
+                label
+            };
+            lines.push(format!("  {label} {}", printable(&entry.item.title)));
+            let (meta, days) = entry.meta(now_unix_secs);
+            if !meta.is_empty() {
+                lines.push(format!("    {}", paint(meta_style(days), &meta, use_color)));
+            }
+            if !use_color {
+                lines.push(format!("    {url}"));
+            }
+        }
+        lines.push(String::new());
+    }
+    finish(lines, inbox.truncated)
 }
 
-/// Render the markdown report.
+/// Render the markdown report: a `#` title, a `##` section per list, and
+/// one bullet per entry linking `repo#number` to the entry, followed by
+/// the title and the meta line in parentheses. The result has no trailing
+/// newline.
 pub fn render_markdown(inbox: &Inbox, now_unix_secs: i64) -> String {
-    let _ = (inbox, now_unix_secs);
-    todo!()
+    let mut lines = vec![
+        format!(
+            "# {} dashboard for @{}",
+            printable(inbox.scope.label()),
+            printable(&inbox.user)
+        ),
+        String::new(),
+    ];
+    for (title, entries) in sections(inbox) {
+        lines.push(format!("## {title} ({})", entries.len()));
+        lines.push(String::new());
+        if entries.is_empty() {
+            lines.push("_None._".to_string());
+        }
+        for entry in &entries {
+            let mut line = format!(
+                "- [{}]({}) {}",
+                entry.label(&inbox.scope),
+                printable(&entry.item.url),
+                printable(&entry.item.title),
+            );
+            let (meta, _) = entry.meta(now_unix_secs);
+            if !meta.is_empty() {
+                line.push_str(&format!(" ({meta})"));
+            }
+            lines.push(line);
+        }
+        lines.push(String::new());
+    }
+    finish(lines, inbox.truncated)
 }
 
 /// Render the inbox as pretty-printed JSON.
+///
+/// STABLE schema (consumed by tooling): `user`; `org` (the organization
+/// searched, or null when searching all of GitHub); `truncated`; and three
+/// arrays sorted newest update first. `assigned_issues` entries have
+/// `number`, `title`, `url`, `repo` (`owner/name`), `author` (`ghost` for
+/// a deleted account), and `updated_at` (RFC 3339, as GitHub sent it).
+/// `assigned_prs` entries add `is_draft` and `review_decision` (GitHub's
+/// value, such as `APPROVED`, or null). `review_requests` entries add
+/// `direct` (the user is requested by name) and `teams` (the slugs of the
+/// requested teams).
 pub fn render_json(inbox: &Inbox) -> anyhow::Result<String> {
-    let _ = inbox;
-    todo!()
+    #[derive(Serialize)]
+    struct ItemJson<'a> {
+        number: u64,
+        title: &'a str,
+        url: &'a str,
+        repo: &'a str,
+        author: &'a str,
+        updated_at: &'a str,
+    }
+
+    #[derive(Serialize)]
+    struct PullRequestJson<'a> {
+        #[serde(flatten)]
+        item: ItemJson<'a>,
+        is_draft: bool,
+        review_decision: Option<&'a str>,
+    }
+
+    #[derive(Serialize)]
+    struct ReviewRequestJson<'a> {
+        #[serde(flatten)]
+        pr: PullRequestJson<'a>,
+        direct: bool,
+        teams: &'a [String],
+    }
+
+    #[derive(Serialize)]
+    struct InboxJson<'a> {
+        user: &'a str,
+        org: Option<&'a str>,
+        truncated: bool,
+        review_requests: Vec<ReviewRequestJson<'a>>,
+        assigned_prs: Vec<PullRequestJson<'a>>,
+        assigned_issues: Vec<ItemJson<'a>>,
+    }
+
+    fn item(item: &Item) -> ItemJson<'_> {
+        ItemJson {
+            number: item.number,
+            title: &item.title,
+            url: &item.url,
+            repo: &item.repo.name_with_owner,
+            author: &item.author,
+            updated_at: &item.updated_at,
+        }
+    }
+
+    fn pull_request(pr: &PullRequest) -> PullRequestJson<'_> {
+        PullRequestJson {
+            item: item(&pr.item),
+            is_draft: pr.is_draft,
+            review_decision: pr.review_decision.as_deref(),
+        }
+    }
+
+    let json = InboxJson {
+        user: &inbox.user,
+        org: match &inbox.scope {
+            Scope::Org(org) => Some(org),
+            Scope::All => None,
+        },
+        truncated: inbox.truncated,
+        review_requests: inbox
+            .review_requests
+            .iter()
+            .map(|request| ReviewRequestJson {
+                pr: pull_request(&request.pr),
+                direct: request.direct,
+                teams: &request.teams,
+            })
+            .collect(),
+        assigned_prs: inbox.assigned_prs.iter().map(pull_request).collect(),
+        assigned_issues: inbox.assigned_issues.iter().map(item).collect(),
+    };
+    serde_json::to_string_pretty(&json).context("could not serialize the inbox to JSON")
+}
+
+/// One rendered entry: the shared fields plus what its section shows.
+struct Entry<'a> {
+    item: &'a Item,
+    /// Whether the meta line names the author (pull requests do, issues
+    /// do not).
+    show_author: bool,
+    /// Draft, review decision, and team tags, in display order.
+    tags: Vec<String>,
+}
+
+impl Entry<'_> {
+    /// `repo#number`, with the short repo name for an organization and
+    /// `owner/name` across all of GitHub.
+    fn label(&self, scope: &Scope) -> String {
+        let repo = match scope {
+            Scope::Org(_) => &self.item.repo.name,
+            Scope::All => &self.item.repo.name_with_owner,
+        };
+        format!("{}#{}", printable(repo), self.item.number)
+    }
+
+    /// The meta line and the entry's age in days. The age is `None`, and
+    /// the line leaves out the update time, when the timestamp does not
+    /// parse.
+    fn meta(&self, now_unix_secs: i64) -> (String, Option<i64>) {
+        let days = age::parse_rfc3339(&self.item.updated_at)
+            .map(|updated| age::age_days(updated, now_unix_secs));
+        let mut parts = Vec::new();
+        if self.show_author {
+            parts.push(format!("by @{}", printable(&self.item.author)));
+        }
+        if let Some(days) = days {
+            parts.push(format!("updated {}", age::age_label(days)));
+        }
+        parts.extend(self.tags.iter().cloned());
+        (parts.join(META_SEPARATOR), days)
+    }
+}
+
+/// The three sections in display order, with their entries.
+fn sections(inbox: &Inbox) -> [(&'static str, Vec<Entry<'_>>); 3] {
+    [
+        (
+            "Review requests",
+            inbox.review_requests.iter().map(review_entry).collect(),
+        ),
+        (
+            "Assigned PRs",
+            inbox.assigned_prs.iter().map(pr_entry).collect(),
+        ),
+        (
+            "Assigned issues",
+            inbox
+                .assigned_issues
+                .iter()
+                .map(|item| Entry {
+                    item,
+                    show_author: false,
+                    tags: Vec::new(),
+                })
+                .collect(),
+        ),
+    ]
+}
+
+fn pr_entry(pr: &PullRequest) -> Entry<'_> {
+    let mut tags = Vec::new();
+    if pr.is_draft {
+        tags.push("draft".to_string());
+    }
+    match pr.review_decision.as_deref() {
+        Some("APPROVED") => tags.push("approved".to_string()),
+        Some("CHANGES_REQUESTED") => tags.push("changes requested".to_string()),
+        _ => {}
+    }
+    Entry {
+        item: &pr.item,
+        show_author: true,
+        tags,
+    }
+}
+
+/// A review request's entry: its pull request's tags, plus the teams the
+/// request came through when the user is not requested by name.
+fn review_entry(request: &ReviewRequest) -> Entry<'_> {
+    let mut entry = pr_entry(&request.pr);
+    if !request.direct && !request.teams.is_empty() {
+        let teams: Vec<String> = request.teams.iter().map(|team| printable(team)).collect();
+        entry.tags.push(format!("via team {}", teams.join(", ")));
+    }
+    entry
+}
+
+/// The meta line style for an entry `days` old; dim when the age is
+/// unknown.
+fn meta_style(days: Option<i64>) -> Style {
+    match days.map(age::freshness) {
+        Some(Freshness::Fresh) => FRESH_STYLE,
+        Some(Freshness::Recent) => RECENT_STYLE,
+        Some(Freshness::Stale) | None => DIM_STYLE,
+    }
+}
+
+/// End a view: the truncation note after the last section's blank line,
+/// or nothing after the last section.
+fn finish(mut lines: Vec<String>, truncated: bool) -> String {
+    if truncated {
+        lines.push(format!(
+            "A section has more than {PAGE_SIZE} items; showing the first {PAGE_SIZE}."
+        ));
+    } else if lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// An OSC 8 terminal hyperlink: `text`, clickable through to `url` in
+/// terminals that support it and shown as plain `text` elsewhere.
+fn hyperlink(url: &str, text: &str) -> String {
+    format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
+}
+
+/// `text` with every control character replaced by U+FFFD, so text from
+/// GitHub cannot carry escape sequences, carriage returns, or line breaks
+/// into the output.
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+        .collect()
 }
 
 #[cfg(test)]
@@ -196,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unparseable_timestamp_renders_without_an_age() {
+    fn an_unparsable_timestamp_renders_without_an_age() {
         let mut inbox = empty_inbox();
         inbox.assigned_prs.push(PullRequest {
             item: item("Odd clock", "sometime"),
