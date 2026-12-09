@@ -184,10 +184,11 @@ pub enum InboxError {
     /// The output is not JSON, or not the shape the query asks for.
     #[error("could not parse the GitHub GraphQL response")]
     Malformed(#[source] serde_json::Error),
-    /// GitHub answered with GraphQL errors.
+    /// GitHub answered with GraphQL errors and no search results. The
+    /// messages carry no control characters.
     #[error("GitHub returned an error: {}", .0.join("; "))]
     Api(Vec<String>),
-    /// The response carries neither data nor errors.
+    /// The response carries neither search results nor errors.
     #[error("the GitHub GraphQL response has no data")]
     NoData,
 }
@@ -195,6 +196,13 @@ pub enum InboxError {
 /// Parse the stdout of `gh api graphql` (run with [`GRAPHQL_QUERY`] and
 /// the strings from [`search_queries`]) into an [`Inbox`] for `login` in
 /// `scope`.
+///
+/// GitHub can answer with errors alongside data, for example when an
+/// organization's SAML single sign-on hides some results. While at least
+/// one search came back, the inbox holds what did, and GitHub's messages
+/// become its [`Inbox::warnings`]; a search that came back as `null`
+/// leaves its section empty. With no search results at all, errors make
+/// this an [`InboxError::Api`].
 pub fn parse_response(stdout: &str, login: &str, scope: Scope) -> Result<Inbox, InboxError> {
     // Read an object first: serde would also accept a JSON array as the
     // fields of `RawResponse` in order.
@@ -202,28 +210,34 @@ pub fn parse_response(stdout: &str, login: &str, scope: Scope) -> Result<Inbox, 
         serde_json::from_str(stdout).map_err(InboxError::Malformed)?;
     let response: RawResponse =
         serde_json::from_value(serde_json::Value::Object(object)).map_err(InboxError::Malformed)?;
-    if let Some(errors) = response.errors.filter(|errors| !errors.is_empty()) {
-        return Err(InboxError::Api(errors.iter().map(error_message).collect()));
-    }
+    let errors = error_messages(response.errors.as_deref().unwrap_or_default());
     let data = match response.data {
-        None | Some(serde_json::Value::Null) => return Err(InboxError::NoData),
-        Some(data) => data,
+        None | Some(serde_json::Value::Null) => RawData::default(),
+        Some(data) => serde_json::from_value(data).map_err(InboxError::Malformed)?,
     };
-    let data: RawData = serde_json::from_value(data).map_err(InboxError::Malformed)?;
+    if data.is_empty() {
+        return Err(if errors.is_empty() {
+            InboxError::NoData
+        } else {
+            InboxError::Api(errors)
+        });
+    }
 
-    let truncated = [&data.reviews, &data.prs, &data.issues]
+    let [reviews, prs, issues] =
+        [data.reviews, data.prs, data.issues].map(Option::unwrap_or_default);
+    let truncated = [&reviews, &prs, &issues]
         .iter()
         .any(|search| search.issue_count > PAGE_SIZE);
 
-    let mut review_requests = nodes::<RawPr>(data.reviews.nodes)?
+    let mut review_requests = nodes::<RawPr>(reviews.nodes)?
         .into_iter()
         .map(|raw| review_request(raw, login))
         .collect::<Vec<_>>();
-    let mut assigned_prs = nodes::<RawPr>(data.prs.nodes)?
+    let mut assigned_prs = nodes::<RawPr>(prs.nodes)?
         .into_iter()
         .map(pull_request)
         .collect::<Vec<_>>();
-    let mut assigned_issues = nodes::<RawIssue>(data.issues.nodes)?
+    let mut assigned_issues = nodes::<RawIssue>(issues.nodes)?
         .into_iter()
         .map(RawIssue::into_item)
         .collect::<Vec<_>>();
@@ -239,27 +253,48 @@ pub fn parse_response(stdout: &str, login: &str, scope: Scope) -> Result<Inbox, 
         review_requests,
         assigned_prs,
         assigned_issues,
-        warnings: Vec::new(),
+        warnings: errors,
     })
+}
+
+/// `text` with every control character replaced by U+FFFD, so text from
+/// GitHub cannot carry escape sequences, carriage returns, or line breaks
+/// into the output.
+pub fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+        .collect()
 }
 
 /// The login GitHub shows for an account that no longer exists.
 const GHOST: &str = "ghost";
 
-/// GitHub's message for one GraphQL error, or the whole error object when
-/// it carries none.
-fn error_message(error: &serde_json::Value) -> String {
-    error
-        .get("message")
-        .and_then(serde_json::Value::as_str)
-        .map_or_else(|| error.to_string(), str::to_string)
+/// GitHub's message for each GraphQL error, or the whole error object
+/// when it carries none, made [`printable`]. A message repeated across
+/// errors (one per hidden result, say) is kept once.
+fn error_messages(errors: &[serde_json::Value]) -> Vec<String> {
+    let mut messages: Vec<String> = Vec::new();
+    for error in errors {
+        let message = printable(
+            &error
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .map_or_else(|| error.to_string(), str::to_string),
+        );
+        if !messages.contains(&message) {
+            messages.push(message);
+        }
+    }
+    messages
 }
 
-/// The search result nodes of type `T`. GitHub returns `null` for a node
-/// it cannot show and `{}` for a node of a type the query does not select
-/// fields on; both are skipped. Any other node must have the shape `T`.
-fn nodes<T: DeserializeOwned>(raw: Vec<serde_json::Value>) -> Result<Vec<T>, InboxError> {
-    raw.into_iter()
+/// The search result nodes of type `T`, where `null` or a missing list is
+/// empty. GitHub returns `null` for a node it cannot show and `{}` for a
+/// node of a type the query does not select fields on; both are skipped.
+/// Any other node must have the shape `T`.
+fn nodes<T: DeserializeOwned>(raw: Option<Vec<serde_json::Value>>) -> Result<Vec<T>, InboxError> {
+    raw.unwrap_or_default()
+        .into_iter()
         .filter(|node| !(node.is_null() || node.as_object().is_some_and(|o| o.is_empty())))
         .map(|node| serde_json::from_value(node).map_err(InboxError::Malformed))
         .collect()
@@ -278,7 +313,7 @@ fn review_request(raw: RawPr, login: &str) -> ReviewRequest {
     let reviewers = raw
         .review_requests
         .iter()
-        .flat_map(|requests| requests.nodes.iter().flatten())
+        .flat_map(|requests| requests.nodes.iter().flatten().flatten())
         .filter_map(|request| request.requested_reviewer.as_ref());
     for reviewer in reviewers {
         match reviewer {
@@ -325,18 +360,31 @@ struct RawResponse {
     errors: Option<Vec<serde_json::Value>>,
 }
 
-#[derive(Deserialize)]
+/// The three aliased searches; GitHub sends `null` for one it could not
+/// run.
+#[derive(Deserialize, Default)]
 struct RawData {
-    reviews: RawSearch,
-    prs: RawSearch,
-    issues: RawSearch,
+    #[serde(default)]
+    reviews: Option<RawSearch>,
+    #[serde(default)]
+    prs: Option<RawSearch>,
+    #[serde(default)]
+    issues: Option<RawSearch>,
 }
 
-#[derive(Deserialize)]
+impl RawData {
+    /// Whether no search came back at all.
+    fn is_empty(&self) -> bool {
+        self.reviews.is_none() && self.prs.is_none() && self.issues.is_none()
+    }
+}
+
+#[derive(Deserialize, Default)]
 struct RawSearch {
     #[serde(rename = "issueCount")]
     issue_count: u64,
-    nodes: Vec<serde_json::Value>,
+    #[serde(default)]
+    nodes: Option<Vec<serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
@@ -406,7 +454,7 @@ struct RawAuthor {
 #[derive(Deserialize)]
 struct RawReviewRequests {
     #[serde(default)]
-    nodes: Vec<Option<RawReviewRequest>>,
+    nodes: Option<Vec<Option<RawReviewRequest>>>,
 }
 
 #[derive(Deserialize)]

@@ -252,6 +252,39 @@ $ hpds git setup
 $ hpds repo create
 ```
 
+### What is waiting on you
+
+List the open GitHub work waiting on you in the lab's organization: pull requests requesting your review (by name or through a team), pull requests assigned to you, and issues assigned to you.
+Each section lists the most recently updated work first.
+It needs the GitHub CLI, logged in with `gh auth login`.
+
+```console
+$ hpds inbox
+StanfordHPDS: waiting on @alice-example
+
+Review requests (2)
+  widget-tools#51 Bump the parser version
+    by @carol-example · updated today · approved
+  survey-pipeline#7 Document the weighting step
+    by @bob-example · updated 19 days ago · draft · via team methods-core
+
+Assigned PRs (0)
+  none
+
+Assigned issues (1)
+  widget-tools#60 Retry budget is not configurable
+    updated 1 day ago
+```
+
+In a terminal, each `repo#number` is a link to its pull request or issue.
+With color off (`--no-color`, `NO_COLOR`, or output piped to another program), the URL follows on a line of its own.
+Pass `--org <ORG>` to search another organization, `--all` to search everything on GitHub you can see, `--format markdown` for a linked report, or `--format json` for scripts:
+
+```console
+$ hpds inbox --all
+$ hpds inbox --format json
+```
+
 ## Documentation
 
 - [docs/audit-bot.md](docs/audit-bot.md): how the audit bot files issues and comments on pull requests.

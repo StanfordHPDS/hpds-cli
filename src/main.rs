@@ -6,13 +6,6 @@ mod audit;
 mod cli;
 mod config;
 mod gitx;
-// No command calls the inbox core yet, so outside its unit tests every item
-// in it is unused. Remove this expectation when `hpds inbox` calls it; if
-// every item becomes used first, the unfulfilled expectation fails the build.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no command calls the inbox core yet")
-)]
 mod inbox;
 mod install;
 mod setup;

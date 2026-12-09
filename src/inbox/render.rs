@@ -5,14 +5,16 @@
 //!
 //! Text from GitHub (titles, logins, slugs, URLs) passes through
 //! [`printable`] before it reaches the text or markdown views, so a title
-//! carrying escape sequences cannot restyle or rewrite the terminal.
+//! carrying escape sequences cannot restyle or rewrite the terminal. The
+//! markdown view also escapes markdown syntax in titles, so a title cannot
+//! hide a link behind other text, embed HTML, or add formatting.
 
 use anstyle::{AnsiColor, Color, Style};
 use anyhow::Context;
 use serde::Serialize;
 
 use super::age::{self, Freshness};
-use super::{Inbox, Item, PAGE_SIZE, PullRequest, ReviewRequest, Scope};
+use super::{Inbox, Item, PAGE_SIZE, PullRequest, ReviewRequest, Scope, printable};
 use crate::ui::{HINT_STYLE, SUCCESS_STYLE, paint};
 
 const HEADER_STYLE: Style = Style::new().bold();
@@ -32,7 +34,9 @@ const META_SEPARATOR: &str = " · ";
 /// (`repo#number title`, then who opened it, how long ago it was updated,
 /// and its tags). With color, `repo#number` is an OSC 8 hyperlink to the
 /// entry; without it, the URL is printed on a third line and the output
-/// holds no escape sequences. The result has no trailing newline.
+/// holds no escape sequences. The listing leaves out the
+/// [`truncation_note`] and [`Inbox::warnings`], which the caller reports
+/// on their own. The result has no trailing newline.
 pub fn render_text(inbox: &Inbox, now_unix_secs: i64, use_color: bool) -> String {
     let mut lines = vec![
         format!(
@@ -74,19 +78,20 @@ pub fn render_text(inbox: &Inbox, now_unix_secs: i64, use_color: bool) -> String
         }
         lines.push(String::new());
     }
-    finish(lines, inbox.truncated)
+    finish(lines, false)
 }
 
 /// Render the markdown report: a `#` title, a `##` section per list, and
 /// one bullet per entry linking `repo#number` to the entry, followed by
-/// the title and the meta line in parentheses. The result has no trailing
-/// newline.
+/// the title (with its markdown syntax escaped) and the meta line in
+/// parentheses. A truncated report ends with the [`truncation_note`]. The
+/// result has no trailing newline.
 pub fn render_markdown(inbox: &Inbox, now_unix_secs: i64) -> String {
     let mut lines = vec![
         format!(
             "# {} dashboard for @{}",
-            printable(inbox.scope.label()),
-            printable(&inbox.user)
+            escape_markdown(&printable(inbox.scope.label())),
+            escape_markdown(&printable(&inbox.user))
         ),
         String::new(),
     ];
@@ -101,7 +106,7 @@ pub fn render_markdown(inbox: &Inbox, now_unix_secs: i64) -> String {
                 "- [{}]({}) {}",
                 entry.label(&inbox.scope),
                 printable(&entry.item.url),
-                printable(&entry.item.title),
+                escape_markdown(&printable(&entry.item.title)),
             );
             let (meta, _) = entry.meta(now_unix_secs);
             if !meta.is_empty() {
@@ -310,9 +315,7 @@ fn meta_style(days: Option<i64>) -> Style {
 /// or nothing after the last section.
 fn finish(mut lines: Vec<String>, truncated: bool) -> String {
     if truncated {
-        lines.push(format!(
-            "A section has more than {PAGE_SIZE} items; showing the first {PAGE_SIZE}."
-        ));
+        lines.push(truncation_note());
     } else if lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
@@ -322,22 +325,31 @@ fn finish(mut lines: Vec<String>, truncated: bool) -> String {
 /// The note for a truncated inbox, which says that a section shows only
 /// its first page of results.
 pub fn truncation_note() -> String {
-    todo!()
+    format!("A section has more than {PAGE_SIZE} items; showing the first {PAGE_SIZE}.")
+}
+
+/// `text` with a backslash before each character that could start markdown
+/// formatting, a link, an HTML tag, or an entity in the middle of a line.
+/// Other punctuation, which is inert there, is left alone so the source
+/// stays readable.
+fn escape_markdown(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(
+            c,
+            '\\' | '`' | '*' | '_' | '[' | ']' | '<' | '>' | '&' | '~'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 /// An OSC 8 terminal hyperlink: `text`, clickable through to `url` in
 /// terminals that support it and shown as plain `text` elsewhere.
 fn hyperlink(url: &str, text: &str) -> String {
     format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
-}
-
-/// `text` with every control character replaced by U+FFFD, so text from
-/// GitHub cannot carry escape sequences, carriage returns, or line breaks
-/// into the output.
-fn printable(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
-        .collect()
 }
 
 #[cfg(test)]

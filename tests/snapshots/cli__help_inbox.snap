@@ -1,0 +1,39 @@
+---
+source: tests/cli.rs
+expression: "help_output(& [\"inbox\", \"--help\"])"
+---
+List open GitHub work waiting on you: review requests, assigned PRs, assigned issues
+
+Searches one GitHub organization (--org), or all of GitHub with --all, for open pull requests requesting your review (by name or through a team), open pull requests assigned to you, and open issues assigned to you. The searches travel in one request through `gh`, which must be authenticated. Each section lists the most recently updated work first. --format markdown prints a linked report; --format json prints a stable schema for scripts.
+
+Usage: hpds inbox [OPTIONS]
+
+Options:
+      --org <ORG>
+          GitHub organization to search
+          
+          [default: StanfordHPDS]
+
+  -v, --verbose
+          Show more detail (underlying commands, tool names)
+
+      --all
+          Search all of GitHub instead of one organization
+
+  -q, --quiet
+          Suppress all output except errors
+
+      --format <FORMAT>
+          Output format
+          
+          [default: text]
+          [possible values: text, markdown, json]
+
+      --no-color
+          Disable colored output
+
+      --config <PATH>
+          Use this config file instead of discovering hpds.toml
+
+  -h, --help
+          Print help (see a summary with '-h')
