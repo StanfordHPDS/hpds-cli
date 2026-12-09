@@ -2,9 +2,9 @@
 source: tests/cli.rs
 expression: "help_output(& [\"git\", \"vaccinate\", \"--help\"])"
 ---
-Add R/Python/editor junk patterns to the global git ignore
+Add R/Python/Quarto/editor junk patterns to the global git ignore
 
-Appends the lab's ignore patterns (R/Python/editor droppings) to your global git ignore so they are never committed to any repo. Pass --project to write to this repo's .gitignore instead.
+Appends the lab's ignore patterns (R/Python/Quarto/editor droppings) to your global git ignore so they are never committed to any repo. Pass --project to write to this repo's .gitignore instead.
 
 Usage: hpds git vaccinate [OPTIONS]
 

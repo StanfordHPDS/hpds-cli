@@ -1,12 +1,13 @@
 //! `gitignore-hygiene`: the repo's `.gitignore` is missing vaccinate
-//! patterns for the languages the repo actually uses. The pattern lists
-//! are the ones `hpds git vaccinate` writes, defined once, in `gitx`.
+//! patterns for the languages and tools the repo actually uses (R, Python,
+//! Quarto). The pattern lists are the ones `hpds git vaccinate` writes,
+//! defined once, in `gitx`.
 
 use std::collections::HashSet;
 
 use super::{Check, Finding, Severity, git_failed_finding, tracked_files};
 use crate::audit::AuditCtx;
-use crate::gitx::{PYTHON_PATTERNS, R_PATTERNS};
+use crate::gitx::{PYTHON_PATTERNS, QUARTO_PATTERNS, R_PATTERNS};
 
 pub(super) struct GitignoreHygiene;
 
@@ -28,6 +29,11 @@ impl Check for GitignoreHygiene {
                 PYTHON_PATTERNS,
                 tracked.iter().any(|p| is_python_file(p)),
             ),
+            (
+                "Quarto",
+                QUARTO_PATTERNS,
+                tracked.iter().any(|p| is_quarto_file(p)),
+            ),
         ]
         .into_iter()
         .filter_map(|(name, patterns, detected)| detected.then_some((name, patterns)))
@@ -38,9 +44,11 @@ impl Check for GitignoreHygiene {
 
         let gitignore = std::fs::read_to_string(ctx.repo.join(".gitignore")).unwrap_or_default();
         // Trailing-slash-insensitive: `__pycache__` covers `__pycache__/`.
+        // Leading-slash-insensitive too: a root-anchored `/.quarto/`, the
+        // form Quarto itself appends to a project's .gitignore, counts.
         let present: HashSet<&str> = gitignore
             .lines()
-            .map(|line| line.trim().trim_end_matches('/'))
+            .map(|line| line.trim().trim_start_matches('/').trim_end_matches('/'))
             .collect();
 
         let mut findings = Vec::new();
@@ -91,6 +99,11 @@ fn is_python_file(path: &str) -> bool {
         || name == "uv.lock"
         || name == "requirements.txt"
         || matches!(extension(path), Some("py" | "ipynb"))
+}
+
+/// Does this tracked path indicate the repo uses Quarto?
+fn is_quarto_file(path: &str) -> bool {
+    extension(path).is_some_and(|ext| ext.eq_ignore_ascii_case("qmd"))
 }
 
 #[cfg(test)]

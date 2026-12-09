@@ -20,11 +20,11 @@ pub enum GitCommand {
     /// --name/--email), reports your gh authentication state, and offers to
     /// vaccinate the global git ignore.
     Setup(SetupArgs),
-    /// Add R/Python/editor junk patterns to the global git ignore
+    /// Add R/Python/Quarto/editor junk patterns to the global git ignore
     ///
-    /// Appends the lab's ignore patterns (R/Python/editor droppings) to your
-    /// global git ignore so they are never committed to any repo. Pass
-    /// --project to write to this repo's .gitignore instead.
+    /// Appends the lab's ignore patterns (R/Python/Quarto/editor droppings)
+    /// to your global git ignore so they are never committed to any repo.
+    /// Pass --project to write to this repo's .gitignore instead.
     Vaccinate(VaccinateArgs),
 }
 
@@ -229,7 +229,7 @@ fn report_gh_auth() -> anyhow::Result<()> {
 fn offer_vaccinate(yes: bool) -> anyhow::Result<()> {
     if !yes
         && !ui::confirm(
-            "Vaccinate the global git ignore against R/Python/editor junk files?",
+            "Vaccinate the global git ignore against R/Python/Quarto/editor junk files?",
             true,
         )?
     {

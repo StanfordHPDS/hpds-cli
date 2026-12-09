@@ -1,4 +1,4 @@
-//! `hpds git vaccinate`: append R/Python/editor junk patterns to
+//! `hpds git vaccinate`: append R/Python/Quarto/editor junk patterns to
 //! the global git ignore (or the repo's `.gitignore` with `--project`),
 //! idempotently via a marker block.
 
@@ -35,6 +35,11 @@ pub(crate) const PYTHON_PATTERNS: &[&str] = &[
     ".ruff_cache/",
 ];
 
+/// Quarto ignore patterns: the `.quarto/` directory holds Quarto's working
+/// state (editor virtual documents, freeze and index data). Also consumed by
+/// the audit's gitignore-hygiene check.
+pub(crate) const QUARTO_PATTERNS: &[&str] = &[".quarto/"];
+
 /// General editor junk, vaccinated but not language-specific.
 const EDITOR_PATTERNS: &[&str] = &["*.swp", "*.swo", "*~", ".idea/", ".vscode/", "Thumbs.db"];
 
@@ -43,6 +48,7 @@ fn all_patterns() -> impl Iterator<Item = &'static str> {
     R_PATTERNS
         .iter()
         .chain(PYTHON_PATTERNS)
+        .chain(QUARTO_PATTERNS)
         .chain(EDITOR_PATTERNS)
         .copied()
 }

@@ -101,8 +101,8 @@ pub enum Command {
     /// Git helpers: sensible defaults and global ignore vaccination
     ///
     /// `setup` configures sensible git defaults and points you at gh auth;
-    /// `vaccinate` adds R/Python/editor junk patterns to your global git
-    /// ignore so they can never be committed.
+    /// `vaccinate` adds R/Python/Quarto/editor junk patterns to your global
+    /// git ignore so they can never be committed.
     Git(git::GitArgs),
     /// GitHub repository helpers
     ///
