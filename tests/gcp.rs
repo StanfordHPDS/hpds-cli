@@ -1078,3 +1078,32 @@ fn ssh_to_an_instance_that_no_longer_exists_points_at_remove() {
         .stderr(predicate::str::contains("hpds gcp remove alpha"));
     assert!(!ran_ssh(&env));
 }
+
+#[test]
+fn add_with_a_dangling_registry_link_fails_before_calling_gcloud() {
+    let env = setup();
+    fs::create_dir_all(&env.config_dir).expect("create config dir");
+    std::os::unix::fs::symlink(env.config_dir.join("missing.toml"), registry_path(&env))
+        .expect("create dangling link");
+    hpds(&env)
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "example-lab-analysis",
+            "--instance",
+            "alpha-workbench",
+            "--zone",
+            "us-west1-b",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("gcp.toml"))
+        .stderr(predicate::str::contains("missing.toml"))
+        .stderr(predicate::str::contains("hint:"));
+    assert!(
+        gcloud_log(&env).is_empty(),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+}

@@ -750,5 +750,61 @@ mod tests {
         let err = two_entries().save(&path).unwrap_err();
         let out = render_error(&err, false);
         assert!(out.contains(&path.display().to_string()), "out was: {out}");
+        // Where the temp dir's path holds a symlink (macOS `/var` is
+        // `/private/var`), the canonical form must not appear: only a
+        // symlinked registry file is followed.
+        let canonical = std::fs::canonicalize(dir.path()).unwrap().join(FILE_NAME);
+        if canonical != path {
+            assert!(
+                !out.contains(&canonical.display().to_string()),
+                "out was: {out}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_through_a_symlinked_directory_keeps_the_path_as_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let linked = dir.path().join("linked");
+        std::os::unix::fs::symlink(&real, &linked).unwrap();
+        // A directory where the file belongs makes the final rename fail.
+        std::fs::create_dir(real.join(FILE_NAME)).unwrap();
+        let path = linked.join(FILE_NAME);
+
+        let err = two_entries().save(&path).unwrap_err();
+        let out = render_error(&err, false);
+        assert!(out.contains(&path.display().to_string()), "out was: {out}");
+        assert!(
+            !out.contains(&real.join(FILE_NAME).display().to_string()),
+            "out was: {out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlinked_registry_is_an_error_naming_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dotfiles").join("gcp.toml");
+        let link = dir.path().join(FILE_NAME);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let err = Registry::load(&link).unwrap_err();
+        let out = render_error(&err, false);
+        assert!(out.contains(&link.display().to_string()), "out was: {out}");
+        assert!(
+            out.contains(&target.display().to_string()),
+            "out was: {out}"
+        );
+        let hint = out
+            .lines()
+            .find(|line| line.starts_with("hint:"))
+            .unwrap_or_else(|| panic!("no hint in: {out}"));
+        assert!(
+            hint.contains(&link.display().to_string()),
+            "hint was: {hint}"
+        );
     }
 }
