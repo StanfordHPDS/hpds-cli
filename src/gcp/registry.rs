@@ -89,39 +89,25 @@ impl Registry {
             .with_context(|| format!("could not parse `{}`", path.display()))
             .hint(FIX_FILE_HINT)?;
         for (nickname, entry) in &registry.instances {
-            let problem = nickname_problem(nickname).or_else(|| {
-                (nickname.trim() != nickname).then_some("starts or ends with whitespace")
-            });
-            if let Some(problem) = problem {
-                return Err(anyhow::anyhow!(
-                    "`{}` saves an instance under the nickname {nickname:?}, which {problem}",
-                    path.display()
-                ))
-                .hint(FIX_FILE_HINT);
-            }
-            let fields = [
-                ("project", &entry.project),
-                ("zone", &entry.zone),
-                ("instance", &entry.instance),
-            ];
-            if let Some((field, _)) = fields.iter().find(|(_, value)| value.trim().is_empty()) {
-                return Err(anyhow::anyhow!(
-                    "`{}`: the saved instance `{nickname}` has an empty {field}",
-                    path.display()
-                ))
-                .hint(FIX_FILE_HINT);
+            if let Some(problem) = entry_problem(nickname, entry) {
+                return Err(anyhow::anyhow!("`{}`: {problem}", path.display())).hint(FIX_FILE_HINT);
             }
         }
         Ok(registry)
     }
 
     /// Write the registry to `path` atomically, creating its directory.
-    /// An existing file is replaced at its resolved location, so a
-    /// symlinked registry stays a symlink.
+    /// A symlinked registry is replaced at the file it points to, so the
+    /// link stays a link.
     pub(crate) fn save(&self, path: &Path) -> anyhow::Result<()> {
-        let target = match std::fs::canonicalize(path) {
-            Ok(target) => target,
-            Err(_) => path.to_path_buf(),
+        let is_symlink =
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
+        let target = if is_symlink {
+            std::fs::canonicalize(path)
+                .with_context(|| format!("could not follow the link `{}`", path.display()))
+                .hint(FIX_FILE_HINT)?
+        } else {
+            path.to_path_buf()
         };
         let path = target.as_path();
         let dir = match path.parent() {
@@ -149,12 +135,20 @@ impl Registry {
         self.instances.get(nickname)
     }
 
-    /// Save `entry` under `nickname`, returning the entry it replaced.
+    /// Save `entry` under `nickname`, returning the entry it replaced. An
+    /// entry that [`Registry::load`] would refuse is an error, so a saved
+    /// registry always loads again.
     pub(crate) fn insert(
         &mut self,
         nickname: String,
         entry: SavedInstance,
     ) -> anyhow::Result<Option<SavedInstance>> {
+        if let Some(problem) = entry_problem(&nickname, &entry) {
+            return Err(anyhow::anyhow!("cannot save this instance: {problem}")).hint(
+                "use a nickname and project, zone, and instance names that start with a letter \
+                 or digit, with no surrounding spaces or control characters",
+            );
+        }
         Ok(self.instances.insert(nickname, entry))
     }
 
@@ -174,26 +168,52 @@ impl Registry {
     }
 }
 
-/// Why `nickname` breaks the nickname rules, if it does: it must not be
-/// empty, start with `-` (it would read as a flag on the command line), or
-/// hold control characters.
-fn nickname_problem(nickname: &str) -> Option<&'static str> {
-    if nickname.trim().is_empty() {
+/// Why `value` cannot be saved as a nickname or as a project, zone, or
+/// instance name, if it cannot: it must not be empty, have surrounding
+/// whitespace, start with `-` (it would read as a flag on a command line),
+/// or hold control characters.
+fn value_problem(value: &str) -> Option<&'static str> {
+    if value.trim().is_empty() {
         Some("is empty")
-    } else if nickname.starts_with('-') {
+    } else if value.trim() != value {
+        Some("starts or ends with whitespace")
+    } else if value.starts_with('-') {
         Some("starts with `-`")
-    } else if nickname.chars().any(char::is_control) {
+    } else if value.chars().any(char::is_control) {
         Some("holds a control character")
     } else {
         None
     }
 }
 
+/// Why `entry` cannot be saved under `nickname`, if it cannot. The one
+/// rule both [`Registry::load`] and [`Registry::insert`] apply.
+fn entry_problem(nickname: &str, entry: &SavedInstance) -> Option<String> {
+    if let Some(problem) = value_problem(nickname) {
+        return Some(format!("the nickname {nickname:?} {problem}"));
+    }
+    [
+        ("project", &entry.project),
+        ("zone", &entry.zone),
+        ("instance", &entry.instance),
+    ]
+    .into_iter()
+    .find_map(|(field, value)| {
+        value_problem(value)
+            .map(|problem| format!("the {field} {value:?} of `{nickname}` {problem}"))
+    })
+}
+
+/// Whether `nickname` follows the nickname rules as it stands.
+pub(crate) fn is_valid_nickname(nickname: &str) -> bool {
+    value_problem(nickname).is_none()
+}
+
 /// A nickname as typed, trimmed. It must not be empty, start with `-`, or
 /// hold control characters.
 pub(crate) fn validate_nickname(raw: &str) -> anyhow::Result<String> {
     let nickname = raw.trim();
-    if let Some(problem) = nickname_problem(nickname) {
+    if let Some(problem) = value_problem(nickname) {
         return Err(anyhow::anyhow!("the nickname {nickname:?} {problem}")).hint(
             "pass a nickname with --name that starts with a letter or digit, \
              or leave --name out to use the instance name",
@@ -205,8 +225,13 @@ pub(crate) fn validate_nickname(raw: &str) -> anyhow::Result<String> {
 /// A `--project`, `--instance`, or `--zone` value (named by `label`),
 /// trimmed and checked against the rules every saved field follows.
 pub(crate) fn validate_field(label: &str, raw: &str) -> anyhow::Result<String> {
-    let _ = label;
-    Ok(raw.to_string())
+    let value = raw.trim();
+    if let Some(problem) = value_problem(value) {
+        return Err(anyhow::anyhow!("{label} {value:?} {problem}")).hint(format!(
+            "pass a non-empty {label} value that starts with a letter or digit"
+        ));
+    }
+    Ok(value.to_string())
 }
 
 /// What to do when a new entry's nickname is already saved.

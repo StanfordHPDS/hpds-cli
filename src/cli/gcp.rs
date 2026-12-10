@@ -83,7 +83,15 @@ fn add(args: AddArgs) -> anyhow::Result<()> {
     // Fail on an unusable registry before any gcloud call; it is read
     // again just before saving.
     Registry::load(&path)?;
-    let fully_flagged = args.project.is_some() && args.instance.is_some() && args.zone.is_some();
+    let flag = |label: &str, value: Option<String>| {
+        value
+            .map(|value| registry::validate_field(label, &value))
+            .transpose()
+    };
+    let project_flag = flag("--project", args.project)?;
+    let instance_flag = flag("--instance", args.instance)?;
+    let zone_flag = flag("--zone", args.zone)?;
+    let fully_flagged = project_flag.is_some() && instance_flag.is_some() && zone_flag.is_some();
     let name = args
         .name
         .as_deref()
@@ -95,11 +103,11 @@ fn add(args: AddArgs) -> anyhow::Result<()> {
     let can_prompt = ui::can_prompt();
     gcloud::ensure_ready(&gcloud, can_prompt, ask_login, || login(&gcloud))?;
 
-    let project = match args.project {
+    let project = match project_flag {
         Some(project) => project,
         None => pick_project(&gcloud)?,
     };
-    let (instance, zone) = match (args.instance, args.zone) {
+    let (instance, zone) = match (instance_flag, zone_flag) {
         (Some(instance), Some(zone)) => (instance, zone),
         (instance, zone) => {
             let instances = gcloud.instances(&project)?;
@@ -122,9 +130,23 @@ fn add(args: AddArgs) -> anyhow::Result<()> {
     ) {
         (NicknameStep::Flag, Some(name)) => name,
         (NicknameStep::Prompt, _) => {
-            registry::validate_nickname(&ui::text("Nickname", &instance)?)?
+            let offered = if registry::is_valid_nickname(&instance) {
+                instance.as_str()
+            } else {
+                ""
+            };
+            registry::validate_nickname(&ui::text("Nickname", offered)?)?
         }
-        _ => instance.clone(),
+        _ => match default_nickname(&instance, can_prompt) {
+            DefaultNickname::Use(nickname) => nickname,
+            DefaultNickname::Ask => registry::validate_nickname(&ui::text("Nickname", "")?)?,
+            DefaultNickname::Refuse => {
+                return Err(anyhow::anyhow!(
+                    "the instance name {instance:?} cannot be used as a nickname"
+                ))
+                .hint("pass a nickname with --name");
+            }
+        },
     };
 
     let entry = SavedInstance {
@@ -196,8 +218,13 @@ enum DefaultNickname {
 
 /// Pure decision for falling back to the instance name as the nickname.
 fn default_nickname(instance: &str, can_prompt: bool) -> DefaultNickname {
-    let _ = can_prompt;
-    DefaultNickname::Use(instance.to_string())
+    if registry::is_valid_nickname(instance) {
+        DefaultNickname::Use(instance.to_string())
+    } else if can_prompt {
+        DefaultNickname::Ask
+    } else {
+        DefaultNickname::Refuse
+    }
 }
 
 /// Say what is wrong with gcloud's credentials and ask whether to log in.

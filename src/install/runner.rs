@@ -5,7 +5,7 @@
 //! output and which binaries appear to be installed.
 
 use std::collections::VecDeque;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use anyhow::Context;
@@ -32,19 +32,6 @@ pub trait CommandRunner {
     /// process could not be spawned; a process that ran and failed comes
     /// back as `Ok` with `success: false`.
     fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<CommandOutput>;
-
-    /// [`CommandRunner::run`] for a program named by an OS string, such as
-    /// a path from the environment that need not be UTF-8. The default
-    /// passes a UTF-8 name to `run` and refuses any other.
-    fn run_os(&self, program: &OsStr, args: &[&str]) -> anyhow::Result<CommandOutput> {
-        let name = program.to_str().ok_or_else(|| {
-            anyhow::anyhow!(
-                "cannot run `{}`: the path is not valid UTF-8",
-                program.to_string_lossy()
-            )
-        })?;
-        self.run(name, args)
-    }
 }
 
 /// The real thing: spawns processes and searches the actual `PATH`.
@@ -56,24 +43,19 @@ impl CommandRunner for SystemRunner {
     }
 
     fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<CommandOutput> {
-        self.run_os(OsStr::new(program), args)
-    }
-
-    fn run_os(&self, program: &OsStr, args: &[&str]) -> anyhow::Result<CommandOutput> {
         // A bare name here would make Windows resolve only `program.exe`
         // (CreateProcess appends `.exe`, not PATHEXT), missing the `.cmd`
         // launchers hpds itself installs. Spawn whatever `which` resolves
         // so every program detection can see, `run` can also run; absent
         // programs keep the bare name so the spawn error still names them.
-        let resolved = program
-            .to_str()
-            .and_then(|name| self.which(name))
+        let resolved = self
+            .which(program)
             .map(PathBuf::into_os_string)
-            .unwrap_or_else(|| program.to_os_string());
+            .unwrap_or_else(|| OsString::from(program));
         let output = std::process::Command::new(&resolved)
             .args(args)
             .output()
-            .with_context(|| format!("could not run `{}`", program.to_string_lossy()))?;
+            .with_context(|| format!("could not run `{program}`"))?;
         Ok(CommandOutput::from(&output))
     }
 }
@@ -101,16 +83,6 @@ impl CommandRunner for LoggingRunner<'_> {
     fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<CommandOutput> {
         log_command_start(program, args);
         let result = self.inner.run(program, args);
-        match &result {
-            Ok(output) => log_command_outcome(Ok(output)),
-            Err(err) => log_command_outcome(Err(err)),
-        }
-        result
-    }
-
-    fn run_os(&self, program: &OsStr, args: &[&str]) -> anyhow::Result<CommandOutput> {
-        log_command_start(&program.to_string_lossy(), args);
-        let result = self.inner.run_os(program, args);
         match &result {
             Ok(output) => log_command_outcome(Ok(output)),
             Err(err) => log_command_outcome(Err(err)),
@@ -330,7 +302,7 @@ fn executable_suffixes() -> Vec<String> {
 /// compiled under `test` everywhere so the parsing is covered on every
 /// development platform.
 #[cfg(any(windows, test))]
-fn suffixes_from_pathext(pathext: Option<std::ffi::OsString>) -> Vec<String> {
+fn suffixes_from_pathext(pathext: Option<OsString>) -> Vec<String> {
     const DEFAULTS: &[&str] = &[".com", ".exe", ".bat", ".cmd"];
     let parsed: Vec<String> = pathext
         .as_deref()

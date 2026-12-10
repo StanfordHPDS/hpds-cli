@@ -40,7 +40,7 @@ fn gcloud_program_from(override_path: Option<OsString>) -> OsString {
 /// is a live access token, so the runner must not record command output
 /// anywhere (use [`crate::install::SystemRunner`], not a logging runner).
 pub(crate) struct Gcloud<'a> {
-    program: OsString,
+    program: String,
     runner: &'a dyn CommandRunner,
 }
 
@@ -132,13 +132,16 @@ fn is_not_found(err: &anyhow::Error) -> bool {
     })
 }
 
-/// The first non-empty line of gcloud's stderr, without the
-/// `ERROR: (gcloud.command)` prefix gcloud puts on its errors.
+/// The first `ERROR:` line of gcloud's stderr (or, without one, its first
+/// non-empty line), without the `ERROR: (gcloud.command)` prefix gcloud
+/// puts on its errors. Warnings gcloud prints first, such as one about an
+/// unsupported Python version, are skipped that way.
 fn first_complaint(stderr: &str) -> Option<String> {
-    let line = stderr
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())?;
+    let mut lines = stderr.lines().map(str::trim);
+    let line = lines
+        .clone()
+        .find(|line| line.starts_with("ERROR:"))
+        .or_else(|| lines.find(|line| !line.is_empty()))?;
     let line = line.strip_prefix("ERROR:").map_or(line, str::trim_start);
     let line = line
         .strip_prefix("(gcloud")
@@ -158,21 +161,23 @@ fn active_account(stdout: &str) -> Option<String> {
 
 impl<'a> Gcloud<'a> {
     /// `program` run through `runner`.
-    pub(crate) fn new(program: impl Into<OsString>, runner: &'a dyn CommandRunner) -> Self {
+    pub(crate) fn new(program: impl Into<String>, runner: &'a dyn CommandRunner) -> Self {
         Self {
             program: program.into(),
             runner,
         }
     }
 
-    /// The gcloud named by [`gcloud_program`], run through `runner`.
+    /// The gcloud named by [`gcloud_program`], run through `runner`. The
+    /// runner takes program names as text, so a non-UTF-8 `HPDS_GCLOUD`
+    /// (an internal test hook) is converted lossily here.
     pub(crate) fn from_env(runner: &'a dyn CommandRunner) -> Self {
-        Self::new(gcloud_program(), runner)
+        Self::new(gcloud_program().to_string_lossy().into_owned(), runner)
     }
 
     /// Run gcloud with `args`, capturing its output.
     pub(crate) fn run(&self, args: &[&str]) -> anyhow::Result<CommandOutput> {
-        self.runner.run_os(&self.program, args)
+        self.runner.run(&self.program, args)
     }
 
     /// Run gcloud with `args` attached to the terminal (inherited stdin,
@@ -185,11 +190,10 @@ impl<'a> Gcloud<'a> {
         // Spawn what the runner's PATH search resolves, as captured runs
         // do, so `gcloud.cmd` is found on Windows.
         let resolved = self
-            .program
-            .to_str()
-            .and_then(|program| self.runner.which(program))
+            .runner
+            .which(&self.program)
             .map(std::path::PathBuf::into_os_string)
-            .unwrap_or_else(|| self.program.clone());
+            .unwrap_or_else(|| OsString::from(&self.program));
         std::process::Command::new(resolved)
             .args(args)
             .status()
@@ -313,7 +317,6 @@ pub(crate) fn ensure_ready(
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, VecDeque};
-    use std::ffi::OsStr;
     use std::path::PathBuf;
     use std::sync::Mutex;
 
@@ -735,48 +738,22 @@ mod tests {
         assert!(out.contains("Quota exceeded"), "out was: {out}");
     }
 
-    /// A runner that resolves `which` to a fixed path and records the
-    /// program it is asked to run.
-    #[derive(Default)]
+    /// A runner whose `which` resolves every program to one path; it
+    /// runs nothing.
+    #[cfg(unix)]
     struct ResolvingRunner {
-        resolves_to: Option<PathBuf>,
-        programs: Mutex<Vec<OsString>>,
-    }
-
-    impl CommandRunner for ResolvingRunner {
-        fn which(&self, _program: &str) -> Option<PathBuf> {
-            self.resolves_to.clone()
-        }
-
-        fn run(&self, program: &str, _args: &[&str]) -> anyhow::Result<CommandOutput> {
-            self.programs.lock().unwrap().push(program.into());
-            Ok(CommandOutput {
-                success: true,
-                stdout: String::new(),
-                stderr: String::new(),
-            })
-        }
-
-        fn run_os(&self, program: &OsStr, _args: &[&str]) -> anyhow::Result<CommandOutput> {
-            self.programs.lock().unwrap().push(program.to_os_string());
-            Ok(CommandOutput {
-                success: true,
-                stdout: String::new(),
-                stderr: String::new(),
-            })
-        }
+        resolves_to: PathBuf,
     }
 
     #[cfg(unix)]
-    #[test]
-    fn a_non_utf8_gcloud_path_reaches_the_runner_intact() {
-        use std::os::unix::ffi::OsStringExt;
-        let program = OsString::from_vec(b"/fixtures/gc\xffloud".to_vec());
-        let runner = ResolvingRunner::default();
-        Gcloud::new(program.clone(), &runner)
-            .run(&["version"])
-            .unwrap();
-        assert_eq!(runner.programs.lock().unwrap().as_slice(), [program]);
+    impl CommandRunner for ResolvingRunner {
+        fn which(&self, _program: &str) -> Option<PathBuf> {
+            Some(self.resolves_to.clone())
+        }
+
+        fn run(&self, program: &str, _args: &[&str]) -> anyhow::Result<CommandOutput> {
+            Err(anyhow::anyhow!("ResolvingRunner does not run `{program}`"))
+        }
     }
 
     #[cfg(unix)]
@@ -789,11 +766,17 @@ mod tests {
         path
     }
 
+    /// `path` as the program string [`Gcloud::new`] takes.
+    #[cfg(unix)]
+    fn program(path: &std::path::Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
     #[cfg(unix)]
     #[test]
     fn run_interactive_reports_a_successful_exit() {
         let dir = tempfile::tempdir().unwrap();
-        let program = shim(dir.path(), "gcloud", 0);
+        let program = program(&shim(dir.path(), "gcloud", 0));
         let status = Gcloud::new(program, &crate::install::SystemRunner)
             .run_interactive(&["auth", "login"])
             .unwrap();
@@ -804,7 +787,7 @@ mod tests {
     #[test]
     fn run_interactive_keeps_the_exit_code_of_a_failure() {
         let dir = tempfile::tempdir().unwrap();
-        let program = shim(dir.path(), "gcloud", 3);
+        let program = program(&shim(dir.path(), "gcloud", 3));
         let status = Gcloud::new(program, &crate::install::SystemRunner)
             .run_interactive(&["auth", "login"])
             .unwrap();
@@ -817,7 +800,7 @@ mod tests {
     fn run_interactive_of_a_missing_program_is_an_error_with_a_hint() {
         let dir = tempfile::tempdir().unwrap();
         let err = Gcloud::new(
-            dir.path().join("no-such-gcloud"),
+            program(&dir.path().join("no-such-gcloud")),
             &crate::install::SystemRunner,
         )
         .run_interactive(&["auth", "login"])
@@ -832,8 +815,7 @@ mod tests {
     fn run_interactive_spawns_what_the_runner_resolves() {
         let dir = tempfile::tempdir().unwrap();
         let runner = ResolvingRunner {
-            resolves_to: Some(shim(dir.path(), "gcloud.cmd", 0)),
-            ..ResolvingRunner::default()
+            resolves_to: shim(dir.path(), "gcloud.cmd", 0),
         };
         let status = Gcloud::new("hpds-test-gcloud-not-on-path", &runner)
             .run_interactive(&["auth", "login"])
