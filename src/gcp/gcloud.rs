@@ -851,4 +851,18 @@ mod tests {
         assert!(out.contains("project nope not found"), "out was: {out}");
         assert!(out.contains("hint:"), "out was: {out}");
     }
+
+    #[test]
+    fn the_complaint_skips_warnings_before_the_error() {
+        let stderr = "WARNING: Python 3.8 is no longer officially supported by the Google Cloud CLI\n\
+            ERROR: (gcloud.auth.print-access-token) Your current active account [a] does not have any valid credentials\n";
+        assert_eq!(
+            first_complaint(stderr).as_deref(),
+            Some("Your current active account [a] does not have any valid credentials")
+        );
+        assert_eq!(
+            first_complaint("WARNING: only a warning\n").as_deref(),
+            Some("WARNING: only a warning")
+        );
+    }
 }

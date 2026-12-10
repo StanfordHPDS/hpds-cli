@@ -154,8 +154,8 @@ impl Registry {
         &mut self,
         nickname: String,
         entry: SavedInstance,
-    ) -> Option<SavedInstance> {
-        self.instances.insert(nickname, entry)
+    ) -> anyhow::Result<Option<SavedInstance>> {
+        Ok(self.instances.insert(nickname, entry))
     }
 
     /// Forget `nickname`, returning what it pointed at.
@@ -200,6 +200,13 @@ pub(crate) fn validate_nickname(raw: &str) -> anyhow::Result<String> {
         );
     }
     Ok(nickname.to_string())
+}
+
+/// A `--project`, `--instance`, or `--zone` value (named by `label`),
+/// trimmed and checked against the rules every saved field follows.
+pub(crate) fn validate_field(label: &str, raw: &str) -> anyhow::Result<String> {
+    let _ = label;
+    Ok(raw.to_string())
 }
 
 /// What to do when a new entry's nickname is already saved.
@@ -347,8 +354,8 @@ mod tests {
 
     fn two_entries() -> Registry {
         let mut registry = Registry::default();
-        registry.insert("beta".into(), beta());
-        registry.insert("alpha".into(), alpha());
+        registry.insert("beta".into(), beta()).unwrap();
+        registry.insert("alpha".into(), alpha()).unwrap();
         registry
     }
 
@@ -442,8 +449,11 @@ mod tests {
     #[test]
     fn insert_returns_the_replaced_entry() {
         let mut registry = Registry::default();
-        assert_eq!(registry.insert("alpha".into(), alpha()), None);
-        assert_eq!(registry.insert("alpha".into(), beta()), Some(alpha()));
+        assert_eq!(registry.insert("alpha".into(), alpha()).unwrap(), None);
+        assert_eq!(
+            registry.insert("alpha".into(), beta()).unwrap(),
+            Some(alpha())
+        );
         assert_eq!(registry.get("alpha"), Some(&beta()));
     }
 
@@ -639,5 +649,73 @@ mod tests {
             "the link must stay a link"
         );
         assert_eq!(Registry::load(&target).unwrap(), two_entries());
+    }
+
+    #[test]
+    fn insert_refuses_what_load_would_refuse() {
+        let mut registry = Registry::default();
+        let cases = [
+            ("alpha-workbench ", alpha()),
+            ("-x", alpha()),
+            ("", alpha()),
+            ("ok", entry("  ", "us-west1-b", "alpha-workbench")),
+            (
+                "ok",
+                entry("example-lab-analysis", "us-west1-b ", "alpha-workbench"),
+            ),
+            ("ok", entry("example-lab-analysis", "us-west1-b", "-x")),
+        ];
+        for (nickname, entry) in cases {
+            let err = registry
+                .insert(nickname.into(), entry.clone())
+                .expect_err(&format!("{nickname:?} -> {entry:?} must be refused"));
+            let out = render_error(&err, false);
+            assert!(out.contains("hint:"), "out was: {out}");
+        }
+        assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn padded_or_dash_fields_are_rejected_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        for (project, instance) in [(" p", "i"), ("p", "-x")] {
+            std::fs::write(
+                &path,
+                format!(
+                    "[instances.alpha]\nproject = {project:?}\nzone = \"z\"\ninstance = {instance:?}\n"
+                ),
+            )
+            .unwrap();
+            let err = Registry::load(&path).unwrap_err();
+            let out = render_error(&err, false);
+            assert!(out.contains(&path.display().to_string()), "out was: {out}");
+            assert!(out.contains("hint:"), "out was: {out}");
+        }
+    }
+
+    #[test]
+    fn field_values_are_trimmed_and_checked() {
+        assert_eq!(
+            validate_field("--instance", " alpha-workbench ").unwrap(),
+            "alpha-workbench"
+        );
+        for bad in ["", "   ", "-x", "a\tb"] {
+            let err = validate_field("--instance", bad).unwrap_err();
+            let out = render_error(&err, false);
+            assert!(out.contains("--instance"), "value {bad:?}, out was: {out}");
+            assert!(out.contains("hint:"), "value {bad:?}, out was: {out}");
+        }
+    }
+
+    #[test]
+    fn a_failed_save_names_the_path_as_given() {
+        // A directory where the file belongs makes the final rename fail.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        std::fs::create_dir(&path).unwrap();
+        let err = two_entries().save(&path).unwrap_err();
+        let out = render_error(&err, false);
+        assert!(out.contains(&path.display().to_string()), "out was: {out}");
     }
 }

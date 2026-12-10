@@ -150,7 +150,7 @@ fn add(args: AddArgs) -> anyhow::Result<()> {
     }
 
     let summary = entry.to_string();
-    saved.insert(nickname.clone(), entry);
+    saved.insert(nickname.clone(), entry)?;
     saved.save(&path)?;
     ui::success(&format!(
         "saved `{nickname}` ({summary}); connect with `hpds gcp ssh {}`",
@@ -181,6 +181,23 @@ fn nickname_step(name_given: bool, fully_flagged: bool, can_prompt: bool) -> Nic
     } else {
         NicknameStep::InstanceName
     }
+}
+
+/// The nickname to use when nobody typed one.
+#[derive(Debug, PartialEq, Eq)]
+enum DefaultNickname {
+    /// The instance name follows the nickname rules: use it.
+    Use(String),
+    /// It does not, and the session can ask for one.
+    Ask,
+    /// It does not, and the session cannot ask: `--name` is needed.
+    Refuse,
+}
+
+/// Pure decision for falling back to the instance name as the nickname.
+fn default_nickname(instance: &str, can_prompt: bool) -> DefaultNickname {
+    let _ = can_prompt;
+    DefaultNickname::Use(instance.to_string())
 }
 
 /// Say what is wrong with gcloud's credentials and ask whether to log in.
@@ -269,5 +286,23 @@ mod tests {
             nickname_step(false, false, false),
             NicknameStep::InstanceName
         );
+    }
+
+    #[test]
+    fn a_valid_instance_name_is_the_default_nickname() {
+        for can_prompt in [true, false] {
+            assert_eq!(
+                default_nickname("alpha-workbench", can_prompt),
+                DefaultNickname::Use("alpha-workbench".into())
+            );
+        }
+    }
+
+    #[test]
+    fn an_instance_name_breaking_the_nickname_rules_needs_another() {
+        for bad in ["-x", "tab\tname"] {
+            assert_eq!(default_nickname(bad, true), DefaultNickname::Ask);
+            assert_eq!(default_nickname(bad, false), DefaultNickname::Refuse);
+        }
     }
 }

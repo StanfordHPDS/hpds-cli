@@ -603,3 +603,86 @@ fn add_keeps_an_entry_saved_while_it_was_running() {
     );
     assert!(saved(&env, "alpha").is_some());
 }
+
+#[test]
+fn add_trims_padded_flag_values() {
+    let env = setup();
+    hpds(&env)
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            " example-lab-analysis",
+            "--instance",
+            "alpha-workbench ",
+            "--zone",
+            " us-west1-b ",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        saved(&env, "alpha-workbench"),
+        Some((
+            "example-lab-analysis".into(),
+            "us-west1-b".into(),
+            "alpha-workbench".into()
+        ))
+    );
+    hpds(&env)
+        .args(["gcp", "remove", "alpha-workbench"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn add_rejects_a_blank_project_before_calling_gcloud() {
+    let env = setup();
+    hpds(&env)
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            " ",
+            "--instance",
+            "i",
+            "--zone",
+            "z",
+            "--name",
+            "ok",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--project"))
+        .stderr(predicate::str::contains("hint:"));
+    assert!(!registry_path(&env).exists());
+    assert!(
+        gcloud_log(&env).is_empty(),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+}
+
+#[test]
+fn add_rejects_an_instance_that_reads_as_a_flag() {
+    let env = setup();
+    hpds(&env)
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "p",
+            "--instance=-x",
+            "--zone",
+            "z",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--instance"))
+        .stderr(predicate::str::contains("hint:"));
+    assert!(!registry_path(&env).exists());
+    assert!(
+        gcloud_log(&env).is_empty(),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+}
