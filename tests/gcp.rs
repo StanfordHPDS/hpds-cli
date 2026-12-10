@@ -1205,3 +1205,124 @@ fn ssh_ended_by_a_signal_is_an_error_saying_so() {
         .stderr(predicate::str::contains("hpds gcp ssh alpha"));
     assert!(ran_ssh(&env));
 }
+
+const UPDATE_SSH: &str = "gcloud compute ssh alpha-workbench --zone us-west1-b --project example-lab-analysis \
+     --command bash -o pipefail -c 'curl -fsSL \
+     https://github.com/StanfordHPDS/gcp_setup_script/releases/latest/download/update.sh | bash'";
+
+#[test]
+fn update_runs_the_lab_update_script_over_ssh() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args(["gcp", "update", "alpha"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("~/hpds-setup.log"))
+        .stdout(predicate::str::contains("reboot"));
+    assert!(ran(&env, UPDATE_SSH), "log was: {:?}", gcloud_log(&env));
+    assert!(ran(
+        &env,
+        "gcloud compute instances describe alpha-workbench --zone us-west1-b \
+         --project example-lab-analysis --format=value(status)"
+    ));
+}
+
+#[test]
+fn a_failed_update_points_at_the_log_on_the_instance() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_SSH_EXIT", "1")
+        .args(["gcp", "update", "alpha"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("~/hpds-setup.log"))
+        .stderr(predicate::str::contains("hint:"))
+        .stderr(predicate::str::contains("hpds gcp update alpha"));
+    assert!(ran(&env, UPDATE_SSH), "log was: {:?}", gcloud_log(&env));
+}
+
+#[test]
+fn an_update_that_cannot_connect_says_so() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_SSH_EXIT", "255")
+        .args(["gcp", "update", "alpha"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("could not connect"))
+        .stderr(predicate::str::contains("hpds gcp ssh alpha"));
+}
+
+#[test]
+fn an_update_ended_by_a_signal_is_an_error_saying_so() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_SSH_SIGNAL", "1")
+        .args(["gcp", "update", "alpha"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("interrupted"))
+        .stderr(predicate::str::contains("~/hpds-setup.log"));
+}
+
+#[test]
+fn update_of_a_stopped_instance_non_interactive_points_at_start() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_STATUSES", "alpha-workbench=TERMINATED")
+        .args(["gcp", "update", "alpha"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("TERMINATED"))
+        .stderr(predicate::str::contains("hpds gcp start alpha"));
+    assert!(!ran_ssh(&env), "log was: {:?}", gcloud_log(&env));
+}
+
+#[test]
+fn update_of_a_stopping_instance_says_to_rerun_the_update() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_STATUSES", "alpha-workbench=STOPPING")
+        .args(["gcp", "update", "alpha"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("STOPPING"))
+        .stderr(predicate::str::contains("hpds gcp update alpha"));
+    assert!(!ran_ssh(&env), "log was: {:?}", gcloud_log(&env));
+}
+
+#[test]
+fn update_of_an_instance_that_no_longer_exists_points_at_remove() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_STATUSES", "alpha-workbench=NOT_FOUND")
+        .args(["gcp", "update", "alpha"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("hpds gcp remove alpha"));
+    assert!(!ran_ssh(&env));
+}
+
+#[test]
+fn update_without_a_nickname_non_interactive_names_the_usage() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args(["gcp", "update"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("alpha, beta"))
+        .stderr(predicate::str::contains("hpds gcp update <NICK>"));
+    assert!(
+        gcloud_log(&env).is_empty(),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+}

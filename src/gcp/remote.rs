@@ -15,6 +15,14 @@ use super::registry::SavedInstance;
 /// instance: RStudio Server (8787) and code-server (8080).
 pub(crate) const FORWARDED_PORTS: [u16; 2] = [8787, 8080];
 
+/// The release path of the lab's GCP setup scripts (StanfordHPDS
+/// `gcp_setup_script`): `setup.sh` and `update.sh` are both published here.
+pub(crate) const LAB_SCRIPTS_URL: &str =
+    "https://github.com/StanfordHPDS/gcp_setup_script/releases/latest/download";
+
+/// Where the lab scripts write their full log on the instance.
+pub(crate) const SETUP_LOG: &str = "~/hpds-setup.log";
+
 /// How many lines of gcloud's complaint a status keeps.
 const DETAIL_LINES: usize = 3;
 
@@ -95,6 +103,28 @@ pub(crate) fn ssh_args(entry: &SavedInstance, forward_ports: bool) -> Vec<String
         }
     }
     args
+}
+
+/// The download URL of the lab script named `script` (`setup.sh` or
+/// `update.sh`).
+pub(crate) fn script_url(script: &str) -> String {
+    todo!("{script}")
+}
+
+/// The command `hpds gcp update` runs on the instance.
+pub(crate) fn update_command() -> String {
+    todo!()
+}
+
+/// `gcloud compute ssh` for `entry`, running [`update_command`].
+pub(crate) fn update_args(entry: &SavedInstance) -> Vec<String> {
+    todo!("{entry}")
+}
+
+/// The error for an update of `nickname` whose `gcloud compute ssh` ended
+/// with `code`, or by a signal when `code` is `None`.
+pub(crate) fn update_failure(code: Option<i32>, brought_up: bool, nickname: &str) -> anyhow::Error {
+    todo!("{code:?} {brought_up} {nickname}")
 }
 
 /// `args` as a gcloud command line someone can paste.
@@ -466,6 +496,76 @@ mod tests {
                 "example-lab-analysis",
             ]
         );
+    }
+
+    const UPDATE_URL: &str =
+        "https://github.com/StanfordHPDS/gcp_setup_script/releases/latest/download/update.sh";
+
+    #[test]
+    fn lab_scripts_share_one_release_path() {
+        assert_eq!(script_url("update.sh"), UPDATE_URL);
+        assert_eq!(
+            script_url("setup.sh"),
+            "https://github.com/StanfordHPDS/gcp_setup_script/releases/latest/download/setup.sh"
+        );
+    }
+
+    #[test]
+    fn the_update_command_pipes_the_update_script_to_bash() {
+        assert_eq!(
+            update_command(),
+            format!("bash -o pipefail -c 'curl -fsSL {UPDATE_URL} | bash'")
+        );
+    }
+
+    #[test]
+    fn update_runs_the_update_command_over_ssh() {
+        assert_eq!(
+            update_args(&alpha()),
+            [
+                "compute".to_string(),
+                "ssh".into(),
+                "alpha-workbench".into(),
+                "--zone".into(),
+                "us-west1-b".into(),
+                "--project".into(),
+                "example-lab-analysis".into(),
+                "--command".into(),
+                update_command(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_update_script_points_at_the_log() {
+        let out = render_error(&update_failure(Some(1), false, "alpha"), false);
+        assert!(out.contains("status 1"), "out was: {out}");
+        assert!(out.contains("~/hpds-setup.log"), "out was: {out}");
+        assert!(out.contains("hpds gcp update alpha"), "out was: {out}");
+    }
+
+    #[test]
+    fn an_ssh_failure_before_the_update_is_a_connection_problem() {
+        let out = render_error(&update_failure(Some(255), false, "alpha"), false);
+        assert!(out.contains("could not connect"), "out was: {out}");
+        assert!(out.contains("hpds gcp ssh alpha"), "out was: {out}");
+        assert!(out.contains("hpds gcp update alpha"), "out was: {out}");
+    }
+
+    #[test]
+    fn a_connection_failure_right_after_a_start_suggests_waiting() {
+        let out = render_error(&update_failure(Some(255), true, "alpha"), false);
+        assert!(out.contains("could not connect"), "out was: {out}");
+        assert!(out.contains("sshd"), "out was: {out}");
+        assert!(out.contains("hpds gcp update alpha"), "out was: {out}");
+    }
+
+    #[test]
+    fn an_interrupted_update_points_at_the_log() {
+        let out = render_error(&update_failure(None, false, "alpha"), false);
+        assert!(out.contains("interrupted"), "out was: {out}");
+        assert!(out.contains("~/hpds-setup.log"), "out was: {out}");
+        assert!(out.contains("hpds gcp update alpha"), "out was: {out}");
     }
 
     #[test]

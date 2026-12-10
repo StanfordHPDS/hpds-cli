@@ -390,6 +390,17 @@ mod tests {
     }
 
     #[test]
+    fn hint_line_goes_to_stderr_as_plain_hint_text() {
+        let ((), transcript) = capture(|| hint_line("rerun `hpds gcp ssh alpha` in a moment"));
+        let entries = transcript.entries();
+        assert_eq!(entries.len(), 1, "entries were: {entries:?}");
+        assert_eq!(entries[0].kind.stream(), Some(Stream::Stderr));
+        let plain = entries[0].plain();
+        assert_eq!(plain, "hint: rerun `hpds gcp ssh alpha` in a moment");
+        assert!(!plain.contains(ESC), "plain was: {plain:?}");
+    }
+
+    #[test]
     fn hint_line_with_color_contains_ansi() {
         let out = render_hint("retry", true);
         assert!(out.contains(ESC), "out was: {out:?}");
