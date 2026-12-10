@@ -11,12 +11,14 @@ use crate::install::{CommandOutput, CommandRunner, command_failure};
 use crate::ui::HintExt;
 
 use super::listing::{self, Project, RemoteInstance};
+use super::registry::SavedInstance;
+use super::remote::{self, InstanceStatus, Unavailable};
 
 /// Where to get the Google Cloud CLI.
 pub(crate) const INSTALL_URL: &str = "https://cloud.google.com/sdk/docs/install";
 
 /// The hint for every credential failure.
-const LOGIN_HINT: &str = "run `gcloud auth login`, then retry";
+pub(crate) const LOGIN_HINT: &str = "run `gcloud auth login`, then retry";
 
 /// The `gcloud` executable every GCP interaction runs: the `HPDS_GCLOUD`
 /// override when set (an internal escape hatch the test suite points at
@@ -41,7 +43,7 @@ fn gcloud_program_from(override_path: Option<OsString>) -> OsString {
 /// anywhere (use [`crate::install::SystemRunner`], not a logging runner).
 pub(crate) struct Gcloud<'a> {
     program: String,
-    runner: &'a dyn CommandRunner,
+    runner: &'a (dyn CommandRunner + Sync),
 }
 
 /// What the credential probe found.
@@ -137,17 +139,37 @@ fn is_not_found(err: &anyhow::Error) -> bool {
 /// puts on its errors. Warnings gcloud prints first, such as one about an
 /// unsupported Python version, are skipped that way.
 fn first_complaint(stderr: &str) -> Option<String> {
-    let mut lines = stderr.lines().map(str::trim);
-    let line = lines
-        .clone()
-        .find(|line| line.starts_with("ERROR:"))
-        .or_else(|| lines.find(|line| !line.is_empty()))?;
-    let line = line.strip_prefix("ERROR:").map_or(line, str::trim_start);
-    let line = line
-        .strip_prefix("(gcloud")
-        .and_then(|rest| rest.split_once(')'))
-        .map_or(line, |(_, rest)| rest.trim_start());
-    (!line.is_empty()).then(|| line.to_string())
+    complaint_lines(stderr, 1).into_iter().next()
+}
+
+/// Up to `max` non-empty, trimmed lines of gcloud's stderr, starting at its
+/// first `ERROR:` line (or, without one, its first non-empty line). The
+/// first line loses the `ERROR: (gcloud.command)` prefix.
+pub(crate) fn complaint_lines(stderr: &str, max: usize) -> Vec<String> {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let start = lines
+        .iter()
+        .position(|line| line.starts_with("ERROR:"))
+        .unwrap_or(0);
+    let mut out: Vec<String> = Vec::new();
+    for (index, line) in lines.iter().skip(start).take(max).enumerate() {
+        let line = if index == 0 {
+            let line = line.strip_prefix("ERROR:").map_or(*line, str::trim_start);
+            line.strip_prefix("(gcloud")
+                .and_then(|rest| rest.split_once(')'))
+                .map_or(line, |(_, rest)| rest.trim_start())
+        } else {
+            line
+        };
+        if !line.is_empty() {
+            out.push(line.to_string());
+        }
+    }
+    out
 }
 
 /// The first non-empty line of `gcloud auth list --format=value(account)`.
@@ -161,7 +183,7 @@ fn active_account(stdout: &str) -> Option<String> {
 
 impl<'a> Gcloud<'a> {
     /// `program` run through `runner`.
-    pub(crate) fn new(program: impl Into<String>, runner: &'a dyn CommandRunner) -> Self {
+    pub(crate) fn new(program: impl Into<String>, runner: &'a (dyn CommandRunner + Sync)) -> Self {
         Self {
             program: program.into(),
             runner,
@@ -171,7 +193,7 @@ impl<'a> Gcloud<'a> {
     /// The gcloud named by [`gcloud_program`], run through `runner`. The
     /// runner takes program names as text, so a non-UTF-8 `HPDS_GCLOUD`
     /// (an internal test hook) is converted lossily here.
-    pub(crate) fn from_env(runner: &'a dyn CommandRunner) -> Self {
+    pub(crate) fn from_env(runner: &'a (dyn CommandRunner + Sync)) -> Self {
         Self::new(gcloud_program().to_string_lossy().into_owned(), runner)
     }
 
@@ -238,6 +260,15 @@ impl<'a> Gcloud<'a> {
                 detail: first_complaint(&token.stderr),
             }
         })
+    }
+
+    /// What gcloud says about the saved instance `entry` (see
+    /// [`remote::classify_describe`]). A gcloud that cannot be started
+    /// makes the status unavailable rather than an error, so a listing can
+    /// still show every saved entry.
+    pub(crate) fn status(&self, entry: &SavedInstance) -> InstanceStatus {
+        let _ = (entry, Unavailable::gcloud_missing);
+        todo!()
     }
 
     /// Every project the active account can see.

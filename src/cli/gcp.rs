@@ -3,7 +3,7 @@
 //! did not answer, and prints the outcome.
 
 use clap::builder::NonEmptyStringValueParser;
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 
 use crate::gcp::gcloud::{self, Gcloud, GcloudState};
 use crate::gcp::listing::{self, InstanceChoice};
@@ -37,6 +37,36 @@ pub enum GcpCommand {
     /// Removes a nickname from the saved instances. The VM itself is never
     /// touched. Without a nickname, pick one of the saved instances.
     Remove(RemoveArgs),
+    /// List saved GCP VM instances with their status
+    ///
+    /// Shows every saved nickname with its instance, zone, project, and the
+    /// status gcloud reports (RUNNING, TERMINATED, ...). NOT_CREATED means
+    /// the instance no longer exists; UNAVAILABLE means gcloud could not say,
+    /// and the reason is printed after the table. Saved entries are listed
+    /// even when gcloud is not logged in. --format json prints the same rows
+    /// for scripts.
+    List(ListArgs),
+    /// Start a saved GCP VM instance
+    ///
+    /// Runs `gcloud compute instances start` for a saved nickname, showing
+    /// gcloud's own progress. Without a nickname, pick one of the saved
+    /// instances.
+    Start(StartArgs),
+    /// Stop a saved GCP VM instance
+    ///
+    /// Runs `gcloud compute instances stop` for a saved nickname, showing
+    /// gcloud's own progress. Without a nickname, pick one of the saved
+    /// instances. --all stops every saved instance, carries on past
+    /// failures, and exits non-zero if any could not be stopped.
+    Stop(StopArgs),
+    /// Connect to a saved GCP VM instance over ssh
+    ///
+    /// Runs `gcloud compute ssh` for a saved nickname and forwards local
+    /// ports 8787 (RStudio Server) and 8080 (code-server) to the instance,
+    /// so they open at http://localhost:8787 and http://localhost:8080.
+    /// --no-ports connects without forwarding. A stopped instance is offered
+    /// a start first. hpds exits with ssh's exit code.
+    Ssh(SshArgs),
 }
 
 #[derive(Debug, Args)]
@@ -69,11 +99,81 @@ pub struct RemoveArgs {
     pub nickname: Option<String>,
 }
 
+#[derive(Debug, Args)]
+pub struct ListArgs {
+    /// Output format
+    #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+    pub format: OutputFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OutputFormat {
+    Text,
+    Json,
+}
+
+#[derive(Debug, Args)]
+pub struct StartArgs {
+    /// Nickname of the saved instance to start (omit to pick one)
+    #[arg(value_name = "NICK")]
+    pub nickname: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct StopArgs {
+    /// Nickname of the saved instance to stop (omit to pick one)
+    #[arg(value_name = "NICK")]
+    pub nickname: Option<String>,
+
+    /// Stop every saved instance
+    #[arg(long, conflicts_with = "nickname")]
+    pub all: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SshArgs {
+    /// Nickname of the saved instance to connect to (omit to pick one)
+    #[arg(value_name = "NICK")]
+    pub nickname: Option<String>,
+
+    /// Connect without forwarding the RStudio Server and code-server ports
+    #[arg(long)]
+    pub no_ports: bool,
+}
+
 pub fn run(args: GcpArgs) -> anyhow::Result<()> {
     match args.command {
         GcpCommand::Add(args) => add(args),
         GcpCommand::Remove(args) => remove(args),
+        GcpCommand::List(args) => list(args),
+        GcpCommand::Start(args) => start(args),
+        GcpCommand::Stop(args) => stop(args),
+        GcpCommand::Ssh(args) => ssh(args),
     }
+}
+
+/// `hpds gcp list`.
+fn list(args: ListArgs) -> anyhow::Result<()> {
+    let _ = args;
+    todo!()
+}
+
+/// `hpds gcp start`.
+fn start(args: StartArgs) -> anyhow::Result<()> {
+    let _ = args;
+    todo!()
+}
+
+/// `hpds gcp stop`.
+fn stop(args: StopArgs) -> anyhow::Result<()> {
+    let _ = args;
+    todo!()
+}
+
+/// `hpds gcp ssh`.
+fn ssh(args: SshArgs) -> anyhow::Result<()> {
+    let _ = args;
+    todo!()
 }
 
 /// `hpds gcp add`: resolve project, instance, zone, and nickname from flags

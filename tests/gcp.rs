@@ -1,4 +1,4 @@
-//! Integration tests for `hpds gcp add` and `hpds gcp remove`.
+//! Integration tests for the `hpds gcp` commands.
 //!
 //! These tests never call the real `gcloud`: the internal `HPDS_GCLOUD`
 //! override points hpds at a shim script, which also sits first on `PATH`
@@ -8,7 +8,12 @@
 //! (`GCLOUD_ACCOUNT`, `GCLOUD_TOKEN_EXIT`, `GCLOUD_PROJECTS`,
 //! `GCLOUD_INSTANCES`, `GCLOUD_INSTANCES_EXIT`, and `GCLOUD_SIDE_ENTRY`,
 //! which the instance listing appends to the registry to stand in for a
-//! concurrent `hpds gcp add`). `HPDS_CONFIG_DIR` points at a temp dir so the
+//! concurrent `hpds gcp add`). `instances describe` answers RUNNING unless
+//! `GCLOUD_STATUSES` holds an `instance=STATUS` line for the instance, where
+//! the status `NOT_FOUND` or `AUTH` makes it fail with the matching
+//! fixture. `instances start|stop|resume` fails for the instance named by
+//! `GCLOUD_POWER_FAIL`, and `compute ssh` exits with `GCLOUD_SSH_EXIT`.
+//! `HPDS_CONFIG_DIR` points at a temp dir so the
 //! registry never touches the developer's config.
 //!
 //! Unix-only: a script shim cannot stand in for `gcloud.cmd` on Windows.
@@ -27,7 +32,39 @@ use predicates::prelude::*;
 
 const GCLOUD_SHIM: &str = r#"#!/bin/sh
 printf 'gcloud %s\n' "$*" >> "$GCLOUD_SHIM_LOG"
+case "$1 $2 $3" in
+  "compute instances describe")
+    status=$(printf '%s\n' "$GCLOUD_STATUSES" | sed -n "s/^$4=//p")
+    case "$status" in
+      NOT_FOUND)
+        cat "$GCLOUD_FIXTURES/instances-describe-not-found.stderr" >&2
+        exit 1
+        ;;
+      AUTH)
+        cat "$GCLOUD_FIXTURES/instances-describe-auth.stderr" >&2
+        exit 1
+        ;;
+      "")
+        echo RUNNING
+        ;;
+      *)
+        printf '%s\n' "$status"
+        ;;
+    esac
+    exit 0
+    ;;
+  "compute instances start" | "compute instances stop" | "compute instances resume")
+    if [ "$4" = "$GCLOUD_POWER_FAIL" ]; then
+      echo "ERROR: (gcloud.compute.instances.$3) could not $3 $4" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+esac
 case "$1 $2" in
+  "compute ssh")
+    exit "${GCLOUD_SSH_EXIT:-0}"
+    ;;
   "auth list")
     printf '%s\n' "${GCLOUD_ACCOUNT-alice-example@example.org}"
     exit 0
@@ -685,4 +722,359 @@ fn add_rejects_an_instance_that_reads_as_a_flag() {
         "log was: {:?}",
         gcloud_log(&env)
     );
+}
+
+const FOUR_ENTRIES: &str = r#"[instances.alpha]
+project = "example-lab-analysis"
+zone = "us-west1-b"
+instance = "alpha-workbench"
+
+[instances.beta]
+project = "example-lab-analysis"
+zone = "us-central1-a"
+instance = "beta-gpu-box"
+
+[instances.delta]
+project = "lorem-ipsum-study"
+zone = "us-east1-b"
+instance = "delta-box"
+
+[instances.gamma]
+project = "lorem-ipsum-study"
+zone = "us-east1-b"
+instance = "gamma-box"
+"#;
+
+const MIXED_STATUSES: &str = "beta-gpu-box=TERMINATED\ngamma-box=NOT_FOUND\ndelta-box=AUTH";
+
+fn line_with<'a>(text: &'a str, start: &str) -> &'a str {
+    text.lines()
+        .find(|line| line.starts_with(start))
+        .unwrap_or_else(|| panic!("no line starting with {start:?} in:\n{text}"))
+}
+
+fn ran(env: &GcpEnv, line: &str) -> bool {
+    gcloud_log(env).iter().any(|logged| logged == line)
+}
+
+fn ran_ssh(env: &GcpEnv) -> bool {
+    gcloud_log(env)
+        .iter()
+        .any(|logged| logged.starts_with("gcloud compute ssh"))
+}
+
+#[test]
+fn list_shows_each_saved_instance_with_its_status() {
+    let env = setup();
+    write_registry(&env, FOUR_ENTRIES);
+    let output = hpds(&env)
+        .env("GCLOUD_STATUSES", MIXED_STATUSES)
+        .args(["gcp", "list"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "output was: {output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+
+    let names: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert_eq!(names, ["NAME", "alpha", "beta", "delta", "gamma"]);
+    let header = line_with(&stdout, "NAME");
+    for column in ["INSTANCE", "STATUS", "ZONE", "PROJECT"] {
+        assert!(header.contains(column), "header was: {header}");
+    }
+    let alpha = line_with(&stdout, "alpha");
+    for field in [
+        "alpha-workbench",
+        "RUNNING",
+        "us-west1-b",
+        "example-lab-analysis",
+    ] {
+        assert!(alpha.contains(field), "line was: {alpha}");
+    }
+    assert!(line_with(&stdout, "beta").contains("TERMINATED"));
+    assert!(line_with(&stdout, "gamma").contains("NOT_CREATED"));
+    assert!(line_with(&stdout, "delta").contains("UNAVAILABLE"));
+
+    assert!(
+        stderr.contains("There was a problem refreshing your current auth tokens"),
+        "stderr was: {stderr}"
+    );
+    assert!(stderr.contains("`delta`"), "stderr was: {stderr}");
+    assert!(stderr.contains("gcloud auth login"), "stderr was: {stderr}");
+
+    assert!(ran(
+        &env,
+        "gcloud compute instances describe alpha-workbench --zone us-west1-b \
+         --project example-lab-analysis --format=value(status)"
+    ));
+    // Listing works without a working login, so it skips the preflight.
+    assert!(
+        !ran(&env, "gcloud auth print-access-token"),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+}
+
+#[test]
+fn list_as_json_reports_every_row() {
+    let env = setup();
+    write_registry(&env, FOUR_ENTRIES);
+    let output = hpds(&env)
+        .env("GCLOUD_STATUSES", MIXED_STATUSES)
+        .args(["gcp", "list", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "output was: {output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let statuses: Vec<&str> = json["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["status"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        statuses,
+        ["RUNNING", "TERMINATED", "UNAVAILABLE", "NOT_CREATED"]
+    );
+}
+
+#[test]
+fn list_with_nothing_saved_points_at_add() {
+    let env = setup();
+    hpds(&env)
+        .args(["gcp", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("hpds gcp add"));
+    assert!(
+        gcloud_log(&env).is_empty(),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+}
+
+#[test]
+fn start_runs_gcloud_start_for_the_nickname() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args(["gcp", "start", "alpha"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("alpha"));
+    assert!(
+        ran(
+            &env,
+            "gcloud compute instances start alpha-workbench --zone us-west1-b --project example-lab-analysis"
+        ),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+}
+
+#[test]
+fn stop_runs_gcloud_stop_for_the_nickname() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env).args(["gcp", "stop", "beta"]).assert().success();
+    assert!(
+        ran(
+            &env,
+            "gcloud compute instances stop beta-gpu-box --zone us-central1-a --project example-lab-analysis"
+        ),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+    assert!(
+        !gcloud_log(&env)
+            .iter()
+            .any(|line| line.contains("alpha-workbench")),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+}
+
+#[test]
+fn a_failed_start_is_an_error() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_POWER_FAIL", "alpha-workbench")
+        .args(["gcp", "start", "alpha"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("alpha"))
+        .stderr(predicate::str::contains("hint:"));
+}
+
+#[test]
+fn start_without_a_nickname_non_interactive_names_the_usage() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args(["gcp", "start"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("alpha, beta"))
+        .stderr(predicate::str::contains("hpds gcp start <NICK>"));
+    assert!(
+        gcloud_log(&env).is_empty(),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+}
+
+#[test]
+fn stop_of_an_unknown_nickname_lists_the_saved_ones() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args(["gcp", "stop", "gamma"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("gamma"))
+        .stderr(predicate::str::contains("alpha, beta"));
+}
+
+#[test]
+fn stop_all_carries_on_past_a_failure_and_exits_non_zero() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_POWER_FAIL", "alpha-workbench")
+        .args(["gcp", "stop", "--all"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("stopped `beta`"))
+        .stderr(predicate::str::contains("alpha"))
+        .stderr(predicate::str::contains("hint:"));
+    for line in [
+        "gcloud compute instances stop alpha-workbench --zone us-west1-b --project example-lab-analysis",
+        "gcloud compute instances stop beta-gpu-box --zone us-central1-a --project example-lab-analysis",
+    ] {
+        assert!(ran(&env, line), "log was: {:?}", gcloud_log(&env));
+    }
+}
+
+#[test]
+fn stop_all_stops_every_saved_instance() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args(["gcp", "stop", "--all"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("stopped `alpha`"))
+        .stdout(predicate::str::contains("stopped `beta`"));
+}
+
+#[test]
+fn stop_all_refuses_a_nickname_too() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args(["gcp", "stop", "alpha", "--all"])
+        .assert()
+        .code(2);
+    assert!(gcloud_log(&env).is_empty());
+}
+
+#[test]
+fn ssh_forwards_the_rstudio_and_code_server_ports() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env).args(["gcp", "ssh", "alpha"]).assert().success();
+    assert!(
+        ran(
+            &env,
+            "gcloud compute ssh alpha-workbench --zone us-west1-b --project example-lab-analysis \
+             -- -L 8787:localhost:8787 -L 8080:localhost:8080"
+        ),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+    assert!(ran(
+        &env,
+        "gcloud compute instances describe alpha-workbench --zone us-west1-b \
+         --project example-lab-analysis --format=value(status)"
+    ));
+}
+
+#[test]
+fn ssh_with_no_ports_forwards_nothing() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args(["gcp", "ssh", "alpha", "--no-ports"])
+        .assert()
+        .success();
+    assert!(
+        ran(
+            &env,
+            "gcloud compute ssh alpha-workbench --zone us-west1-b --project example-lab-analysis"
+        ),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+}
+
+#[test]
+fn ssh_to_a_stopped_instance_non_interactive_points_at_start() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_STATUSES", "alpha-workbench=TERMINATED")
+        .args(["gcp", "ssh", "alpha"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("TERMINATED"))
+        .stderr(predicate::str::contains("hpds gcp start alpha"));
+    assert!(!ran_ssh(&env), "log was: {:?}", gcloud_log(&env));
+    assert!(
+        !gcloud_log(&env)
+            .iter()
+            .any(|line| line.starts_with("gcloud compute instances start")),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+}
+
+#[test]
+fn ssh_passes_on_the_ssh_exit_code_without_its_own_error() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_SSH_EXIT", "3")
+        .args(["gcp", "ssh", "alpha"])
+        .assert()
+        .code(3)
+        .stderr(predicate::str::contains("error:").not());
+}
+
+#[test]
+fn ssh_to_an_unknown_nickname_lists_the_saved_ones() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args(["gcp", "ssh", "gamma"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("alpha, beta"));
+    assert!(gcloud_log(&env).is_empty());
+}
+
+#[test]
+fn ssh_to_an_instance_that_no_longer_exists_points_at_remove() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_STATUSES", "alpha-workbench=NOT_FOUND")
+        .args(["gcp", "ssh", "alpha"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("hpds gcp remove alpha"));
+    assert!(!ran_ssh(&env));
 }

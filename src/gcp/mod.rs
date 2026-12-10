@@ -10,3 +10,5 @@
 pub(crate) mod gcloud;
 pub(crate) mod listing;
 pub(crate) mod registry;
+pub(crate) mod remote;
+pub(crate) mod table;

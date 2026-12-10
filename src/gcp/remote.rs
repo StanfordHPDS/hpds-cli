@@ -1,0 +1,456 @@
+//! What hpds asks gcloud to do to one saved instance: the command lines
+//! for describing, starting, stopping, and connecting to it, how a
+//! `describe` answer becomes a status, and what `hpds gcp ssh` does for
+//! each status. Everything here is pure; the command layer runs gcloud.
+
+use crate::install::{CommandOutput, shell_word};
+use crate::ui::HintExt;
+
+use super::gcloud::{INSTALL_URL, LOGIN_HINT, complaint_lines};
+use super::registry::SavedInstance;
+
+/// The local ports `hpds gcp ssh` forwards to the same ports on the
+/// instance: RStudio Server (8787) and code-server (8080).
+pub(crate) const FORWARDED_PORTS: [u16; 2] = [8787, 8080];
+
+/// How many lines of gcloud's complaint a status keeps.
+const DETAIL_LINES: usize = 3;
+
+/// A change to an instance's power state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Power {
+    /// Start a stopped (TERMINATED) instance.
+    Start,
+    /// Stop a running instance.
+    Stop,
+    /// Resume a suspended instance.
+    Resume,
+}
+
+impl Power {
+    /// The gcloud subcommand: `start`, `stop`, or `resume`.
+    pub(crate) fn verb(self) -> &'static str {
+        todo!()
+    }
+
+    /// The past tense, for success lines: `started`, `stopped`, `resumed`.
+    pub(crate) fn past(self) -> &'static str {
+        todo!()
+    }
+}
+
+/// `gcloud compute instances describe` for `entry`, printing only its
+/// status.
+pub(crate) fn describe_args(entry: &SavedInstance) -> Vec<String> {
+    let _ = entry;
+    todo!()
+}
+
+/// `gcloud compute instances start|stop|resume` for `entry`.
+pub(crate) fn power_args(power: Power, entry: &SavedInstance) -> Vec<String> {
+    let _ = (power, entry);
+    todo!()
+}
+
+/// `gcloud compute ssh` for `entry`, forwarding [`FORWARDED_PORTS`]
+/// through ssh's `-L` unless `forward_ports` is false.
+pub(crate) fn ssh_args(entry: &SavedInstance, forward_ports: bool) -> Vec<String> {
+    let _ = (entry, forward_ports);
+    todo!()
+}
+
+/// What gcloud says about a saved instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InstanceStatus {
+    /// gcloud reported this status (`RUNNING`, `TERMINATED`, ...).
+    Reported(String),
+    /// The instance does not exist (any more) in the saved zone and
+    /// project.
+    NotCreated,
+    /// gcloud could not say.
+    Unavailable(Unavailable),
+}
+
+/// Why gcloud could not report an instance's status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unavailable {
+    /// The first lines of gcloud's complaint, or of the error starting it.
+    pub detail: Vec<String>,
+    /// gcloud itself could not be started.
+    pub gcloud_missing: bool,
+}
+
+impl Unavailable {
+    /// gcloud could not be started at all; `error` says why.
+    pub(crate) fn gcloud_missing(error: String) -> Self {
+        Self {
+            detail: vec![error],
+            gcloud_missing: true,
+        }
+    }
+
+    /// What to do next, for an instance in `project`: install gcloud, log
+    /// in again when the complaint is about credentials, or check the saved
+    /// project and zone.
+    pub(crate) fn hint(&self, project: &str) -> String {
+        let _ = project;
+        todo!()
+    }
+}
+
+impl InstanceStatus {
+    /// The status as `hpds gcp list` shows it: gcloud's own word, or
+    /// `NOT_CREATED` or `UNAVAILABLE`.
+    pub(crate) fn label(&self) -> &str {
+        todo!()
+    }
+}
+
+/// The status in the answer to [`describe_args`]: the status gcloud
+/// printed, `NotCreated` when gcloud says the instance was not found, and
+/// `Unavailable` (with gcloud's complaint) for any other failure.
+pub(crate) fn classify_describe(output: &CommandOutput) -> InstanceStatus {
+    let _ = (output, DETAIL_LINES);
+    todo!()
+}
+
+/// What `hpds gcp ssh` does after checking the status.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SshStep {
+    /// The instance is running: connect.
+    Connect,
+    /// The instance is on its way up: connect, after showing this note.
+    ConnectWithNote(String),
+    /// The instance is stopped or suspended (`status`): offer to bring it
+    /// up with `power`, then connect.
+    OfferStart {
+        /// The status gcloud reported.
+        status: String,
+        /// How to bring it up.
+        power: Power,
+    },
+}
+
+/// Pure decision for `hpds gcp ssh` on the instance saved as `nickname`,
+/// given its `status`. An instance that is missing, unreachable, on its way
+/// down, or stopped while the session cannot prompt is an error that says
+/// what to do next.
+pub(crate) fn ssh_step(
+    nickname: &str,
+    entry: &SavedInstance,
+    status: &InstanceStatus,
+    can_prompt: bool,
+) -> anyhow::Result<SshStep> {
+    let _ = (nickname, entry, status, can_prompt);
+    todo!()
+}
+
+/// The exit code hpds passes on for a child that exited with `code`: the
+/// code itself when it fits an exit code and is a failure, else 1.
+pub(crate) fn passthrough_code(code: i32) -> u8 {
+    let _ = code;
+    todo!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::render_error;
+
+    const NOT_FOUND: &str =
+        include_str!("../../tests/fixtures/tool-output/gcloud/instances-describe-not-found.stderr");
+    const AUTH: &str =
+        include_str!("../../tests/fixtures/tool-output/gcloud/instances-describe-auth.stderr");
+
+    fn alpha() -> SavedInstance {
+        SavedInstance {
+            project: "example-lab-analysis".into(),
+            zone: "us-west1-b".into(),
+            instance: "alpha-workbench".into(),
+        }
+    }
+
+    fn output(success: bool, stdout: &str, stderr: &str) -> CommandOutput {
+        CommandOutput {
+            success,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    fn reported(status: &str) -> InstanceStatus {
+        InstanceStatus::Reported(status.into())
+    }
+
+    #[test]
+    fn describe_asks_only_for_the_status() {
+        assert_eq!(
+            describe_args(&alpha()),
+            [
+                "compute",
+                "instances",
+                "describe",
+                "alpha-workbench",
+                "--zone",
+                "us-west1-b",
+                "--project",
+                "example-lab-analysis",
+                "--format=value(status)",
+            ]
+        );
+    }
+
+    #[test]
+    fn power_commands_name_the_instance_zone_and_project() {
+        for (power, verb) in [
+            (Power::Start, "start"),
+            (Power::Stop, "stop"),
+            (Power::Resume, "resume"),
+        ] {
+            assert_eq!(
+                power_args(power, &alpha()),
+                [
+                    "compute",
+                    "instances",
+                    verb,
+                    "alpha-workbench",
+                    "--zone",
+                    "us-west1-b",
+                    "--project",
+                    "example-lab-analysis",
+                ]
+            );
+            assert_eq!(power.verb(), verb);
+        }
+        assert_eq!(Power::Start.past(), "started");
+        assert_eq!(Power::Stop.past(), "stopped");
+        assert_eq!(Power::Resume.past(), "resumed");
+    }
+
+    #[test]
+    fn ssh_forwards_the_rstudio_and_code_server_ports() {
+        assert_eq!(
+            ssh_args(&alpha(), true),
+            [
+                "compute",
+                "ssh",
+                "alpha-workbench",
+                "--zone",
+                "us-west1-b",
+                "--project",
+                "example-lab-analysis",
+                "--",
+                "-L",
+                "8787:localhost:8787",
+                "-L",
+                "8080:localhost:8080",
+            ]
+        );
+    }
+
+    #[test]
+    fn ssh_without_ports_passes_nothing_to_ssh() {
+        assert_eq!(
+            ssh_args(&alpha(), false),
+            [
+                "compute",
+                "ssh",
+                "alpha-workbench",
+                "--zone",
+                "us-west1-b",
+                "--project",
+                "example-lab-analysis",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_successful_describe_reports_gcloud_status() {
+        assert_eq!(
+            classify_describe(&output(true, "RUNNING\n", "")),
+            reported("RUNNING")
+        );
+        assert_eq!(
+            classify_describe(&output(true, "  TERMINATED  \n", "")),
+            reported("TERMINATED")
+        );
+        assert_eq!(
+            classify_describe(&output(true, "\n", "")),
+            reported("UNKNOWN")
+        );
+    }
+
+    #[test]
+    fn a_missing_instance_is_not_created() {
+        assert_eq!(
+            classify_describe(&output(false, "", NOT_FOUND)),
+            InstanceStatus::NotCreated
+        );
+    }
+
+    #[test]
+    fn other_failures_are_unavailable_with_gcloud_complaint() {
+        let InstanceStatus::Unavailable(unavailable) = classify_describe(&output(false, "", AUTH))
+        else {
+            panic!("an auth failure must be unavailable");
+        };
+        assert!(!unavailable.gcloud_missing);
+        assert_eq!(
+            unavailable.detail,
+            [
+                "There was a problem refreshing your current auth tokens: Reauthentication failed. \
+                 cannot prompt during non-interactive execution.",
+                "Please run:",
+                "$ gcloud auth login",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_silent_failure_still_says_something() {
+        let InstanceStatus::Unavailable(unavailable) = classify_describe(&output(false, "", ""))
+        else {
+            panic!("a failure must be unavailable");
+        };
+        assert_eq!(unavailable.detail.len(), 1);
+        assert!(!unavailable.detail[0].is_empty());
+    }
+
+    #[test]
+    fn labels_use_gcloud_words_and_two_of_hpds_own() {
+        assert_eq!(reported("RUNNING").label(), "RUNNING");
+        assert_eq!(InstanceStatus::NotCreated.label(), "NOT_CREATED");
+        assert_eq!(
+            InstanceStatus::Unavailable(Unavailable::gcloud_missing("x".into())).label(),
+            "UNAVAILABLE"
+        );
+    }
+
+    #[test]
+    fn unavailable_hints_fit_the_cause() {
+        let auth = Unavailable {
+            detail: vec![
+                "Your current active account [a] does not have any valid credentials".into(),
+            ],
+            gcloud_missing: false,
+        };
+        assert!(auth.hint("p").contains("gcloud auth login"));
+        let missing = Unavailable::gcloud_missing("could not run `gcloud`".into());
+        assert!(missing.hint("p").contains(INSTALL_URL));
+        let denied = Unavailable {
+            detail: vec!["Required 'compute.instances.get' permission".into()],
+            gcloud_missing: false,
+        };
+        let hint = denied.hint("example-lab-analysis");
+        assert!(!hint.contains("gcloud auth login"), "hint was: {hint}");
+        assert!(
+            hint.contains("gcloud compute instances list --project example-lab-analysis"),
+            "hint was: {hint}"
+        );
+    }
+
+    #[test]
+    fn a_running_instance_connects() {
+        for can_prompt in [true, false] {
+            assert_eq!(
+                ssh_step("alpha", &alpha(), &reported("RUNNING"), can_prompt).unwrap(),
+                SshStep::Connect
+            );
+        }
+    }
+
+    #[test]
+    fn a_stopped_instance_is_offered_a_start_when_it_can_ask() {
+        for status in ["TERMINATED", "STOPPED"] {
+            assert_eq!(
+                ssh_step("alpha", &alpha(), &reported(status), true).unwrap(),
+                SshStep::OfferStart {
+                    status: status.into(),
+                    power: Power::Start,
+                }
+            );
+        }
+        assert_eq!(
+            ssh_step("alpha", &alpha(), &reported("SUSPENDED"), true).unwrap(),
+            SshStep::OfferStart {
+                status: "SUSPENDED".into(),
+                power: Power::Resume,
+            }
+        );
+    }
+
+    #[test]
+    fn a_stopped_instance_without_a_prompt_points_at_start() {
+        let err = ssh_step("alpha", &alpha(), &reported("TERMINATED"), false).unwrap_err();
+        let out = render_error(&err, false);
+        assert!(out.contains("TERMINATED"), "out was: {out}");
+        assert!(out.contains("hpds gcp start alpha"), "out was: {out}");
+    }
+
+    #[test]
+    fn a_suspended_instance_without_a_prompt_points_at_resume() {
+        let err = ssh_step("alpha", &alpha(), &reported("SUSPENDED"), false).unwrap_err();
+        let out = render_error(&err, false);
+        assert!(out.contains("SUSPENDED"), "out was: {out}");
+        assert!(
+            out.contains(
+                "gcloud compute instances resume alpha-workbench --zone us-west1-b --project example-lab-analysis"
+            ),
+            "out was: {out}"
+        );
+    }
+
+    #[test]
+    fn a_starting_instance_connects_with_a_note() {
+        for status in ["STAGING", "PROVISIONING"] {
+            match ssh_step("alpha", &alpha(), &reported(status), false).unwrap() {
+                SshStep::ConnectWithNote(note) => {
+                    assert!(note.contains(status), "note was: {note}");
+                    assert!(note.contains("alpha"), "note was: {note}");
+                }
+                other => panic!("{status}: expected a note, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_stopping_instance_is_an_error() {
+        for status in ["STOPPING", "SUSPENDING"] {
+            let err = ssh_step("alpha", &alpha(), &reported(status), true).unwrap_err();
+            let out = render_error(&err, false);
+            assert!(out.contains(status), "out was: {out}");
+            assert!(out.contains("hint:"), "out was: {out}");
+        }
+    }
+
+    #[test]
+    fn a_missing_instance_points_at_remove() {
+        let err = ssh_step("alpha", &alpha(), &InstanceStatus::NotCreated, true).unwrap_err();
+        let out = render_error(&err, false);
+        assert!(out.contains("alpha-workbench"), "out was: {out}");
+        assert!(out.contains("hpds gcp remove alpha"), "out was: {out}");
+    }
+
+    #[test]
+    fn an_unavailable_status_carries_gcloud_complaint_and_hint() {
+        let status = InstanceStatus::Unavailable(Unavailable {
+            detail: vec![
+                "Your current active account [a] does not have any valid credentials".into(),
+            ],
+            gcloud_missing: false,
+        });
+        let err = ssh_step("alpha", &alpha(), &status, true).unwrap_err();
+        let out = render_error(&err, false);
+        assert!(out.contains("valid credentials"), "out was: {out}");
+        assert!(out.contains("gcloud auth login"), "out was: {out}");
+    }
+
+    #[test]
+    fn exit_codes_pass_through_when_they_fit() {
+        assert_eq!(passthrough_code(3), 3);
+        assert_eq!(passthrough_code(255), 255);
+        assert_eq!(passthrough_code(0), 1);
+        assert_eq!(passthrough_code(256), 1);
+        assert_eq!(passthrough_code(-1), 1);
+    }
+}
