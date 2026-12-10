@@ -67,11 +67,24 @@ impl Registry {
     /// Read the registry at `path`; a missing file is an empty registry.
     /// A file that cannot be read or parsed, or that holds an entry breaking
     /// the nickname rules or with an empty field, is an error naming the
-    /// path, so commands can trust every entry they load.
+    /// path, so commands can trust every entry they load. So is a symlink
+    /// to a file that does not exist, which [`Registry::save`] could not
+    /// write through.
     pub(crate) fn load(path: &Path) -> anyhow::Result<Self> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if let Ok(target) = std::fs::read_link(path) {
+                    return Err(anyhow::anyhow!(
+                        "`{}` is a link to `{}`, which does not exist",
+                        path.display(),
+                        target.display()
+                    ))
+                    .hint(format!(
+                        "create the file the link points to, or remove the link `{}` to start over",
+                        path.display()
+                    ));
+                }
                 return Ok(Self::default());
             }
             Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
