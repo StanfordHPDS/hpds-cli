@@ -168,47 +168,52 @@ pub(crate) fn update_args(entry: &SavedInstance) -> Vec<String> {
 /// The error for an update of `nickname` whose `gcloud compute ssh` ended
 /// with the failure `code`, or by a signal when `code` is `None`.
 /// `brought_up` says whether hpds just started or resumed the instance.
-/// Exit code 255 is ssh's own failure to connect, so the script never ran;
-/// any other code is the script's, whose full log is [`SETUP_LOG`].
+///
+/// Exit code 255 is ssh's own: the connection failed, or an established
+/// session dropped while the script ran. The command runs without a
+/// terminal, so a dropped session can leave the script running on the
+/// instance. Any other code can come from the script, from the download,
+/// or from gcloud itself. Every case points at [`SETUP_LOG`] on the
+/// instance, which shows whether and how far the script ran, except a
+/// connection that failed right after hpds brought the instance up, where
+/// sshd is most likely still starting.
 pub(crate) fn update_failure(code: Option<i32>, brought_up: bool, nickname: &str) -> anyhow::Error {
     let nick = shell_word(nickname);
     let rerun = format!("`hpds gcp update {nick}`");
+    let check_log =
+        format!("check {SETUP_LOG} on the instance (connect with `hpds gcp ssh {nick}`)");
     let (message, hint) = match code {
         Some(255) => (
             format!(
-                "could not connect to `{nickname}` to run the update script: \
+                "the connection to `{nickname}` failed or was lost during the update: \
                  `gcloud compute ssh` exited with status 255"
             ),
             ssh_retry_hint(255, brought_up, Action::Update, nickname).unwrap_or_else(|| {
                 format!(
-                    "see ssh's message above, check that `hpds gcp ssh {nick}` connects, then rerun {rerun}"
+                    "see ssh's message above; the update script may not have started, or may still be running, \
+                     so {check_log} to see whether and how far it ran, then rerun {rerun} once it has stopped"
                 )
             }),
         ),
         Some(code) => (
             format!(
-                "the update script failed on `{nickname}`: `gcloud compute ssh` exited with status {code}"
+                "the update of `{nickname}` did not finish: `gcloud compute ssh` exited with status {code}"
             ),
             format!(
-                "see the full log in {SETUP_LOG} on the instance (connect with `hpds gcp ssh {nick}`), then rerun {rerun}"
+                "see the messages above and the full log: {check_log}, then rerun {rerun}"
             ),
         ),
         None => (
             format!("the update of `{nickname}` was interrupted"),
             format!(
-                "see how far it got in {SETUP_LOG} on the instance (connect with `hpds gcp ssh {nick}`), then rerun {rerun}"
+                "the update script may still be running on the instance; {check_log} to see how far it got, \
+                 then rerun {rerun} once it has stopped"
             ),
         ),
     };
     Err::<(), _>(anyhow::anyhow!(message))
         .hint(hint)
         .unwrap_err()
-}
-
-/// `args` as a gcloud command line someone can paste.
-fn gcloud_line(args: &[String]) -> String {
-    let words: Vec<String> = args.iter().map(|arg| shell_word(arg)).collect();
-    format!("gcloud {}", words.join(" "))
 }
 
 /// What gcloud says about a saved instance.
@@ -406,14 +411,11 @@ pub(crate) fn ready_step(
                         power,
                     });
                 }
-                let how = match power {
-                    Power::Resume => format!(
-                        "resume it with `{}`, then retry",
-                        gcloud_line(&power_args(Power::Resume, entry))
-                    ),
-                    _ => format!("start it with `hpds gcp start {nick}`, then retry"),
-                };
-                Err(anyhow::anyhow!("`{nickname}` ({entry}) is {status}")).hint(how)
+                // `hpds gcp start` resumes a suspended instance too.
+                Err(anyhow::anyhow!("`{nickname}` ({entry}) is {status}")).hint(format!(
+                    "{} it with `hpds gcp start {nick}`, then retry",
+                    power.verb()
+                ))
             }
             "STOPPING" | "PENDING_STOP" => Err(anyhow::anyhow!(
                 "`{nickname}` ({entry}) is {status}"
