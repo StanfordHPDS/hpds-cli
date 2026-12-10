@@ -865,6 +865,7 @@ fn start_runs_gcloud_start_for_the_nickname() {
     let env = setup();
     write_registry(&env, TWO_ENTRIES);
     hpds(&env)
+        .env("GCLOUD_STATUSES", "alpha-workbench=TERMINATED")
         .args(["gcp", "start", "alpha"])
         .assert()
         .success()
@@ -906,6 +907,7 @@ fn a_failed_start_is_an_error() {
     let env = setup();
     write_registry(&env, TWO_ENTRIES);
     hpds(&env)
+        .env("GCLOUD_STATUSES", "alpha-workbench=TERMINATED")
         .env("GCLOUD_POWER_FAIL", "alpha-workbench")
         .args(["gcp", "start", "alpha"])
         .assert()
@@ -1325,4 +1327,126 @@ fn update_without_a_nickname_non_interactive_names_the_usage() {
         "log was: {:?}",
         gcloud_log(&env)
     );
+}
+
+fn ran_power_change(env: &GcpEnv) -> bool {
+    gcloud_log(env).iter().any(|line| {
+        line.starts_with("gcloud compute instances start")
+            || line.starts_with("gcloud compute instances resume")
+    })
+}
+
+#[test]
+fn start_resumes_a_suspended_instance() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_STATUSES", "alpha-workbench=SUSPENDED")
+        .args(["gcp", "start", "alpha"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("resumed `alpha`"));
+    assert!(
+        ran(
+            &env,
+            "gcloud compute instances resume alpha-workbench --zone us-west1-b --project example-lab-analysis"
+        ),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+    assert!(
+        !gcloud_log(&env)
+            .iter()
+            .any(|line| line.starts_with("gcloud compute instances start")),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+}
+
+#[test]
+fn start_of_a_running_instance_says_so_and_changes_nothing() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args(["gcp", "start", "alpha"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("already RUNNING"));
+    assert!(!ran_power_change(&env), "log was: {:?}", gcloud_log(&env));
+}
+
+#[test]
+fn start_of_an_instance_on_its_way_up_changes_nothing() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_STATUSES", "alpha-workbench=STAGING")
+        .args(["gcp", "start", "alpha"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("STAGING"));
+    assert!(!ran_power_change(&env), "log was: {:?}", gcloud_log(&env));
+}
+
+#[test]
+fn start_of_an_instance_on_its_way_down_says_to_wait_and_rerun() {
+    for status in ["STOPPING", "PENDING_STOP", "SUSPENDING"] {
+        let env = setup();
+        write_registry(&env, TWO_ENTRIES);
+        hpds(&env)
+            .env("GCLOUD_STATUSES", format!("alpha-workbench={status}"))
+            .args(["gcp", "start", "alpha"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(status))
+            .stderr(predicate::str::contains("wait"))
+            .stderr(predicate::str::contains("hpds gcp start alpha"));
+        assert!(!ran_power_change(&env), "log was: {:?}", gcloud_log(&env));
+    }
+}
+
+#[test]
+fn start_of_an_instance_that_no_longer_exists_points_at_remove() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_STATUSES", "alpha-workbench=NOT_FOUND")
+        .args(["gcp", "start", "alpha"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("hpds gcp remove alpha"));
+    assert!(!ran_power_change(&env), "log was: {:?}", gcloud_log(&env));
+}
+
+#[test]
+fn start_without_a_status_carries_gcloud_complaint() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_STATUSES", "alpha-workbench=AUTH")
+        .args(["gcp", "start", "alpha"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "could not get the status of `alpha`",
+        ))
+        .stderr(predicate::str::contains("gcloud auth login"));
+    assert!(!ran_power_change(&env), "log was: {:?}", gcloud_log(&env));
+}
+
+#[test]
+fn a_failed_resume_from_start_points_at_start() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_STATUSES", "alpha-workbench=SUSPENDED")
+        .env("GCLOUD_POWER_FAIL", "alpha-workbench")
+        .args(["gcp", "start", "alpha"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("could not resume `alpha`"))
+        .stderr(predicate::str::contains(
+            "retry with `hpds gcp start alpha`",
+        ))
+        .stderr(predicate::str::contains("hpds gcp ssh").not());
 }

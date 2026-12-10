@@ -62,6 +62,8 @@ impl Power {
 /// its work on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
+    /// `hpds gcp start`: bring the instance up.
+    Start,
     /// `hpds gcp ssh`: connect to the instance.
     Ssh,
     /// `hpds gcp update`: run the lab update script on the instance.
@@ -72,6 +74,7 @@ impl Action {
     /// The `hpds gcp` subcommand: `ssh` or `update`.
     pub(crate) fn subcommand(self) -> &'static str {
         match self {
+            Action::Start => "start",
             Action::Ssh => "ssh",
             Action::Update => "update",
         }
@@ -80,6 +83,7 @@ impl Action {
     /// What the command is doing, for notes: `connecting` or `updating`.
     pub(crate) fn gerund(self) -> &'static str {
         match self {
+            Action::Start => "starting",
             Action::Ssh => "connecting",
             Action::Update => "updating",
         }
@@ -354,6 +358,12 @@ pub(crate) enum ReadyStep {
         /// How to bring it up.
         power: Power,
     },
+    /// `hpds gcp start` only: bring the instance up with this power change
+    /// without asking.
+    PowerOn(Power),
+    /// `hpds gcp start` only: the instance is already up or on its way up;
+    /// show this line and change nothing.
+    AlreadyUp(String),
 }
 
 /// Pure decision for `action` on the instance saved as `nickname`, given
@@ -949,6 +959,76 @@ mod tests {
         let hint = power_failure_hint(Power::Resume, "alpha", Some(Action::Ssh));
         assert!(hint.contains("`hpds gcp ssh alpha`"), "hint was: {hint}");
         assert!(!hint.contains("hpds gcp resume"), "hint was: {hint}");
+    }
+
+    #[test]
+    fn start_brings_a_stopped_or_suspended_instance_up_without_asking() {
+        for can_prompt in [true, false] {
+            for (status, power) in [
+                ("TERMINATED", Power::Start),
+                ("STOPPED", Power::Start),
+                ("SUSPENDED", Power::Resume),
+            ] {
+                assert_eq!(
+                    ready_step(
+                        Action::Start,
+                        "alpha",
+                        &alpha(),
+                        &reported(status),
+                        can_prompt
+                    )
+                    .unwrap(),
+                    ReadyStep::PowerOn(power),
+                    "{status}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn start_of_a_running_or_starting_instance_has_nothing_to_do() {
+        for status in ["RUNNING", "STAGING", "PROVISIONING"] {
+            match ready_step(Action::Start, "alpha", &alpha(), &reported(status), true).unwrap() {
+                ReadyStep::AlreadyUp(line) => {
+                    assert!(line.contains(status), "line was: {line}");
+                    assert!(line.contains("`alpha`"), "line was: {line}");
+                }
+                other => panic!("{status}: expected nothing to do, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn start_of_an_instance_in_another_state_lets_gcloud_decide() {
+        assert_eq!(
+            ready_step(
+                Action::Start,
+                "alpha",
+                &alpha(),
+                &reported("REPAIRING"),
+                true
+            )
+            .unwrap(),
+            ReadyStep::PowerOn(Power::Start)
+        );
+    }
+
+    #[test]
+    fn start_hints_name_the_start_command() {
+        for status in ["STOPPING", "PENDING_STOP", "SUSPENDING"] {
+            let err =
+                ready_step(Action::Start, "alpha", &alpha(), &reported(status), true).unwrap_err();
+            let out = render_error(&err, false);
+            assert!(out.contains("hpds gcp start alpha"), "out was: {out}");
+            assert!(!out.contains("hpds gcp ssh"), "out was: {out}");
+        }
+    }
+
+    #[test]
+    fn a_failed_resume_from_start_points_at_start() {
+        let hint = power_failure_hint(Power::Resume, "alpha", Some(Action::Start));
+        assert!(hint.contains("`hpds gcp start alpha`"), "hint was: {hint}");
+        assert!(!hint.contains("offers"), "hint was: {hint}");
     }
 
     #[test]

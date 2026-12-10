@@ -402,6 +402,7 @@ fn bring_up(
             change_power(gcloud, power, nickname, entry, Some(action))?;
             Ok(Readiness::Ready { brought_up: true })
         }
+        ReadyStep::PowerOn(_) | ReadyStep::AlreadyUp(_) => todo!(),
     }
 }
 
