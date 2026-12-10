@@ -274,10 +274,9 @@ impl<'a> Gcloud<'a> {
             Err(err) if is_not_found(&err) => {
                 InstanceStatus::Unavailable(Unavailable::gcloud_missing(format!("{err:#}")))
             }
-            Err(err) => InstanceStatus::Unavailable(Unavailable {
-                detail: vec![format!("{err:#}")],
-                gcloud_missing: false,
-            }),
+            Err(err) => {
+                InstanceStatus::Unavailable(Unavailable::reported(vec![format!("{err:#}")]))
+            }
         }
     }
 
@@ -362,6 +361,7 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+    use crate::gcp::remote::UnavailableCause;
     use crate::ui::render_error;
 
     const ACCOUNT: &str =
@@ -388,6 +388,7 @@ mod tests {
     enum Answer {
         Output(CommandOutput),
         NotFound,
+        PermissionDenied,
     }
 
     fn ok(stdout: &str) -> Answer {
@@ -449,6 +450,10 @@ mod tests {
                 Some(Answer::Output(output)) => Ok(output),
                 Some(Answer::NotFound) => Err(anyhow::Error::new(std::io::Error::from(
                     std::io::ErrorKind::NotFound,
+                ))
+                .context(format!("could not run `{program}`"))),
+                Some(Answer::PermissionDenied) => Err(anyhow::Error::new(std::io::Error::from(
+                    std::io::ErrorKind::PermissionDenied,
                 ))
                 .context(format!("could not run `{program}`"))),
                 None => Err(anyhow::anyhow!("empty script for `{line}`")),
@@ -862,6 +867,56 @@ mod tests {
             .run_interactive(&["auth", "login"])
             .unwrap();
         assert!(status.success());
+    }
+
+    const DESCRIBE: &str = "gcloud compute instances describe alpha-workbench --zone us-west1-b \
+        --project example-lab-analysis --format=value(status)";
+
+    fn alpha() -> SavedInstance {
+        SavedInstance {
+            project: "example-lab-analysis".into(),
+            zone: "us-west1-b".into(),
+            instance: "alpha-workbench".into(),
+        }
+    }
+
+    #[test]
+    fn status_comes_from_describe() {
+        let runner = ScriptedRunner::default().answer(DESCRIBE, vec![ok("TERMINATED\n")]);
+        assert_eq!(
+            gcloud(&runner).status(&alpha()),
+            InstanceStatus::Reported("TERMINATED".into())
+        );
+        assert_eq!(runner.calls(), [DESCRIBE]);
+    }
+
+    #[test]
+    fn a_missing_gcloud_makes_the_status_unavailable() {
+        let runner = ScriptedRunner::default().answer(DESCRIBE, vec![Answer::NotFound]);
+        let InstanceStatus::Unavailable(unavailable) = gcloud(&runner).status(&alpha()) else {
+            panic!("a missing gcloud must make the status unavailable");
+        };
+        assert_eq!(unavailable.cause, UnavailableCause::GcloudMissing);
+        assert!(
+            unavailable.detail[0].contains("could not run `gcloud`"),
+            "detail was: {:?}",
+            unavailable.detail
+        );
+        assert!(unavailable.hint("p").contains(INSTALL_URL));
+    }
+
+    #[test]
+    fn a_gcloud_that_cannot_start_makes_the_status_unavailable() {
+        let runner = ScriptedRunner::default().answer(DESCRIBE, vec![Answer::PermissionDenied]);
+        let InstanceStatus::Unavailable(unavailable) = gcloud(&runner).status(&alpha()) else {
+            panic!("an unusable gcloud must make the status unavailable");
+        };
+        assert_eq!(unavailable.cause, UnavailableCause::GcloudUnusable);
+        assert!(
+            unavailable.detail[0].contains("could not run `gcloud`"),
+            "detail was: {:?}",
+            unavailable.detail
+        );
     }
 
     #[test]

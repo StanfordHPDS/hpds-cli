@@ -120,16 +120,44 @@ pub(crate) enum InstanceStatus {
 pub(crate) struct Unavailable {
     /// The first lines of gcloud's complaint, or of the error starting it.
     pub detail: Vec<String>,
-    /// gcloud itself could not be started.
-    pub gcloud_missing: bool,
+    /// Whether gcloud ran, and if not, why.
+    pub cause: UnavailableCause,
+}
+
+/// Why a status is unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnavailableCause {
+    /// gcloud ran and failed; the detail is its complaint.
+    Reported,
+    /// No gcloud executable was found.
+    GcloudMissing,
+    /// A gcloud executable was found but could not be started (for
+    /// example, it is not executable).
+    GcloudUnusable,
 }
 
 impl Unavailable {
-    /// gcloud could not be started at all; `error` says why.
+    /// gcloud ran and complained with `detail`.
+    pub(crate) fn reported(detail: Vec<String>) -> Self {
+        Self {
+            detail,
+            cause: UnavailableCause::Reported,
+        }
+    }
+
+    /// gcloud could not be found; `error` says why.
     pub(crate) fn gcloud_missing(error: String) -> Self {
         Self {
             detail: vec![error],
-            gcloud_missing: true,
+            cause: UnavailableCause::GcloudMissing,
+        }
+    }
+
+    /// gcloud was found but could not be started; `error` says why.
+    pub(crate) fn gcloud_unusable(error: String) -> Self {
+        Self {
+            detail: vec![error],
+            cause: UnavailableCause::GcloudUnusable,
         }
     }
 
@@ -145,7 +173,7 @@ impl Unavailable {
     /// in again when the complaint is about credentials, or check the saved
     /// project and zone.
     pub(crate) fn hint(&self, project: &str) -> String {
-        if self.gcloud_missing {
+        if self.cause == UnavailableCause::GcloudMissing {
             format!(
                 "install the Google Cloud CLI from {INSTALL_URL}, run `gcloud auth login`, then retry"
             )
@@ -192,10 +220,7 @@ pub(crate) fn classify_describe(output: &CommandOutput) -> InstanceStatus {
     if detail.is_empty() {
         detail.push("gcloud failed without saying why".to_string());
     }
-    InstanceStatus::Unavailable(Unavailable {
-        detail,
-        gcloud_missing: false,
-    })
+    InstanceStatus::Unavailable(Unavailable::reported(detail))
 }
 
 /// What `hpds gcp ssh` does after checking the status.
@@ -272,6 +297,24 @@ pub(crate) fn ssh_step(
                 .hint(unavailable.hint(&entry.project))
         }
     }
+}
+
+/// What to do after `gcloud compute instances start|stop|resume` failed
+/// for the instance saved as `nickname`.
+pub(crate) fn power_failure_hint(power: Power, nickname: &str) -> String {
+    format!(
+        "see gcloud's message above, then retry with `hpds gcp {} {}`",
+        power.verb(),
+        shell_word(nickname)
+    )
+}
+
+/// The hint to show when the ssh session to `nickname` ended with `code`,
+/// if any. `brought_up` says whether hpds just started or resumed the
+/// instance.
+pub(crate) fn ssh_retry_hint(code: i32, brought_up: bool, nickname: &str) -> Option<String> {
+    let _ = (code, brought_up, nickname);
+    None
 }
 
 /// The exit code hpds passes on for a child that exited with `code`: the
@@ -425,7 +468,7 @@ mod tests {
         else {
             panic!("an auth failure must be unavailable");
         };
-        assert!(!unavailable.gcloud_missing);
+        assert_eq!(unavailable.cause, UnavailableCause::Reported);
         assert_eq!(
             unavailable.detail,
             [
@@ -463,14 +506,14 @@ mod tests {
             detail: vec![
                 "Your current active account [a] does not have any valid credentials".into(),
             ],
-            gcloud_missing: false,
+            cause: UnavailableCause::Reported,
         };
         assert!(auth.hint("p").contains("gcloud auth login"));
         let missing = Unavailable::gcloud_missing("could not run `gcloud`".into());
         assert!(missing.hint("p").contains(INSTALL_URL));
         let denied = Unavailable {
             detail: vec!["Required 'compute.instances.get' permission".into()],
-            gcloud_missing: false,
+            cause: UnavailableCause::Reported,
         };
         let hint = denied.hint("example-lab-analysis");
         assert!(!hint.contains("gcloud auth login"), "hint was: {hint}");
@@ -568,12 +611,86 @@ mod tests {
             detail: vec![
                 "Your current active account [a] does not have any valid credentials".into(),
             ],
-            gcloud_missing: false,
+            cause: UnavailableCause::Reported,
         });
         let err = ssh_step("alpha", &alpha(), &status, true).unwrap_err();
         let out = render_error(&err, false);
         assert!(out.contains("valid credentials"), "out was: {out}");
         assert!(out.contains("gcloud auth login"), "out was: {out}");
+    }
+
+    #[test]
+    fn a_permission_error_on_an_instance_named_auth_is_not_a_login_problem() {
+        let denied = Unavailable::reported(vec![
+            "Required 'compute.instances.get' permission for \
+             'projects/example-lab-analysis/zones/us-west1-b/instances/auth-box'"
+                .into(),
+        ]);
+        let hint = denied.hint("example-lab-analysis");
+        assert!(!hint.contains("gcloud auth login"), "hint was: {hint}");
+    }
+
+    #[test]
+    fn gcloud_credential_phrases_get_the_login_hint() {
+        for line in [
+            "Your current active account [a] does not have any valid credentials",
+            "There was a problem refreshing your current auth tokens: Reauthentication failed.",
+            "Please run: $ gcloud auth login",
+            "could not get an access token",
+        ] {
+            let hint = Unavailable::reported(vec![line.into()]).hint("p");
+            assert!(
+                hint.contains("gcloud auth login"),
+                "{line}: hint was {hint}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gcloud_that_cannot_be_started_gets_a_hint_about_the_executable() {
+        let unusable =
+            Unavailable::gcloud_unusable("could not run `gcloud`: Permission denied".into());
+        let hint = unusable.hint("example-lab-analysis");
+        assert!(hint.contains("gcloud --version"), "hint was: {hint}");
+        assert!(!hint.contains("project and zone"), "hint was: {hint}");
+    }
+
+    #[test]
+    fn a_suspending_instance_is_resumed_next_not_started() {
+        let err = ssh_step("alpha", &alpha(), &reported("SUSPENDING"), true).unwrap_err();
+        let out = render_error(&err, false);
+        assert!(out.contains("resume"), "out was: {out}");
+        assert!(!out.contains("start it"), "out was: {out}");
+    }
+
+    #[test]
+    fn a_pending_stop_is_treated_like_stopping() {
+        let err = ssh_step("alpha", &alpha(), &reported("PENDING_STOP"), true).unwrap_err();
+        let out = render_error(&err, false);
+        assert!(out.contains("PENDING_STOP"), "out was: {out}");
+        assert!(out.contains("hint:"), "out was: {out}");
+    }
+
+    #[test]
+    fn a_failed_start_or_stop_points_at_the_same_command() {
+        assert!(power_failure_hint(Power::Start, "alpha").contains("`hpds gcp start alpha`"));
+        assert!(power_failure_hint(Power::Stop, "alpha").contains("`hpds gcp stop alpha`"));
+    }
+
+    #[test]
+    fn a_failed_resume_points_at_ssh_not_a_resume_command() {
+        let hint = power_failure_hint(Power::Resume, "alpha");
+        assert!(hint.contains("`hpds gcp ssh alpha`"), "hint was: {hint}");
+        assert!(!hint.contains("hpds gcp resume"), "hint was: {hint}");
+    }
+
+    #[test]
+    fn a_255_right_after_bringing_the_instance_up_suggests_rerunning() {
+        let hint = ssh_retry_hint(255, true, "alpha").unwrap();
+        assert!(hint.contains("hpds gcp ssh alpha"), "hint was: {hint}");
+        assert!(hint.contains("sshd"), "hint was: {hint}");
+        assert_eq!(ssh_retry_hint(255, false, "alpha"), None);
+        assert_eq!(ssh_retry_hint(1, true, "alpha"), None);
     }
 
     #[test]

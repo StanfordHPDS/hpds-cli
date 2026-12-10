@@ -139,7 +139,7 @@ pub(crate) fn unavailable_note(rows: &[StatusRow], use_color: bool) -> Option<St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gcp::remote::Unavailable;
+    use crate::gcp::remote::{Unavailable, UnavailableCause};
 
     const ESC: &str = "\x1b[";
 
@@ -168,7 +168,7 @@ mod tests {
                 "Please run:".into(),
                 "$ gcloud auth login".into(),
             ],
-            gcloud_missing: false,
+            cause: UnavailableCause::Reported,
         })
     }
 
@@ -309,7 +309,7 @@ gamma  gamma-box        NOT_CREATED  us-east1-b     lorem-ipsum-study";
             "zeta-box",
             InstanceStatus::Unavailable(Unavailable {
                 detail: vec!["a later, different failure".into()],
-                gcloud_missing: false,
+                cause: UnavailableCause::Reported,
             }),
         ));
         let note = unavailable_note(&rows, false).unwrap();

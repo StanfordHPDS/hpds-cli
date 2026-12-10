@@ -247,6 +247,23 @@ pub fn warn(msg: &str) {
     emit(LineKind::Warning, msg, &render_warn(msg, stderr_colors()));
 }
 
+fn render_hint(msg: &str, use_color: bool) -> String {
+    let _ = (msg, use_color);
+    todo!()
+}
+
+/// Print a `hint:`-prefixed line to stderr saying what to do next, for
+/// advice that follows a warning or a child process's own error rather
+/// than an hpds error (whose hint [`error`] renders). Not suppressed by
+/// `--quiet`.
+pub fn hint_line(msg: &str) {
+    emit(
+        LineKind::Notice,
+        &format!("hint: {msg}"),
+        &render_hint(msg, stderr_colors()),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +382,19 @@ mod tests {
     #[test]
     fn warn_line_with_color_contains_ansi() {
         assert!(render_warn("careful", true).contains(ESC));
+    }
+
+    #[test]
+    fn hint_line_without_color_has_hint_prefix_and_no_ansi() {
+        let out = render_hint("run `gcloud auth login`, then retry", false);
+        assert_eq!(out, "hint: run `gcloud auth login`, then retry");
+    }
+
+    #[test]
+    fn hint_line_with_color_contains_ansi() {
+        let out = render_hint("retry", true);
+        assert!(out.contains(ESC), "out was: {out:?}");
+        assert!(out.ends_with(" retry"), "out was: {out:?}");
     }
 
     #[test]

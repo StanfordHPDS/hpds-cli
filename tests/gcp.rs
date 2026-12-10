@@ -12,7 +12,8 @@
 //! `GCLOUD_STATUSES` holds an `instance=STATUS` line for the instance, where
 //! the status `NOT_FOUND` or `AUTH` makes it fail with the matching
 //! fixture. `instances start|stop|resume` fails for the instance named by
-//! `GCLOUD_POWER_FAIL`, and `compute ssh` exits with `GCLOUD_SSH_EXIT`.
+//! `GCLOUD_POWER_FAIL`, and `compute ssh` exits with `GCLOUD_SSH_EXIT`, or
+//! is killed by SIGTERM when `GCLOUD_SSH_SIGNAL` is set.
 //! `HPDS_CONFIG_DIR` points at a temp dir so the
 //! registry never touches the developer's config.
 //!
@@ -63,6 +64,9 @@ case "$1 $2 $3" in
 esac
 case "$1 $2" in
   "compute ssh")
+    if [ -n "$GCLOUD_SSH_SIGNAL" ]; then
+      kill -TERM $$
+    fi
     exit "${GCLOUD_SSH_EXIT:-0}"
     ;;
   "auth list")
@@ -978,7 +982,9 @@ fn stop_all_refuses_a_nickname_too() {
     hpds(&env)
         .args(["gcp", "stop", "alpha", "--all"])
         .assert()
-        .code(2);
+        .code(2)
+        .stderr(predicate::str::contains("--all"))
+        .stderr(predicate::str::contains("cannot be used with"));
     assert!(gcloud_log(&env).is_empty());
 }
 
@@ -1106,4 +1112,96 @@ fn add_with_a_dangling_registry_link_fails_before_calling_gcloud() {
         "log was: {:?}",
         gcloud_log(&env)
     );
+}
+
+#[test]
+fn list_without_gcloud_shows_every_row_unavailable_with_the_install_hint() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    let missing = env.config_dir.join("no-such-dir").join("gcloud");
+    let output = hpds(&env)
+        .env("HPDS_GCLOUD", &missing)
+        .args(["gcp", "list"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "output was: {output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    for name in ["alpha", "beta"] {
+        assert!(
+            line_with(&stdout, name).contains("UNAVAILABLE"),
+            "stdout was: {stdout}"
+        );
+    }
+    assert!(stderr.contains("2 saved instances"), "stderr was: {stderr}");
+    assert!(
+        stderr.contains(
+            "hint: install the Google Cloud CLI from https://cloud.google.com/sdk/docs/install"
+        ),
+        "stderr was: {stderr}"
+    );
+
+    let output = hpds(&env)
+        .env("HPDS_GCLOUD", &missing)
+        .args(["gcp", "list", "--format", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "output was: {output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rows = json["instances"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["status"], "UNAVAILABLE");
+        let error = row["error"].as_str().unwrap();
+        assert!(error.contains("could not run"), "error was: {error}");
+    }
+}
+
+#[test]
+fn list_with_a_gcloud_that_cannot_run_hints_at_the_executable() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    fs::create_dir_all(&env.config_dir).unwrap();
+    let not_executable = env.config_dir.join("gcloud");
+    fs::write(&not_executable, "#!/bin/sh\nexit 0\n").unwrap();
+    let output = hpds(&env)
+        .env("HPDS_GCLOUD", &not_executable)
+        .args(["gcp", "list"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "output was: {output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        line_with(&stdout, "alpha").contains("UNAVAILABLE"),
+        "stdout was: {stdout}"
+    );
+    assert!(stderr.contains("gcloud --version"), "stderr was: {stderr}");
+    assert!(!stderr.contains("project and zone"), "stderr was: {stderr}");
+}
+
+#[test]
+fn stop_all_with_nothing_saved_points_at_add() {
+    let env = setup();
+    hpds(&env)
+        .args(["gcp", "stop", "--all"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no GCP instances are saved"))
+        .stderr(predicate::str::contains("hpds gcp add"));
+    assert!(gcloud_log(&env).is_empty());
+}
+
+#[test]
+fn ssh_ended_by_a_signal_is_an_error_saying_so() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_SSH_SIGNAL", "1")
+        .args(["gcp", "ssh", "alpha"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("interrupted"))
+        .stderr(predicate::str::contains("hpds gcp ssh alpha"));
+    assert!(ran_ssh(&env));
 }
