@@ -248,8 +248,7 @@ pub fn warn(msg: &str) {
 }
 
 fn render_hint(msg: &str, use_color: bool) -> String {
-    let _ = (msg, use_color);
-    todo!()
+    format!("{} {msg}", paint(HINT_STYLE, "hint:", use_color))
 }
 
 /// Print a `hint:`-prefixed line to stderr saying what to do next, for

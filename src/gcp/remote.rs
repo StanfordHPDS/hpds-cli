@@ -161,21 +161,34 @@ impl Unavailable {
         }
     }
 
-    /// Whether gcloud's complaint is about the login.
+    /// Whether gcloud's complaint is about the login: it uses one of the
+    /// phrases gcloud's credential errors use. Single words such as `auth`
+    /// would also match resource names in other errors.
     fn mentions_credentials(&self) -> bool {
+        const PHRASES: [&str; 5] = [
+            "gcloud auth login",
+            "credentials",
+            "reauthentication",
+            "access token",
+            "auth tokens",
+        ];
         self.detail.iter().any(|line| {
             let line = line.to_lowercase();
-            line.contains("auth") || line.contains("credential")
+            PHRASES.iter().any(|phrase| line.contains(phrase))
         })
     }
 
-    /// What to do next, for an instance in `project`: install gcloud, log
-    /// in again when the complaint is about credentials, or check the saved
-    /// project and zone.
+    /// What to do next, for an instance in `project`: install gcloud, check
+    /// the gcloud executable, log in again when the complaint is about
+    /// credentials, or check the saved project and zone.
     pub(crate) fn hint(&self, project: &str) -> String {
         if self.cause == UnavailableCause::GcloudMissing {
             format!(
                 "install the Google Cloud CLI from {INSTALL_URL}, run `gcloud auth login`, then retry"
+            )
+        } else if self.cause == UnavailableCause::GcloudUnusable {
+            format!(
+                "check that the gcloud executable runs with `gcloud --version`, or reinstall the Google Cloud CLI from {INSTALL_URL}"
             )
         } else if self.mentions_credentials() {
             LOGIN_HINT.to_string()
@@ -275,12 +288,17 @@ pub(crate) fn ssh_step(
                 };
                 Err(anyhow::anyhow!("`{nickname}` ({entry}) is {status}")).hint(how)
             }
-            "STOPPING" | "SUSPENDING" => Err(anyhow::anyhow!(
+            "STOPPING" | "PENDING_STOP" => Err(anyhow::anyhow!(
                 "`{nickname}` ({entry}) is {status}"
             ))
             .hint(format!(
-                "wait a minute for it to finish, then run `hpds gcp ssh {nick}` again to start it"
+                "wait a minute for it to stop, then run `hpds gcp ssh {nick}` again to start it"
             )),
+            "SUSPENDING" => Err(anyhow::anyhow!("`{nickname}` ({entry}) is {status}")).hint(
+                format!(
+                    "wait a minute for it to finish suspending, then run `hpds gcp ssh {nick}` again to resume it"
+                ),
+            ),
             _ => Ok(SshStep::ConnectWithNote(format!(
                 "`{nickname}` is {status}, not RUNNING yet; connecting anyway, which can fail until it is up"
             ))),
@@ -302,19 +320,31 @@ pub(crate) fn ssh_step(
 /// What to do after `gcloud compute instances start|stop|resume` failed
 /// for the instance saved as `nickname`.
 pub(crate) fn power_failure_hint(power: Power, nickname: &str) -> String {
-    format!(
-        "see gcloud's message above, then retry with `hpds gcp {} {}`",
-        power.verb(),
-        shell_word(nickname)
-    )
+    let nick = shell_word(nickname);
+    match power {
+        // There is no `hpds gcp resume`: ssh is what offers the resume.
+        Power::Resume => format!(
+            "see gcloud's message above, then retry with `hpds gcp ssh {nick}`, which offers the resume again"
+        ),
+        Power::Start | Power::Stop => format!(
+            "see gcloud's message above, then retry with `hpds gcp {} {nick}`",
+            power.verb()
+        ),
+    }
 }
 
 /// The hint to show when the ssh session to `nickname` ended with `code`,
 /// if any. `brought_up` says whether hpds just started or resumed the
 /// instance.
 pub(crate) fn ssh_retry_hint(code: i32, brought_up: bool, nickname: &str) -> Option<String> {
-    let _ = (code, brought_up, nickname);
-    None
+    // 255 is ssh's own exit code for a connection that failed; right after
+    // a start, sshd on the instance is often not listening yet.
+    (brought_up && code == 255).then(|| {
+        format!(
+            "the instance just came up and sshd may still be starting; rerun `hpds gcp ssh {}` in a moment",
+            shell_word(nickname)
+        )
+    })
 }
 
 /// The exit code hpds passes on for a child that exited with `code`: the

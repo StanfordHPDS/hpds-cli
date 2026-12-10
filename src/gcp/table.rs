@@ -4,7 +4,7 @@
 use anyhow::Context;
 use serde::Serialize;
 
-use crate::ui::{ERROR_STYLE, HINT_STYLE, SUCCESS_STYLE, paint};
+use crate::ui::{ERROR_STYLE, SUCCESS_STYLE, paint};
 
 use super::registry::SavedInstance;
 use super::remote::InstanceStatus;
@@ -113,9 +113,18 @@ pub(crate) fn render_json(rows: &[StatusRow]) -> anyhow::Result<String> {
         .context("could not serialize the GCP instance list")
 }
 
-/// The note for the rows gcloud could not report on, if any: how many,
-/// the first lines of the first such row's complaint, and a `hint:` line.
-pub(crate) fn unavailable_note(rows: &[StatusRow], use_color: bool) -> Option<String> {
+/// The note for the rows gcloud could not report on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnavailableNote {
+    /// How many rows, and the first lines of the first such row's
+    /// complaint.
+    pub message: String,
+    /// What to do next.
+    pub hint: String,
+}
+
+/// The note for the rows gcloud could not report on, if any.
+pub(crate) fn unavailable_note(rows: &[StatusRow]) -> Option<UnavailableNote> {
     let mut unavailable = rows.iter().filter_map(|row| match &row.status {
         InstanceStatus::Unavailable(unavailable) => Some((row, unavailable)),
         _ => None,
@@ -128,12 +137,10 @@ pub(crate) fn unavailable_note(rows: &[StatusRow], use_color: bool) -> Option<St
         first_row.nickname
     )];
     lines.extend(first.detail.iter().map(|line| format!("  {line}")));
-    lines.push(format!(
-        "{} {}",
-        paint(HINT_STYLE, "hint:", use_color),
-        first.hint(&first_row.entry.project)
-    ));
-    Some(lines.join("\n"))
+    Some(UnavailableNote {
+        message: lines.join("\n"),
+        hint: first.hint(&first_row.entry.project),
+    })
 }
 
 #[cfg(test)]
@@ -296,7 +303,7 @@ gamma  gamma-box        NOT_CREATED  us-east1-b     lorem-ipsum-study";
             .into_iter()
             .filter(|row| !matches!(row.status, InstanceStatus::Unavailable(_)))
             .collect();
-        assert_eq!(unavailable_note(&rows, false), None);
+        assert_eq!(unavailable_note(&rows), None);
     }
 
     #[test]
@@ -312,7 +319,10 @@ gamma  gamma-box        NOT_CREATED  us-east1-b     lorem-ipsum-study";
                 cause: UnavailableCause::Reported,
             }),
         ));
-        let note = unavailable_note(&rows, false).unwrap();
+        let UnavailableNote {
+            message: note,
+            hint,
+        } = unavailable_note(&rows).unwrap();
         assert!(note.contains("2 saved instances"), "note was: {note}");
         assert!(note.contains("UNAVAILABLE"), "note was: {note}");
         assert!(note.contains("`delta`"), "note was: {note}");
@@ -321,18 +331,16 @@ gamma  gamma-box        NOT_CREATED  us-east1-b     lorem-ipsum-study";
             "note was: {note}"
         );
         assert!(!note.contains("later, different"), "note was: {note}");
+        assert!(!note.contains("hint:"), "note was: {note}");
         assert!(
-            note.lines()
-                .last()
-                .unwrap()
-                .starts_with("hint: run `gcloud auth login`"),
-            "note was: {note}"
+            hint.starts_with("run `gcloud auth login`"),
+            "hint was: {hint}"
         );
     }
 
     #[test]
     fn the_note_counts_one_instance_in_the_singular() {
-        let note = unavailable_note(&mixed(), false).unwrap();
+        let note = unavailable_note(&mixed()).unwrap().message;
         assert!(note.contains("1 saved instance,"), "note was: {note}");
     }
 }

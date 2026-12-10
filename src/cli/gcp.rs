@@ -217,8 +217,9 @@ fn list(args: ListArgs) -> anyhow::Result<()> {
         OutputFormat::Text => ui::println(&table::render_table(&rows, ui::stdout_colors())),
         OutputFormat::Json => ui::data(&table::render_json(&rows)?),
     }
-    if let Some(note) = table::unavailable_note(&rows, ui::stderr_colors()) {
-        ui::warn(&note);
+    if let Some(note) = table::unavailable_note(&rows) {
+        ui::warn(&note.message);
+        ui::hint_line(&note.hint);
     }
     Ok(())
 }
@@ -323,10 +324,7 @@ fn change_power(
         "could not {verb} `{nickname}`: `gcloud compute instances {verb}` {}",
         exit_how(&status)
     ))
-    .hint(format!(
-        "see gcloud's message above, then retry with `hpds gcp {verb} {}`",
-        shell_word(nickname)
-    ))
+    .hint(remote::power_failure_hint(power, nickname))
 }
 
 /// `exited with status N`, or `was interrupted` for a process ended by a
@@ -350,6 +348,7 @@ fn ssh(args: SshArgs) -> anyhow::Result<()> {
     let gcloud = Gcloud::from_env(&runner);
     preflight(&gcloud)?;
     let can_prompt = ui::can_prompt();
+    let mut brought_up = false;
     match remote::ssh_step(&nickname, &entry, &gcloud.status(&entry), can_prompt)? {
         SshStep::Connect => {}
         SshStep::ConnectWithNote(note) => ui::warn(&note),
@@ -363,6 +362,7 @@ fn ssh(args: SshArgs) -> anyhow::Result<()> {
                 return Ok(());
             }
             change_power(&gcloud, power, &nickname, &entry)?;
+            brought_up = true;
         }
     }
 
@@ -380,9 +380,14 @@ fn ssh(args: SshArgs) -> anyhow::Result<()> {
     }
     match status.code() {
         // ssh (or gcloud) has already said what went wrong.
-        Some(code) => Err(anyhow::Error::new(crate::cli::SilentExit {
-            code: remote::passthrough_code(code),
-        })),
+        Some(code) => {
+            if let Some(hint) = remote::ssh_retry_hint(code, brought_up, &nickname) {
+                ui::hint_line(&hint);
+            }
+            Err(anyhow::Error::new(crate::cli::SilentExit {
+                code: remote::passthrough_code(code),
+            }))
+        }
         None => Err(anyhow::anyhow!("`gcloud compute ssh` was interrupted")).hint(format!(
             "reconnect with `hpds gcp ssh {}`",
             shell_word(&nickname)

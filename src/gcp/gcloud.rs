@@ -275,7 +275,7 @@ impl<'a> Gcloud<'a> {
                 InstanceStatus::Unavailable(Unavailable::gcloud_missing(format!("{err:#}")))
             }
             Err(err) => {
-                InstanceStatus::Unavailable(Unavailable::reported(vec![format!("{err:#}")]))
+                InstanceStatus::Unavailable(Unavailable::gcloud_unusable(format!("{err:#}")))
             }
         }
     }
