@@ -53,8 +53,10 @@ pub enum GcpCommand {
     List(ListArgs),
     /// Start a saved GCP VM instance
     ///
-    /// Runs `gcloud compute instances start` for a saved nickname, showing
-    /// gcloud's own progress. Without a nickname, pick one of the saved
+    /// Runs `gcloud compute instances start` for a saved nickname, or
+    /// `gcloud compute instances resume` when the instance is suspended,
+    /// showing gcloud's own progress. An instance that is already running
+    /// is left as it is. Without a nickname, pick one of the saved
     /// instances.
     Start(StartArgs),
     /// Stop a saved GCP VM instance
@@ -265,7 +267,8 @@ fn preflight(gcloud: &Gcloud<'_>) -> anyhow::Result<()> {
     gcloud::ensure_ready(gcloud, ui::can_prompt(), ask_login, || login(gcloud)).map(|_| ())
 }
 
-/// `hpds gcp start`: start one saved instance.
+/// `hpds gcp start`: start one saved instance, or resume it when it is
+/// suspended. An instance that is already up is left as it is.
 fn start(args: StartArgs) -> anyhow::Result<()> {
     let (nickname, entry) = saved_entry(
         args.nickname.as_deref(),
@@ -275,7 +278,7 @@ fn start(args: StartArgs) -> anyhow::Result<()> {
     let runner = SystemRunner;
     let gcloud = Gcloud::from_env(&runner);
     preflight(&gcloud)?;
-    change_power(&gcloud, Power::Start, &nickname, &entry, None)
+    bring_up(&gcloud, Action::Start, &nickname, &entry).map(|_| ())
 }
 
 /// `hpds gcp stop`: stop one saved instance, or every one with `--all`.
@@ -358,15 +361,16 @@ fn exit_how(status: &std::process::ExitStatus) -> String {
 /// Whether a command that needs the instance running goes ahead.
 #[derive(Debug, PartialEq, Eq)]
 enum Readiness {
-    /// Go ahead; `brought_up` says whether hpds just started or resumed
-    /// the instance.
+    /// The instance is up or on its way up; `brought_up` says whether hpds
+    /// just started or resumed it.
     Ready { brought_up: bool },
     /// The user declined to bring the instance up; stop without an error.
     Declined,
 }
 
 /// Check that `entry` is running before `action` works on it, offering a
-/// start for a stopped instance and a resume for a suspended one (see
+/// start for a stopped instance and a resume for a suspended one; for
+/// `hpds gcp start`, start or resume it without asking (see
 /// [`remote::ready_step`]).
 fn bring_up(
     gcloud: &Gcloud<'_>,
@@ -402,7 +406,14 @@ fn bring_up(
             change_power(gcloud, power, nickname, entry, Some(action))?;
             Ok(Readiness::Ready { brought_up: true })
         }
-        ReadyStep::PowerOn(_) | ReadyStep::AlreadyUp(_) => todo!(),
+        ReadyStep::PowerOn(power) => {
+            change_power(gcloud, power, nickname, entry, Some(action))?;
+            Ok(Readiness::Ready { brought_up: true })
+        }
+        ReadyStep::AlreadyUp(line) => {
+            ui::println(&line);
+            Ok(Readiness::Ready { brought_up: false })
+        }
     }
 }
 

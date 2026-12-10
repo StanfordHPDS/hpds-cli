@@ -327,6 +327,7 @@ $ hpds gcp list --format json
 `UNAVAILABLE` means gcloud could not say, for example because its login expired; the table still lists every saved entry, and the reason gcloud gave follows it with what to do next.
 
 `hpds gcp start` and `hpds gcp stop` start and stop a saved instance, showing gcloud's own progress.
+`hpds gcp start` also resumes a suspended instance, and leaves one that is already running as it is.
 `hpds gcp stop --all` stops every saved instance, carries on past any that fail, and exits non-zero if one did:
 
 ```console

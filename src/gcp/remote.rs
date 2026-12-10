@@ -1,8 +1,8 @@
 //! What hpds asks gcloud to do to one saved instance: the command lines
 //! for describing, starting, stopping, connecting to, and updating it, how
-//! a `describe` answer becomes a status, and what `hpds gcp ssh` and `hpds
-//! gcp update` do for each status. Everything here is pure; the command
-//! layer runs gcloud.
+//! a `describe` answer becomes a status, and what `hpds gcp start`, `hpds
+//! gcp ssh`, and `hpds gcp update` do for each status. Everything here is
+//! pure; the command layer runs gcloud.
 
 use anyhow::Context;
 
@@ -58,8 +58,9 @@ impl Power {
     }
 }
 
-/// An `hpds gcp` command that needs the instance running before it can do
-/// its work on it.
+/// An `hpds gcp` command that checks the instance's status first: `start`
+/// brings the instance up, and the others need it running before they can
+/// do their work on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     /// `hpds gcp start`: bring the instance up.
@@ -71,7 +72,7 @@ pub(crate) enum Action {
 }
 
 impl Action {
-    /// The `hpds gcp` subcommand: `ssh` or `update`.
+    /// The `hpds gcp` subcommand: `start`, `ssh`, or `update`.
     pub(crate) fn subcommand(self) -> &'static str {
         match self {
             Action::Start => "start",
@@ -80,7 +81,8 @@ impl Action {
         }
     }
 
-    /// What the command is doing, for notes: `connecting` or `updating`.
+    /// What the command is doing, for notes: `starting`, `connecting`, or
+    /// `updating`.
     pub(crate) fn gerund(self) -> &'static str {
         match self {
             Action::Start => "starting",
@@ -342,8 +344,7 @@ pub(crate) fn classify_describe(output: &CommandOutput) -> InstanceStatus {
     InstanceStatus::Unavailable(Unavailable::reported(detail))
 }
 
-/// What a command that needs the instance running ([`Action`]) does after
-/// checking the status.
+/// What an [`Action`] does after checking the instance's status.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ReadyStep {
     /// The instance is running: go ahead.
@@ -367,9 +368,14 @@ pub(crate) enum ReadyStep {
 }
 
 /// Pure decision for `action` on the instance saved as `nickname`, given
-/// its `status`. An instance that is missing, unreachable, on its way down,
-/// or stopped while the session cannot prompt is an error that says what to
-/// do next.
+/// its `status`. `hpds gcp start` starts a stopped instance and resumes a
+/// suspended one without asking, and has nothing to do for one that is up
+/// or on its way up; for any other status it lets gcloud decide. The other
+/// actions go ahead on a running instance and offer the start or resume
+/// when the session can prompt. For every action, an instance that is
+/// missing, unreachable, or on its way down, and for `ssh` and `update` one
+/// that is stopped while the session cannot prompt, is an error that says
+/// what to do next.
 pub(crate) fn ready_step(
     action: Action,
     nickname: &str,
@@ -381,6 +387,9 @@ pub(crate) fn ready_step(
     let again = format!("`hpds gcp {} {nick}`", action.subcommand());
     match status {
         InstanceStatus::Reported(status) => match status.as_str() {
+            "RUNNING" if action == Action::Start => Ok(ReadyStep::AlreadyUp(format!(
+                "`{nickname}` ({entry}) is already RUNNING; nothing to start"
+            ))),
             "RUNNING" => Ok(ReadyStep::Proceed),
             "TERMINATED" | "STOPPED" | "SUSPENDED" => {
                 let power = if status == "SUSPENDED" {
@@ -388,6 +397,9 @@ pub(crate) fn ready_step(
                 } else {
                     Power::Start
                 };
+                if action == Action::Start {
+                    return Ok(ReadyStep::PowerOn(power));
+                }
                 if can_prompt {
                     return Ok(ReadyStep::OfferStart {
                         status: status.clone(),
@@ -414,6 +426,12 @@ pub(crate) fn ready_step(
                     "wait a minute for it to finish suspending, then run {again} again to resume it"
                 ),
             ),
+            "STAGING" | "PROVISIONING" if action == Action::Start => {
+                Ok(ReadyStep::AlreadyUp(format!(
+                    "`{nickname}` ({entry}) is {status}, already on its way up; nothing to start"
+                )))
+            }
+            _ if action == Action::Start => Ok(ReadyStep::PowerOn(Power::Start)),
             _ => Ok(ReadyStep::ProceedWithNote(format!(
                 "`{nickname}` is {status}, not RUNNING yet; {} anyway, which can fail until it is up",
                 action.gerund()
@@ -442,15 +460,18 @@ pub(crate) fn power_failure_hint(
     offered_by: Option<Action>,
 ) -> String {
     let nick = shell_word(nickname);
-    match power {
-        // There is no `hpds gcp resume`: the command that offered the
-        // resume offers it again. Only those commands resume, so without
-        // one, ssh is named as the command that does.
-        Power::Resume => format!(
+    match (power, offered_by) {
+        // There is no `hpds gcp resume`: a command that offered the resume
+        // offers it again, and `hpds gcp start` resumes a suspended
+        // instance.
+        (Power::Resume, Some(action @ (Action::Ssh | Action::Update))) => format!(
             "see gcloud's message above, then retry with `hpds gcp {} {nick}`, which offers the resume again",
-            offered_by.unwrap_or(Action::Ssh).subcommand()
+            action.subcommand()
         ),
-        Power::Start | Power::Stop => format!(
+        (Power::Resume, Some(Action::Start) | None) => {
+            format!("see gcloud's message above, then retry with `hpds gcp start {nick}`")
+        }
+        (Power::Start | Power::Stop, _) => format!(
             "see gcloud's message above, then retry with `hpds gcp {} {nick}`",
             power.verb()
         ),
