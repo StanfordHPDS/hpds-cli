@@ -125,9 +125,12 @@ pub enum Command {
     ///
     /// Saves short nicknames for the lab's Google Cloud VM instances.
     /// `add` picks a project and instance through `gcloud` and saves it;
-    /// `remove` forgets a saved nickname without touching the VM. Needs the
-    /// Google Cloud CLI, logged in with `gcloud auth login`. Saved
-    /// instances live in gcp.toml in the hpds user config directory.
+    /// `remove` forgets a saved nickname without touching the VM. `list`
+    /// shows each saved instance's status, `start` and `stop` change it, and
+    /// `ssh` connects with the RStudio Server and code-server ports
+    /// forwarded. Needs the Google Cloud CLI, logged in with `gcloud auth
+    /// login`. Saved instances live in gcp.toml in the hpds user config
+    /// directory.
     Gcp(gcp::GcpArgs),
     /// Audit the current repo (or the whole org) against lab standards
     ///
@@ -251,6 +254,16 @@ impl UsageError {
     pub fn hint(&self) -> String {
         self.hint.clone()
     }
+}
+
+/// A failure a child process has already reported on the terminal, such
+/// as an ssh session that ended with an error. `main` exits with `code`
+/// and prints nothing more.
+#[derive(Debug, thiserror::Error)]
+#[error("the command exited with status {code}")]
+pub struct SilentExit {
+    /// The exit code hpds passes on.
+    pub code: u8,
 }
 
 /// Convenience constructor for command-level usage errors.

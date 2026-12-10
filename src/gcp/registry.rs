@@ -157,6 +157,14 @@ impl Registry {
         self.instances.remove(nickname)
     }
 
+    /// Every saved nickname and the instance it points at, sorted by
+    /// nickname.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &SavedInstance)> {
+        self.instances
+            .iter()
+            .map(|(nickname, entry)| (nickname.as_str(), entry))
+    }
+
     /// Every saved nickname, sorted.
     pub(crate) fn nicknames(&self) -> Vec<&str> {
         self.instances.keys().map(String::as_str).collect()

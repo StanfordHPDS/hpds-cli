@@ -1,0 +1,32 @@
+---
+source: tests/cli.rs
+expression: "help_output(& [\"gcp\", \"stop\", \"--help\"])"
+---
+Stop a saved GCP VM instance
+
+Runs `gcloud compute instances stop` for a saved nickname, showing gcloud's own progress. Without a nickname, pick one of the saved instances. --all stops every saved instance, carries on past failures, and exits non-zero if any could not be stopped.
+
+Usage: hpds gcp stop [OPTIONS] [NICK]
+
+Arguments:
+  [NICK]
+          Nickname of the saved instance to stop (omit to pick one)
+
+Options:
+      --all
+          Stop every saved instance
+
+  -v, --verbose
+          Show more detail (underlying commands, tool names)
+
+  -q, --quiet
+          Suppress all output except errors
+
+      --no-color
+          Disable colored output
+
+      --config <PATH>
+          Use this config file instead of discovering hpds.toml
+
+  -h, --help
+          Print help (see a summary with '-h')

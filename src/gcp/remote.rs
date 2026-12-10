@@ -3,6 +3,8 @@
 //! `describe` answer becomes a status, and what `hpds gcp ssh` does for
 //! each status. Everything here is pure; the command layer runs gcloud.
 
+use anyhow::Context;
+
 use crate::install::{CommandOutput, shell_word};
 use crate::ui::HintExt;
 
@@ -30,33 +32,75 @@ pub(crate) enum Power {
 impl Power {
     /// The gcloud subcommand: `start`, `stop`, or `resume`.
     pub(crate) fn verb(self) -> &'static str {
-        todo!()
+        match self {
+            Power::Start => "start",
+            Power::Stop => "stop",
+            Power::Resume => "resume",
+        }
     }
 
     /// The past tense, for success lines: `started`, `stopped`, `resumed`.
     pub(crate) fn past(self) -> &'static str {
-        todo!()
+        match self {
+            Power::Start => "started",
+            Power::Stop => "stopped",
+            Power::Resume => "resumed",
+        }
     }
+}
+
+/// The instance, zone, and project arguments every per-instance gcloud
+/// command takes.
+fn target(entry: &SavedInstance) -> [String; 5] {
+    [
+        entry.instance.clone(),
+        "--zone".into(),
+        entry.zone.clone(),
+        "--project".into(),
+        entry.project.clone(),
+    ]
+}
+
+/// `parts` followed by [`target`] of `entry`.
+fn command(parts: &[&str], entry: &SavedInstance) -> Vec<String> {
+    parts
+        .iter()
+        .map(|part| part.to_string())
+        .chain(target(entry))
+        .collect()
 }
 
 /// `gcloud compute instances describe` for `entry`, printing only its
 /// status.
 pub(crate) fn describe_args(entry: &SavedInstance) -> Vec<String> {
-    let _ = entry;
-    todo!()
+    let mut args = command(&["compute", "instances", "describe"], entry);
+    args.push("--format=value(status)".into());
+    args
 }
 
 /// `gcloud compute instances start|stop|resume` for `entry`.
 pub(crate) fn power_args(power: Power, entry: &SavedInstance) -> Vec<String> {
-    let _ = (power, entry);
-    todo!()
+    command(&["compute", "instances", power.verb()], entry)
 }
 
 /// `gcloud compute ssh` for `entry`, forwarding [`FORWARDED_PORTS`]
 /// through ssh's `-L` unless `forward_ports` is false.
 pub(crate) fn ssh_args(entry: &SavedInstance, forward_ports: bool) -> Vec<String> {
-    let _ = (entry, forward_ports);
-    todo!()
+    let mut args = command(&["compute", "ssh"], entry);
+    if forward_ports {
+        args.push("--".into());
+        for port in FORWARDED_PORTS {
+            args.push("-L".into());
+            args.push(format!("{port}:localhost:{port}"));
+        }
+    }
+    args
+}
+
+/// `args` as a gcloud command line someone can paste.
+fn gcloud_line(args: &[String]) -> String {
+    let words: Vec<String> = args.iter().map(|arg| shell_word(arg)).collect();
+    format!("gcloud {}", words.join(" "))
 }
 
 /// What gcloud says about a saved instance.
@@ -89,12 +133,30 @@ impl Unavailable {
         }
     }
 
+    /// Whether gcloud's complaint is about the login.
+    fn mentions_credentials(&self) -> bool {
+        self.detail.iter().any(|line| {
+            let line = line.to_lowercase();
+            line.contains("auth") || line.contains("credential")
+        })
+    }
+
     /// What to do next, for an instance in `project`: install gcloud, log
     /// in again when the complaint is about credentials, or check the saved
     /// project and zone.
     pub(crate) fn hint(&self, project: &str) -> String {
-        let _ = project;
-        todo!()
+        if self.gcloud_missing {
+            format!(
+                "install the Google Cloud CLI from {INSTALL_URL}, run `gcloud auth login`, then retry"
+            )
+        } else if self.mentions_credentials() {
+            LOGIN_HINT.to_string()
+        } else {
+            format!(
+                "check the saved project and zone with `gcloud compute instances list --project {}`",
+                shell_word(project)
+            )
+        }
     }
 }
 
@@ -102,7 +164,11 @@ impl InstanceStatus {
     /// The status as `hpds gcp list` shows it: gcloud's own word, or
     /// `NOT_CREATED` or `UNAVAILABLE`.
     pub(crate) fn label(&self) -> &str {
-        todo!()
+        match self {
+            InstanceStatus::Reported(status) => status,
+            InstanceStatus::NotCreated => "NOT_CREATED",
+            InstanceStatus::Unavailable(_) => "UNAVAILABLE",
+        }
     }
 }
 
@@ -110,8 +176,26 @@ impl InstanceStatus {
 /// printed, `NotCreated` when gcloud says the instance was not found, and
 /// `Unavailable` (with gcloud's complaint) for any other failure.
 pub(crate) fn classify_describe(output: &CommandOutput) -> InstanceStatus {
-    let _ = (output, DETAIL_LINES);
-    todo!()
+    if output.success {
+        let status = output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("UNKNOWN");
+        return InstanceStatus::Reported(status.to_string());
+    }
+    if output.stderr.contains("was not found") {
+        return InstanceStatus::NotCreated;
+    }
+    let mut detail = complaint_lines(&output.stderr, DETAIL_LINES);
+    if detail.is_empty() {
+        detail.push("gcloud failed without saying why".to_string());
+    }
+    InstanceStatus::Unavailable(Unavailable {
+        detail,
+        gcloud_missing: false,
+    })
 }
 
 /// What `hpds gcp ssh` does after checking the status.
@@ -141,15 +225,62 @@ pub(crate) fn ssh_step(
     status: &InstanceStatus,
     can_prompt: bool,
 ) -> anyhow::Result<SshStep> {
-    let _ = (nickname, entry, status, can_prompt);
-    todo!()
+    let nick = shell_word(nickname);
+    match status {
+        InstanceStatus::Reported(status) => match status.as_str() {
+            "RUNNING" => Ok(SshStep::Connect),
+            "TERMINATED" | "STOPPED" | "SUSPENDED" => {
+                let power = if status == "SUSPENDED" {
+                    Power::Resume
+                } else {
+                    Power::Start
+                };
+                if can_prompt {
+                    return Ok(SshStep::OfferStart {
+                        status: status.clone(),
+                        power,
+                    });
+                }
+                let how = match power {
+                    Power::Resume => format!(
+                        "resume it with `{}`, then retry",
+                        gcloud_line(&power_args(Power::Resume, entry))
+                    ),
+                    _ => format!("start it with `hpds gcp start {nick}`, then retry"),
+                };
+                Err(anyhow::anyhow!("`{nickname}` ({entry}) is {status}")).hint(how)
+            }
+            "STOPPING" | "SUSPENDING" => Err(anyhow::anyhow!(
+                "`{nickname}` ({entry}) is {status}"
+            ))
+            .hint(format!(
+                "wait a minute for it to finish, then run `hpds gcp ssh {nick}` again to start it"
+            )),
+            _ => Ok(SshStep::ConnectWithNote(format!(
+                "`{nickname}` is {status}, not RUNNING yet; connecting anyway, which can fail until it is up"
+            ))),
+        },
+        InstanceStatus::NotCreated => Err(anyhow::anyhow!(
+            "`{nickname}` points at {entry}, which does not exist"
+        ))
+        .hint(format!(
+            "forget it with `hpds gcp remove {nick}`, then save the right instance with `hpds gcp add`"
+        )),
+        InstanceStatus::Unavailable(unavailable) => {
+            Err(anyhow::anyhow!("{}", unavailable.detail.join("\n")))
+                .context(format!("could not get the status of `{nickname}` ({entry})"))
+                .hint(unavailable.hint(&entry.project))
+        }
+    }
 }
 
 /// The exit code hpds passes on for a child that exited with `code`: the
 /// code itself when it fits an exit code and is a failure, else 1.
 pub(crate) fn passthrough_code(code: i32) -> u8 {
-    let _ = code;
-    todo!()
+    u8::try_from(code)
+        .ok()
+        .filter(|code| *code != 0)
+        .unwrap_or(1)
 }
 
 #[cfg(test)]

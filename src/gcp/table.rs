@@ -1,6 +1,7 @@
 //! Rendering for `hpds gcp list`: the status table, its JSON form, and the
 //! note that explains instances whose status gcloud could not report.
 
+use anyhow::Context;
 use serde::Serialize;
 
 use crate::ui::{ERROR_STYLE, HINT_STYLE, SUCCESS_STYLE, paint};
@@ -34,24 +35,105 @@ struct JsonRow<'a> {
 /// per row, in the order given. RUNNING is painted green, NOT_CREATED and
 /// UNAVAILABLE red, when `use_color`.
 pub(crate) fn render_table(rows: &[StatusRow], use_color: bool) -> String {
-    let _ = (rows, use_color, ERROR_STYLE, SUCCESS_STYLE);
-    todo!()
+    let header = ["NAME", "INSTANCE", "STATUS", "ZONE", "PROJECT"];
+    let cells: Vec<[&str; 5]> = rows
+        .iter()
+        .map(|row| {
+            [
+                row.nickname.as_str(),
+                row.entry.instance.as_str(),
+                row.status.label(),
+                row.entry.zone.as_str(),
+                row.entry.project.as_str(),
+            ]
+        })
+        .collect();
+    let mut widths = header.map(|title| title.chars().count());
+    for line in &cells {
+        for (width, cell) in widths.iter_mut().zip(line) {
+            *width = (*width).max(cell.chars().count());
+        }
+    }
+    let format_line = |line: &[&str; 5], status_style: Option<anstyle::Style>| {
+        let mut out = String::new();
+        for (index, (cell, width)) in line.iter().zip(widths).enumerate() {
+            if index > 0 {
+                out.push_str("  ");
+            }
+            // Pad first, paint after: ANSI codes would break the padding.
+            // The last column is not padded, so no line ends in spaces.
+            let padded = if index + 1 == line.len() {
+                cell.to_string()
+            } else {
+                format!("{cell:<width$}")
+            };
+            match status_style {
+                Some(style) if index == 2 => out.push_str(&paint(style, &padded, use_color)),
+                _ => out.push_str(&padded),
+            }
+        }
+        out
+    };
+    let mut lines = vec![format_line(&header, None)];
+    for (row, line) in rows.iter().zip(&cells) {
+        lines.push(format_line(line, status_style(&row.status)));
+    }
+    lines.join("\n")
+}
+
+/// The color for a status cell: green for RUNNING, red when the instance
+/// is missing or gcloud could not say, none otherwise.
+fn status_style(status: &InstanceStatus) -> Option<anstyle::Style> {
+    match status {
+        InstanceStatus::Reported(status) if status == "RUNNING" => Some(SUCCESS_STYLE),
+        InstanceStatus::Reported(_) => None,
+        InstanceStatus::NotCreated | InstanceStatus::Unavailable(_) => Some(ERROR_STYLE),
+    }
 }
 
 /// The listing as JSON: `{"instances": [...]}`, one object per row with
 /// `name`, `instance`, `status`, `zone`, `project`, and `error` (gcloud's
 /// complaint for an UNAVAILABLE row, else null).
 pub(crate) fn render_json(rows: &[StatusRow]) -> anyhow::Result<String> {
-    let _ = rows;
-    let _: Option<JsonRow<'_>> = None;
-    todo!()
+    let instances: Vec<JsonRow<'_>> = rows
+        .iter()
+        .map(|row| JsonRow {
+            name: &row.nickname,
+            instance: &row.entry.instance,
+            status: row.status.label(),
+            zone: &row.entry.zone,
+            project: &row.entry.project,
+            error: match &row.status {
+                InstanceStatus::Unavailable(unavailable) => Some(unavailable.detail.join("\n")),
+                _ => None,
+            },
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({ "instances": instances }))
+        .context("could not serialize the GCP instance list")
 }
 
 /// The note for the rows gcloud could not report on, if any: how many,
 /// the first lines of the first such row's complaint, and a `hint:` line.
 pub(crate) fn unavailable_note(rows: &[StatusRow], use_color: bool) -> Option<String> {
-    let _ = (rows, use_color, HINT_STYLE);
-    todo!()
+    let mut unavailable = rows.iter().filter_map(|row| match &row.status {
+        InstanceStatus::Unavailable(unavailable) => Some((row, unavailable)),
+        _ => None,
+    });
+    let (first_row, first) = unavailable.next()?;
+    let count = 1 + unavailable.count();
+    let noun = if count == 1 { "instance" } else { "instances" };
+    let mut lines = vec![format!(
+        "could not get the status of {count} saved {noun}, shown as UNAVAILABLE; gcloud said for `{}`:",
+        first_row.nickname
+    )];
+    lines.extend(first.detail.iter().map(|line| format!("  {line}")));
+    lines.push(format!(
+        "{} {}",
+        paint(HINT_STYLE, "hint:", use_color),
+        first.hint(&first_row.entry.project)
+    ));
+    Some(lines.join("\n"))
 }
 
 #[cfg(test)]

@@ -313,6 +313,40 @@ $ hpds gcp remove alpha
 $ hpds gcp remove
 ```
 
+`hpds gcp list` shows every saved instance with the status gcloud reports for it:
+
+```console
+$ hpds gcp list
+NAME   INSTANCE         STATUS      ZONE           PROJECT
+alpha  alpha-workbench  RUNNING     us-west1-b     example-lab-analysis
+beta   beta-gpu-box     TERMINATED  us-central1-a  example-lab-analysis
+$ hpds gcp list --format json
+```
+
+`NOT_CREATED` means the saved instance no longer exists in its zone and project; forget it with `hpds gcp remove`.
+`UNAVAILABLE` means gcloud could not say, for example because its login expired; the table still lists every saved entry, and the reason gcloud gave follows it with what to do next.
+
+`hpds gcp start` and `hpds gcp stop` start and stop a saved instance, showing gcloud's own progress.
+`hpds gcp stop --all` stops every saved instance, carries on past any that fail, and exits non-zero if one did:
+
+```console
+$ hpds gcp start alpha
+$ hpds gcp stop alpha
+$ hpds gcp stop --all
+```
+
+`hpds gcp ssh` connects to a saved instance and forwards local ports 8787 and 8080 to it, so RStudio Server opens at <http://localhost:8787> and code-server at <http://localhost:8080> while the session lasts.
+Pass `--no-ports` to connect without forwarding.
+When the instance is stopped, hpds offers to start it first (or to resume a suspended one); outside an interactive terminal it stops with the command to run instead.
+hpds exits with ssh's exit code.
+As with `remove`, leave the nickname out of `start`, `stop`, or `ssh` in an interactive terminal to pick from the saved instances:
+
+```console
+$ hpds gcp ssh alpha
+$ hpds gcp ssh alpha --no-ports
+$ hpds gcp ssh
+```
+
 ## Documentation
 
 - [docs/audit-bot.md](docs/audit-bot.md): how the audit bot files issues and comments on pull requests.

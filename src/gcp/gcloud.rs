@@ -267,8 +267,18 @@ impl<'a> Gcloud<'a> {
     /// makes the status unavailable rather than an error, so a listing can
     /// still show every saved entry.
     pub(crate) fn status(&self, entry: &SavedInstance) -> InstanceStatus {
-        let _ = (entry, Unavailable::gcloud_missing);
-        todo!()
+        let args = remote::describe_args(entry);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        match self.run(&args) {
+            Ok(output) => remote::classify_describe(&output),
+            Err(err) if is_not_found(&err) => {
+                InstanceStatus::Unavailable(Unavailable::gcloud_missing(format!("{err:#}")))
+            }
+            Err(err) => InstanceStatus::Unavailable(Unavailable {
+                detail: vec![format!("{err:#}")],
+                gcloud_missing: false,
+            }),
+        }
     }
 
     /// Every project the active account can see.

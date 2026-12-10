@@ -5,9 +5,14 @@
 use clap::builder::NonEmptyStringValueParser;
 use clap::{Args, Subcommand, ValueEnum};
 
+use anyhow::Context;
+use rayon::prelude::*;
+
 use crate::gcp::gcloud::{self, Gcloud, GcloudState};
 use crate::gcp::listing::{self, InstanceChoice};
 use crate::gcp::registry::{self, Registry, ReplaceStep, SavedInstance};
+use crate::gcp::remote::{self, Power, SshStep};
+use crate::gcp::table::{self, StatusRow};
 use crate::install::{SystemRunner, shell_word};
 use crate::ui::{self, HintExt};
 
@@ -65,7 +70,8 @@ pub enum GcpCommand {
     /// ports 8787 (RStudio Server) and 8080 (code-server) to the instance,
     /// so they open at http://localhost:8787 and http://localhost:8080.
     /// --no-ports connects without forwarding. A stopped instance is offered
-    /// a start first. hpds exits with ssh's exit code.
+    /// a start first, and a suspended one a resume. hpds exits with ssh's
+    /// exit code.
     Ssh(SshArgs),
 }
 
@@ -152,28 +158,245 @@ pub fn run(args: GcpArgs) -> anyhow::Result<()> {
     }
 }
 
-/// `hpds gcp list`.
+/// How many `gcloud compute instances describe` calls `hpds gcp list` runs
+/// at once; each is a separate gcloud process.
+const MAX_CONCURRENT_DESCRIBES: usize = 8;
+
+/// `hpds gcp list`: every saved instance with the status gcloud reports.
+///
+/// It runs no preflight: the saved entries are worth showing even when
+/// gcloud is missing or logged out, so each instance gcloud cannot describe
+/// is shown as UNAVAILABLE, and a note after the table quotes gcloud and
+/// says what to do (log in, install gcloud, or check the project).
 fn list(args: ListArgs) -> anyhow::Result<()> {
-    let _ = args;
-    todo!()
+    let path = Registry::path()?;
+    let saved = Registry::load(&path)?;
+    let entries: Vec<(&str, &SavedInstance)> = saved.iter().collect();
+    if entries.is_empty() {
+        match args.format {
+            OutputFormat::Text => {
+                ui::println("no GCP instances are saved; save one with `hpds gcp add`");
+            }
+            OutputFormat::Json => ui::data(&table::render_json(&[])?),
+        }
+        return Ok(());
+    }
+
+    let runner = SystemRunner;
+    let gcloud = Gcloud::from_env(&runner);
+    // A dedicated pool caps the gcloud processes running at once.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(MAX_CONCURRENT_DESCRIBES.min(entries.len()))
+        .build()
+        .context("could not start the status worker threads")
+        .hint("re-run `hpds gcp list`; if this keeps happening, report it")?;
+    let spinner = ui::spinner(format!(
+        "checking the status of {} saved {}",
+        entries.len(),
+        if entries.len() == 1 {
+            "instance"
+        } else {
+            "instances"
+        }
+    ));
+    // The parallel map preserves input order, so rows stay in registry
+    // order.
+    let rows: Vec<StatusRow> = pool.install(|| {
+        entries
+            .par_iter()
+            .map(|(nickname, entry)| StatusRow {
+                nickname: nickname.to_string(),
+                entry: (*entry).clone(),
+                status: gcloud.status(entry),
+            })
+            .collect()
+    });
+    spinner.finish_and_clear();
+
+    match args.format {
+        OutputFormat::Text => ui::println(&table::render_table(&rows, ui::stdout_colors())),
+        OutputFormat::Json => ui::data(&table::render_json(&rows)?),
+    }
+    if let Some(note) = table::unavailable_note(&rows, ui::stderr_colors()) {
+        ui::warn(&note);
+    }
+    Ok(())
 }
 
-/// `hpds gcp start`.
+/// The nickname named or picked with `prompt` (see
+/// [`registry::pick_saved`]) and the entry it points at.
+fn saved_entry(
+    nickname: Option<&str>,
+    prompt: &str,
+    usage: &str,
+) -> anyhow::Result<(String, SavedInstance)> {
+    let saved = Registry::load(&Registry::path()?)?;
+    let nickname = registry::pick_saved(&saved, nickname, prompt, usage)?;
+    let entry = saved
+        .get(&nickname)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("no saved GCP instance is named `{nickname}`"))
+        .hint("run `hpds gcp list` to see the saved instances")?;
+    Ok((nickname, entry))
+}
+
+/// Make sure gcloud is installed and logged in, offering a login when the
+/// session can prompt.
+fn preflight(gcloud: &Gcloud<'_>) -> anyhow::Result<()> {
+    gcloud::ensure_ready(gcloud, ui::can_prompt(), ask_login, || login(gcloud)).map(|_| ())
+}
+
+/// `hpds gcp start`: start one saved instance.
 fn start(args: StartArgs) -> anyhow::Result<()> {
-    let _ = args;
-    todo!()
+    let (nickname, entry) = saved_entry(
+        args.nickname.as_deref(),
+        "Instance to start",
+        "hpds gcp start <NICK>",
+    )?;
+    let runner = SystemRunner;
+    let gcloud = Gcloud::from_env(&runner);
+    preflight(&gcloud)?;
+    change_power(&gcloud, Power::Start, &nickname, &entry)
 }
 
-/// `hpds gcp stop`.
+/// `hpds gcp stop`: stop one saved instance, or every one with `--all`.
 fn stop(args: StopArgs) -> anyhow::Result<()> {
-    let _ = args;
-    todo!()
+    if !args.all {
+        let (nickname, entry) = saved_entry(
+            args.nickname.as_deref(),
+            "Instance to stop",
+            "hpds gcp stop <NICK>",
+        )?;
+        let runner = SystemRunner;
+        let gcloud = Gcloud::from_env(&runner);
+        preflight(&gcloud)?;
+        return change_power(&gcloud, Power::Stop, &nickname, &entry);
+    }
+
+    let saved = Registry::load(&Registry::path()?)?;
+    if saved.is_empty() {
+        return Err(anyhow::anyhow!("no GCP instances are saved"))
+            .hint("save one with `hpds gcp add`");
+    }
+    let runner = SystemRunner;
+    let gcloud = Gcloud::from_env(&runner);
+    preflight(&gcloud)?;
+    let mut failed = Vec::new();
+    for (nickname, entry) in saved.iter() {
+        ui::println(&format!("stopping `{nickname}` ({entry})"));
+        if let Err(err) = change_power(&gcloud, Power::Stop, nickname, entry) {
+            ui::warn(&format!("{err:#}"));
+            failed.push(nickname);
+        }
+    }
+    if failed.is_empty() {
+        return Ok(());
+    }
+    let total = saved.nicknames().len();
+    let names: Vec<String> = failed.iter().map(|name| format!("`{name}`")).collect();
+    Err(anyhow::anyhow!(
+        "could not stop {} of {total} saved instances: {}",
+        failed.len(),
+        names.join(", ")
+    ))
+    .hint("see gcloud's messages above, then retry one with `hpds gcp stop <NICK>`")
 }
 
-/// `hpds gcp ssh`.
+/// Run `gcloud compute instances start|stop|resume` for `entry` attached
+/// to the terminal, so gcloud shows its own progress, and report the
+/// outcome.
+fn change_power(
+    gcloud: &Gcloud<'_>,
+    power: Power,
+    nickname: &str,
+    entry: &SavedInstance,
+) -> anyhow::Result<()> {
+    let args = remote::power_args(power, entry);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let status = gcloud.run_interactive(&args)?;
+    if status.success() {
+        ui::success(&format!("{} `{nickname}` ({entry})", power.past()));
+        return Ok(());
+    }
+    let verb = power.verb();
+    Err(anyhow::anyhow!(
+        "could not {verb} `{nickname}`: `gcloud compute instances {verb}` {}",
+        exit_how(&status)
+    ))
+    .hint(format!(
+        "see gcloud's message above, then retry with `hpds gcp {verb} {}`",
+        shell_word(nickname)
+    ))
+}
+
+/// `exited with status N`, or `was interrupted` for a process ended by a
+/// signal.
+fn exit_how(status: &std::process::ExitStatus) -> String {
+    match status.code() {
+        Some(code) => format!("exited with status {code}"),
+        None => "was interrupted".to_string(),
+    }
+}
+
+/// `hpds gcp ssh`: connect to a saved instance, starting it first when it
+/// is stopped and the user agrees, and exit with ssh's exit code.
 fn ssh(args: SshArgs) -> anyhow::Result<()> {
-    let _ = args;
-    todo!()
+    let (nickname, entry) = saved_entry(
+        args.nickname.as_deref(),
+        "Instance to connect to",
+        "hpds gcp ssh <NICK>",
+    )?;
+    let runner = SystemRunner;
+    let gcloud = Gcloud::from_env(&runner);
+    preflight(&gcloud)?;
+    let can_prompt = ui::can_prompt();
+    match remote::ssh_step(&nickname, &entry, &gcloud.status(&entry), can_prompt)? {
+        SshStep::Connect => {}
+        SshStep::ConnectWithNote(note) => ui::warn(&note),
+        SshStep::OfferStart { status, power } => {
+            let question = format!(
+                "`{nickname}` is {status}. {} it now?",
+                capitalized(power.verb())
+            );
+            if !ui::confirm(&question, true)? {
+                ui::println(&format!("left `{nickname}` {status}; not connecting"));
+                return Ok(());
+            }
+            change_power(&gcloud, power, &nickname, &entry)?;
+        }
+    }
+
+    let forward_ports = !args.no_ports;
+    if forward_ports {
+        ui::println(
+            "forwarding http://localhost:8787 (RStudio Server) and http://localhost:8080 (code-server)",
+        );
+    }
+    let ssh_args = remote::ssh_args(&entry, forward_ports);
+    let ssh_args: Vec<&str> = ssh_args.iter().map(String::as_str).collect();
+    let status = gcloud.run_interactive(&ssh_args)?;
+    if status.success() {
+        return Ok(());
+    }
+    match status.code() {
+        // ssh (or gcloud) has already said what went wrong.
+        Some(code) => Err(anyhow::Error::new(crate::cli::SilentExit {
+            code: remote::passthrough_code(code),
+        })),
+        None => Err(anyhow::anyhow!("`gcloud compute ssh` was interrupted")).hint(format!(
+            "reconnect with `hpds gcp ssh {}`",
+            shell_word(&nickname)
+        )),
+    }
+}
+
+/// `word` with its first letter in upper case.
+fn capitalized(word: &str) -> String {
+    let mut chars = word.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
 }
 
 /// `hpds gcp add`: resolve project, instance, zone, and nickname from flags
@@ -341,11 +564,8 @@ fn login(gcloud: &Gcloud<'_>) -> anyhow::Result<()> {
     if status.success() {
         return Ok(());
     }
-    let how = match status.code() {
-        Some(code) => format!("exited with status {code}"),
-        None => "was interrupted".to_string(),
-    };
-    Err(anyhow::anyhow!("`gcloud auth login` {how}")).hint("run `gcloud auth login`, then retry")
+    Err(anyhow::anyhow!("`gcloud auth login` {}", exit_how(&status)))
+        .hint("run `gcloud auth login`, then retry")
 }
 
 /// Pick a project from every project the account can see.
