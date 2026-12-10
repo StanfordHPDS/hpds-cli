@@ -460,10 +460,9 @@ fn add(args: AddArgs) -> anyhow::Result<()> {
             };
             registry::validate_nickname(&ui::text("Nickname", offered)?)?
         }
-        _ => match default_nickname(&instance, can_prompt) {
-            DefaultNickname::Use(nickname) => nickname,
-            DefaultNickname::Ask => registry::validate_nickname(&ui::text("Nickname", "")?)?,
-            DefaultNickname::Refuse => {
+        _ => match default_nickname(&instance) {
+            Some(nickname) => nickname,
+            None => {
                 return Err(anyhow::anyhow!(
                     "the instance name {instance:?} cannot be used as a nickname"
                 ))
@@ -528,26 +527,12 @@ fn nickname_step(name_given: bool, fully_flagged: bool, can_prompt: bool) -> Nic
     }
 }
 
-/// The nickname to use when nobody typed one.
-#[derive(Debug, PartialEq, Eq)]
-enum DefaultNickname {
-    /// The instance name follows the nickname rules: use it.
-    Use(String),
-    /// It does not, and the session can ask for one.
-    Ask,
-    /// It does not, and the session cannot ask: `--name` is needed.
-    Refuse,
-}
-
-/// Pure decision for falling back to the instance name as the nickname.
-fn default_nickname(instance: &str, can_prompt: bool) -> DefaultNickname {
-    if registry::is_valid_nickname(instance) {
-        DefaultNickname::Use(instance.to_string())
-    } else if can_prompt {
-        DefaultNickname::Ask
-    } else {
-        DefaultNickname::Refuse
-    }
+/// The instance name as the nickname when nobody typed one, if it follows
+/// the nickname rules; otherwise `--name` is needed. There is no prompt to
+/// fall back on: a session that can prompt only gets here for a fully
+/// flagged add, whose `--instance` already passed the same rules.
+fn default_nickname(instance: &str) -> Option<String> {
+    registry::is_valid_nickname(instance).then(|| instance.to_string())
 }
 
 /// Say what is wrong with gcloud's credentials and ask whether to log in.
@@ -637,19 +622,16 @@ mod tests {
 
     #[test]
     fn a_valid_instance_name_is_the_default_nickname() {
-        for can_prompt in [true, false] {
-            assert_eq!(
-                default_nickname("alpha-workbench", can_prompt),
-                DefaultNickname::Use("alpha-workbench".into())
-            );
-        }
+        assert_eq!(
+            default_nickname("alpha-workbench"),
+            Some("alpha-workbench".into())
+        );
     }
 
     #[test]
     fn an_instance_name_breaking_the_nickname_rules_needs_another() {
         for bad in ["-x", "tab\tname"] {
-            assert_eq!(default_nickname(bad, true), DefaultNickname::Ask);
-            assert_eq!(default_nickname(bad, false), DefaultNickname::Refuse);
+            assert_eq!(default_nickname(bad), None);
         }
     }
 }
