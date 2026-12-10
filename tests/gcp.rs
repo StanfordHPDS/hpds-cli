@@ -1254,7 +1254,8 @@ fn an_update_that_cannot_connect_says_so() {
         .args(["gcp", "update", "alpha"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("could not connect"))
+        .stderr(predicate::str::contains("failed or was lost"))
+        .stderr(predicate::str::contains("~/hpds-setup.log"))
         .stderr(predicate::str::contains("hpds gcp ssh alpha"));
 }
 
@@ -1449,4 +1450,26 @@ fn a_failed_resume_from_start_points_at_start() {
             "retry with `hpds gcp start alpha`",
         ))
         .stderr(predicate::str::contains("hpds gcp ssh").not());
+}
+
+#[test]
+fn ssh_and_update_of_a_suspended_instance_non_interactive_point_at_start() {
+    for command in ["ssh", "update"] {
+        let env = setup();
+        write_registry(&env, TWO_ENTRIES);
+        hpds(&env)
+            .env("GCLOUD_STATUSES", "alpha-workbench=SUSPENDED")
+            .args(["gcp", command, "alpha"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("SUSPENDED"))
+            .stderr(predicate::str::contains("`hpds gcp start alpha`"))
+            .stderr(predicate::str::contains("gcloud compute instances resume").not());
+        assert!(!ran_ssh(&env), "{command}: log was: {:?}", gcloud_log(&env));
+        assert!(
+            !ran_power_change(&env),
+            "{command}: log was: {:?}",
+            gcloud_log(&env)
+        );
+    }
 }

@@ -658,17 +658,22 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_update_script_points_at_the_log() {
+    fn a_failed_update_points_at_the_log() {
         let out = render_error(&update_failure(Some(1), false, "alpha"), false);
+        assert!(out.contains("did not finish"), "out was: {out}");
+        assert!(!out.contains("script failed"), "out was: {out}");
         assert!(out.contains("status 1"), "out was: {out}");
         assert!(out.contains("~/hpds-setup.log"), "out was: {out}");
         assert!(out.contains("hpds gcp update alpha"), "out was: {out}");
     }
 
     #[test]
-    fn an_ssh_failure_before_the_update_is_a_connection_problem() {
+    fn a_failed_or_lost_connection_points_at_the_log_of_a_script_that_may_still_run() {
         let out = render_error(&update_failure(Some(255), false, "alpha"), false);
-        assert!(out.contains("could not connect"), "out was: {out}");
+        assert!(out.contains("failed or was lost"), "out was: {out}");
+        assert!(!out.contains("could not connect"), "out was: {out}");
+        assert!(out.contains("~/hpds-setup.log"), "out was: {out}");
+        assert!(out.contains("may still be running"), "out was: {out}");
         assert!(out.contains("hpds gcp ssh alpha"), "out was: {out}");
         assert!(out.contains("hpds gcp update alpha"), "out was: {out}");
     }
@@ -676,7 +681,7 @@ mod tests {
     #[test]
     fn a_connection_failure_right_after_a_start_suggests_waiting() {
         let out = render_error(&update_failure(Some(255), true, "alpha"), false);
-        assert!(out.contains("could not connect"), "out was: {out}");
+        assert!(out.contains("failed or was lost"), "out was: {out}");
         assert!(out.contains("sshd"), "out was: {out}");
         assert!(out.contains("hpds gcp update alpha"), "out was: {out}");
     }
@@ -685,6 +690,7 @@ mod tests {
     fn an_interrupted_update_points_at_the_log() {
         let out = render_error(&update_failure(None, false, "alpha"), false);
         assert!(out.contains("interrupted"), "out was: {out}");
+        assert!(out.contains("may still be running"), "out was: {out}");
         assert!(out.contains("~/hpds-setup.log"), "out was: {out}");
         assert!(out.contains("hpds gcp update alpha"), "out was: {out}");
     }
@@ -827,23 +833,15 @@ mod tests {
     }
 
     #[test]
-    fn a_suspended_instance_without_a_prompt_points_at_resume() {
-        let err = ready_step(
-            Action::Ssh,
-            "alpha",
-            &alpha(),
-            &reported("SUSPENDED"),
-            false,
-        )
-        .unwrap_err();
-        let out = render_error(&err, false);
-        assert!(out.contains("SUSPENDED"), "out was: {out}");
-        assert!(
-            out.contains(
-                "gcloud compute instances resume alpha-workbench --zone us-west1-b --project example-lab-analysis"
-            ),
-            "out was: {out}"
-        );
+    fn a_suspended_instance_without_a_prompt_points_at_start() {
+        for action in [Action::Ssh, Action::Update] {
+            let err =
+                ready_step(action, "alpha", &alpha(), &reported("SUSPENDED"), false).unwrap_err();
+            let out = render_error(&err, false);
+            assert!(out.contains("SUSPENDED"), "out was: {out}");
+            assert!(out.contains("`hpds gcp start alpha`"), "out was: {out}");
+            assert!(!out.contains("gcloud compute"), "out was: {out}");
+        }
     }
 
     #[test]

@@ -48,6 +48,7 @@ help_snapshot!(help_gcp_list, "gcp", "list");
 help_snapshot!(help_gcp_start, "gcp", "start");
 help_snapshot!(help_gcp_stop, "gcp", "stop");
 help_snapshot!(help_gcp_ssh, "gcp", "ssh");
+help_snapshot!(help_gcp_update, "gcp", "update");
 help_snapshot!(help_config, "config");
 help_snapshot!(help_completions, "completions");
 help_snapshot!(help_version, "version");
