@@ -4,7 +4,7 @@ expression: "help_output(& [\"gcp\", \"add\", \"--help\"])"
 ---
 Save a GCP VM instance under a nickname
 
-Picks a project and one of its VM instances through `gcloud` and saves them under a nickname (the instance name unless --name gives another). Flags skip the matching prompts: with --project and --instance the zone is looked up from the project's instances, and with --project, --instance, and --zone nothing is listed or asked. A nickname that is already saved is replaced only after you confirm, or with --force.
+Picks a project and one of its VM instances through `gcloud` and saves them under a nickname. Flags skip the matching prompts: with --project and --instance the zone is looked up from the project's instances. With --project, --instance, and --zone nothing is listed and no nickname is asked for: the nickname is the instance name unless --name gives another. Otherwise, without --name, hpds asks for a nickname, offering the instance name. A nickname that is already saved for a different instance is replaced only after you confirm, or with --force, and when gcloud is not logged in hpds offers to run `gcloud auth login`.
 
 Usage: hpds gcp add [OPTIONS]
 

@@ -293,19 +293,20 @@ A name given to `--org` that matches no organization or user on GitHub is an err
 
 Save short nicknames for the lab's Google Cloud VM instances.
 `hpds gcp add` needs the Google Cloud CLI ([install it](https://cloud.google.com/sdk/docs/install)); when gcloud is not logged in, it offers to run `gcloud auth login` for you.
-It asks which project and instance to save, with a list you can filter by typing, and saves the instance under its own name unless you give a nickname:
+It asks which project and instance to save, with a list you can filter by typing, then asks for a nickname, offering the instance name:
 
 ```console
 $ hpds gcp add
 $ hpds gcp add --project example-lab-analysis --instance alpha-workbench --zone us-west1-b --name alpha
 ```
 
-Flags skip the matching questions: with `--project` and `--instance`, hpds looks up the zone itself, and with all three it runs without asking anything.
-Saving over a nickname that already exists asks first; pass `--force` to replace it without asking.
+Flags skip the matching questions: with `--project` and `--instance`, hpds looks up the zone itself.
+With all three, it lists nothing and does not ask for a nickname: the instance is saved under its own name unless `--name` gives another.
+Saving a different instance over a nickname that already exists asks first; pass `--force` to replace it without asking.
 Saved instances live in `gcp.toml` in the hpds user config directory, beside `config.toml`.
 
 `hpds gcp remove` forgets a saved nickname; it never touches the VM itself.
-Leave the nickname out to pick from the saved ones:
+In an interactive terminal, leave the nickname out to pick from the saved ones:
 
 ```console
 $ hpds gcp remove alpha

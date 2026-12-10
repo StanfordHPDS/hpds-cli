@@ -65,13 +65,19 @@ impl Registry {
     }
 
     /// Read the registry at `path`; a missing file is an empty registry.
-    /// A file that cannot be read or parsed, or that holds an empty
-    /// nickname, is an error naming the path.
+    /// A file that cannot be read or parsed, or that holds an entry breaking
+    /// the nickname rules or with an empty field, is an error naming the
+    /// path, so commands can trust every entry they load.
     pub(crate) fn load(path: &Path) -> anyhow::Result<Self> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::default());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                return Err(err)
+                    .with_context(|| format!("`{}` is not UTF-8 text", path.display()))
+                    .hint(FIX_FILE_HINT);
             }
             Err(err) => {
                 return Err(err)
@@ -82,22 +88,42 @@ impl Registry {
         let registry: Self = toml::from_str(&text)
             .with_context(|| format!("could not parse `{}`", path.display()))
             .hint(FIX_FILE_HINT)?;
-        if registry
-            .instances
-            .keys()
-            .any(|nickname| nickname.trim().is_empty())
-        {
-            return Err(anyhow::anyhow!(
-                "`{}` saves an instance under an empty nickname",
-                path.display()
-            ))
-            .hint(FIX_FILE_HINT);
+        for (nickname, entry) in &registry.instances {
+            let problem = nickname_problem(nickname).or_else(|| {
+                (nickname.trim() != nickname).then_some("starts or ends with whitespace")
+            });
+            if let Some(problem) = problem {
+                return Err(anyhow::anyhow!(
+                    "`{}` saves an instance under the nickname {nickname:?}, which {problem}",
+                    path.display()
+                ))
+                .hint(FIX_FILE_HINT);
+            }
+            let fields = [
+                ("project", &entry.project),
+                ("zone", &entry.zone),
+                ("instance", &entry.instance),
+            ];
+            if let Some((field, _)) = fields.iter().find(|(_, value)| value.trim().is_empty()) {
+                return Err(anyhow::anyhow!(
+                    "`{}`: the saved instance `{nickname}` has an empty {field}",
+                    path.display()
+                ))
+                .hint(FIX_FILE_HINT);
+            }
         }
         Ok(registry)
     }
 
     /// Write the registry to `path` atomically, creating its directory.
+    /// An existing file is replaced at its resolved location, so a
+    /// symlinked registry stays a symlink.
     pub(crate) fn save(&self, path: &Path) -> anyhow::Result<()> {
+        let target = match std::fs::canonicalize(path) {
+            Ok(target) => target,
+            Err(_) => path.to_path_buf(),
+        };
+        let path = target.as_path();
         let dir = match path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
             _ => Path::new("."),
@@ -148,12 +174,30 @@ impl Registry {
     }
 }
 
-/// A nickname as typed, trimmed; an empty nickname is an error.
+/// Why `nickname` breaks the nickname rules, if it does: it must not be
+/// empty, start with `-` (it would read as a flag on the command line), or
+/// hold control characters.
+fn nickname_problem(nickname: &str) -> Option<&'static str> {
+    if nickname.trim().is_empty() {
+        Some("is empty")
+    } else if nickname.starts_with('-') {
+        Some("starts with `-`")
+    } else if nickname.chars().any(char::is_control) {
+        Some("holds a control character")
+    } else {
+        None
+    }
+}
+
+/// A nickname as typed, trimmed. It must not be empty, start with `-`, or
+/// hold control characters.
 pub(crate) fn validate_nickname(raw: &str) -> anyhow::Result<String> {
     let nickname = raw.trim();
-    if nickname.is_empty() {
-        return Err(anyhow::anyhow!("the nickname is empty"))
-            .hint("pass a nickname with --name, or leave --name out to use the instance name");
+    if let Some(problem) = nickname_problem(nickname) {
+        return Err(anyhow::anyhow!("the nickname {nickname:?} {problem}")).hint(
+            "pass a nickname with --name that starts with a letter or digit, \
+             or leave --name out to use the instance name",
+        );
     }
     Ok(nickname.to_string())
 }
@@ -217,14 +261,16 @@ pub(crate) enum SavedChoice {
 }
 
 /// Resolve an optional nickname argument against `registry`. An empty
-/// registry and an unknown nickname are errors that say what to do next.
+/// registry, an unknown nickname, and a missing nickname when the session
+/// cannot prompt are errors that say what to do next; the last shows
+/// `usage`, the command line with its nickname placeholder (for example
+/// `hpds gcp remove <NICK>`).
 pub(crate) fn resolve_saved(
     registry: &Registry,
     nickname: Option<&str>,
     can_prompt: bool,
     usage: &str,
 ) -> anyhow::Result<SavedChoice> {
-    let _ = (can_prompt, usage);
     if registry.is_empty() {
         return Err(anyhow::anyhow!("no GCP instances are saved"))
             .hint("save one with `hpds gcp add`");
@@ -238,6 +284,13 @@ pub(crate) fn resolve_saved(
         ))
         .hint(format!(
             "saved nicknames: {}; leave the nickname out to pick one",
+            registry.nicknames().join(", ")
+        )),
+        None if !can_prompt => Err(anyhow::anyhow!(
+            "no nickname given, and hpds is running non-interactively so it cannot ask for one"
+        ))
+        .hint(format!(
+            "name one of the saved instances ({}): `{usage}`",
             registry.nicknames().join(", ")
         )),
         None => Ok(SavedChoice::Pick(
@@ -254,7 +307,9 @@ pub(crate) fn resolve_saved(
 }
 
 /// The nickname of a saved instance: `nickname` when given and saved,
-/// otherwise picked with `prompt` from the saved entries.
+/// otherwise picked with `prompt` from the saved entries. `usage` is shown
+/// when no nickname was given and the session cannot prompt (see
+/// [`resolve_saved`]).
 pub(crate) fn pick_saved(
     registry: &Registry,
     nickname: Option<&str>,

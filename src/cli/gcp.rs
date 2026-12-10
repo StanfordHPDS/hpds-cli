@@ -22,12 +22,15 @@ pub enum GcpCommand {
     /// Save a GCP VM instance under a nickname
     ///
     /// Picks a project and one of its VM instances through `gcloud` and
-    /// saves them under a nickname (the instance name unless --name gives
-    /// another). Flags skip the matching prompts: with --project and
-    /// --instance the zone is looked up from the project's instances, and
-    /// with --project, --instance, and --zone nothing is listed or asked.
-    /// A nickname that is already saved is replaced only after you confirm,
-    /// or with --force.
+    /// saves them under a nickname. Flags skip the matching prompts: with
+    /// --project and --instance the zone is looked up from the project's
+    /// instances. With --project, --instance, and --zone nothing is listed
+    /// and no nickname is asked for: the nickname is the instance name
+    /// unless --name gives another. Otherwise, without --name, hpds asks
+    /// for a nickname, offering the instance name. A nickname that is already saved for a
+    /// different instance is replaced only after you confirm, or with
+    /// --force, and when gcloud is not logged in hpds offers to run `gcloud
+    /// auth login`.
     Add(AddArgs),
     /// Forget a saved GCP VM instance
     ///
@@ -77,7 +80,10 @@ pub fn run(args: GcpArgs) -> anyhow::Result<()> {
 /// and prompts, then save the entry.
 fn add(args: AddArgs) -> anyhow::Result<()> {
     let path = Registry::path()?;
-    let mut saved = Registry::load(&path)?;
+    // Fail on an unusable registry before any gcloud call; it is read
+    // again just before saving.
+    Registry::load(&path)?;
+    let fully_flagged = args.project.is_some() && args.instance.is_some() && args.zone.is_some();
     let name = args
         .name
         .as_deref()
@@ -110,12 +116,15 @@ fn add(args: AddArgs) -> anyhow::Result<()> {
             (chosen.name, chosen.zone)
         }
     };
-    let nickname = match (name, nickname_step(false, false, can_prompt)) {
-        (Some(name), _) => name,
-        (None, NicknameStep::Prompt) => {
+    let nickname = match (
+        nickname_step(name.is_some(), fully_flagged, can_prompt),
+        name,
+    ) {
+        (NicknameStep::Flag, Some(name)) => name,
+        (NicknameStep::Prompt, _) => {
             registry::validate_nickname(&ui::text("Nickname", &instance)?)?
         }
-        (None, _) => instance.clone(),
+        _ => instance.clone(),
     };
 
     let entry = SavedInstance {
@@ -123,6 +132,9 @@ fn add(args: AddArgs) -> anyhow::Result<()> {
         zone,
         instance,
     };
+    // Reload: the login and pickers above can take a while, and another
+    // `hpds gcp add` may have saved an entry meanwhile.
+    let mut saved = Registry::load(&path)?;
     if let Some(existing) = saved.get(&nickname).filter(|existing| **existing != entry) {
         match registry::replace_step(args.force, can_prompt) {
             ReplaceStep::Replace => {}
@@ -162,10 +174,9 @@ enum NicknameStep {
 /// asks only when it can prompt and the instance did not come entirely from
 /// flags.
 fn nickname_step(name_given: bool, fully_flagged: bool, can_prompt: bool) -> NicknameStep {
-    let _ = fully_flagged;
     if name_given {
         NicknameStep::Flag
-    } else if can_prompt {
+    } else if can_prompt && !fully_flagged {
         NicknameStep::Prompt
     } else {
         NicknameStep::InstanceName
@@ -182,12 +193,15 @@ fn ask_login(state: &GcloudState) -> anyhow::Result<bool> {
 
 /// Run `gcloud auth login` attached to the terminal.
 fn login(gcloud: &Gcloud<'_>) -> anyhow::Result<()> {
-    if gcloud.run_interactive(&["auth", "login"])?.success() {
-        Ok(())
-    } else {
-        Err(anyhow::anyhow!("`gcloud auth login` did not finish"))
-            .hint("run `gcloud auth login`, then retry")
+    let status = gcloud.run_interactive(&["auth", "login"])?;
+    if status.success() {
+        return Ok(());
     }
+    let how = match status.code() {
+        Some(code) => format!("exited with status {code}"),
+        None => "was interrupted".to_string(),
+    };
+    Err(anyhow::anyhow!("`gcloud auth login` {how}")).hint("run `gcloud auth login`, then retry")
 }
 
 /// Pick a project from every project the account can see.

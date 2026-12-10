@@ -74,9 +74,12 @@ impl GcloudState {
                 Some("the Google Cloud CLI (`gcloud`) is not installed or not on PATH".to_string())
             }
             GcloudState::NoAccount => Some("gcloud is not logged in to any account".to_string()),
-            GcloudState::InvalidCredentials { account, .. } => Some(format!(
-                "gcloud's login for {account} does not work (it may have expired)"
-            )),
+            GcloudState::InvalidCredentials { account, detail } => Some(match detail {
+                Some(detail) => format!("gcloud's login for {account} does not work: {detail}"),
+                None => {
+                    format!("gcloud's login for {account} does not work (it may have expired)")
+                }
+            }),
             GcloudState::Ready { .. } => None,
         }
     }
@@ -129,6 +132,21 @@ fn is_not_found(err: &anyhow::Error) -> bool {
     })
 }
 
+/// The first non-empty line of gcloud's stderr, without the
+/// `ERROR: (gcloud.command)` prefix gcloud puts on its errors.
+fn first_complaint(stderr: &str) -> Option<String> {
+    let line = stderr
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let line = line.strip_prefix("ERROR:").map_or(line, str::trim_start);
+    let line = line
+        .strip_prefix("(gcloud")
+        .and_then(|rest| rest.split_once(')'))
+        .map_or(line, |(_, rest)| rest.trim_start());
+    (!line.is_empty()).then(|| line.to_string())
+}
+
 /// The first non-empty line of `gcloud auth list --format=value(account)`.
 fn active_account(stdout: &str) -> Option<String> {
     stdout
@@ -149,17 +167,17 @@ impl<'a> Gcloud<'a> {
 
     /// The gcloud named by [`gcloud_program`], run through `runner`.
     pub(crate) fn from_env(runner: &'a dyn CommandRunner) -> Self {
-        Self::new(gcloud_program().to_string_lossy().into_owned(), runner)
+        Self::new(gcloud_program(), runner)
     }
 
     /// Run gcloud with `args`, capturing its output.
     pub(crate) fn run(&self, args: &[&str]) -> anyhow::Result<CommandOutput> {
-        self.runner.run(&self.program.to_string_lossy(), args)
+        self.runner.run_os(&self.program, args)
     }
 
     /// Run gcloud with `args` attached to the terminal (inherited stdin,
     /// stdout, and stderr), for commands the user interacts with. Returns
-    /// whether it exited successfully.
+    /// its exit status, so a caller can pass the exit code on.
     pub(crate) fn run_interactive(
         &self,
         args: &[&str],
@@ -167,8 +185,9 @@ impl<'a> Gcloud<'a> {
         // Spawn what the runner's PATH search resolves, as captured runs
         // do, so `gcloud.cmd` is found on Windows.
         let resolved = self
-            .runner
-            .which(&self.program.to_string_lossy())
+            .program
+            .to_str()
+            .and_then(|program| self.runner.which(program))
             .map(std::path::PathBuf::into_os_string)
             .unwrap_or_else(|| self.program.clone());
         std::process::Command::new(resolved)
@@ -212,7 +231,7 @@ impl<'a> Gcloud<'a> {
         } else {
             GcloudState::InvalidCredentials {
                 account,
-                detail: None,
+                detail: first_complaint(&token.stderr),
             }
         })
     }
@@ -241,8 +260,11 @@ impl<'a> Gcloud<'a> {
         ])?;
         if !output.success {
             if listing::compute_api_disabled(&output.stderr) {
-                return Err(anyhow::anyhow!(
-                    "the Compute Engine API is not enabled in project `{project}`, so it has no VM instances"
+                return Err(command_failure(
+                    &format!(
+                        "the Compute Engine API is not enabled in project `{project}`, so it has no VM instances"
+                    ),
+                    &output,
                 ))
                 .hint("choose a project that runs VMs with --project, or ask the project's owner to enable compute.googleapis.com");
             }
@@ -260,7 +282,9 @@ impl<'a> Gcloud<'a> {
 /// Make sure gcloud is installed and logged in, returning the active
 /// account. When credentials are missing or broken and the session can
 /// prompt, `ask_login` is asked (with the probed state) whether to log in;
-/// on yes, `login` runs and the credentials are checked again.
+/// on yes, `login` runs and the credentials are checked again. `ask_login`
+/// is expected to show the state's problem, so the error for a declined
+/// login does not repeat it.
 pub(crate) fn ensure_ready(
     gcloud: &Gcloud<'_>,
     can_prompt: bool,
@@ -272,10 +296,16 @@ pub(crate) fn ensure_ready(
         PreflightStep::Proceed | PreflightStep::Fail => state.into_account(),
         PreflightStep::OfferLogin => {
             if !ask_login(&state)? {
-                return state.into_account();
+                return Err(anyhow::anyhow!(
+                    "hpds needs a working gcloud login to continue"
+                ))
+                .hint(LOGIN_HINT);
             }
             login()?;
-            gcloud.credentials()?.into_account()
+            gcloud
+                .credentials()?
+                .into_account()
+                .context("gcloud still has no working login after `gcloud auth login`")
         }
     }
 }

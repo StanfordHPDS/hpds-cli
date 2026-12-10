@@ -106,12 +106,14 @@ pub(crate) fn zone_from_url(url: &str) -> Option<&str> {
 }
 
 /// Whether a failed `gcloud compute instances list` failed because the
-/// Compute Engine API is not enabled in the project.
+/// Compute Engine API is not enabled in the project. Only Google's own
+/// wording for a disabled service counts: the service host name alone also
+/// appears in network and quota errors.
 pub(crate) fn compute_api_disabled(stderr: &str) -> bool {
     [
-        "compute.googleapis.com",
-        "has not been used in project",
         "SERVICE_DISABLED",
+        "has not been used in project",
+        "it is disabled",
     ]
     .iter()
     .any(|marker| stderr.contains(marker))
