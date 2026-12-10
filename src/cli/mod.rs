@@ -126,10 +126,10 @@ pub enum Command {
     /// Saves short nicknames for the lab's Google Cloud VM instances.
     /// `add` picks a project and instance through `gcloud` and saves it;
     /// `remove` forgets a saved nickname without touching the VM. `list`
-    /// shows each saved instance's status, `start` and `stop` change it, and
+    /// shows each saved instance's status, `start` and `stop` change it,
     /// `ssh` connects with the RStudio Server and code-server ports
-    /// forwarded. Needs the Google Cloud CLI, logged in with `gcloud auth
-    /// login`. Saved instances live in gcp.toml in the hpds user config
+    /// forwarded, and `update` runs the lab update script on it. Needs the
+    /// Google Cloud CLI, logged in with `gcloud auth login`. Saved instances live in gcp.toml in the hpds user config
     /// directory.
     Gcp(gcp::GcpArgs),
     /// Audit the current repo (or the whole org) against lab standards

@@ -254,7 +254,8 @@ fn render_hint(msg: &str, use_color: bool) -> String {
 /// Print a `hint:`-prefixed line to stderr saying what to do next, for
 /// advice that follows a warning or a child process's own error rather
 /// than an hpds error (whose hint [`fn@error`] renders). Not suppressed by
-/// `--quiet`.
+/// `--quiet`. In compact mode, which only `hpds setup` uses, the hint goes
+/// to the log only, as a `Notice` line.
 pub fn hint_line(msg: &str) {
     emit(
         LineKind::Notice,

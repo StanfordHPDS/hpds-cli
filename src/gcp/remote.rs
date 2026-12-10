@@ -1,7 +1,8 @@
 //! What hpds asks gcloud to do to one saved instance: the command lines
-//! for describing, starting, stopping, and connecting to it, how a
-//! `describe` answer becomes a status, and what `hpds gcp ssh` does for
-//! each status. Everything here is pure; the command layer runs gcloud.
+//! for describing, starting, stopping, connecting to, and updating it, how
+//! a `describe` answer becomes a status, and what `hpds gcp ssh` and `hpds
+//! gcp update` do for each status. Everything here is pure; the command
+//! layer runs gcloud.
 
 use anyhow::Context;
 
@@ -57,6 +58,34 @@ impl Power {
     }
 }
 
+/// An `hpds gcp` command that needs the instance running before it can do
+/// its work on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Action {
+    /// `hpds gcp ssh`: connect to the instance.
+    Ssh,
+    /// `hpds gcp update`: run the lab update script on the instance.
+    Update,
+}
+
+impl Action {
+    /// The `hpds gcp` subcommand: `ssh` or `update`.
+    pub(crate) fn subcommand(self) -> &'static str {
+        match self {
+            Action::Ssh => "ssh",
+            Action::Update => "update",
+        }
+    }
+
+    /// What the command is doing, for notes: `connecting` or `updating`.
+    pub(crate) fn gerund(self) -> &'static str {
+        match self {
+            Action::Ssh => "connecting",
+            Action::Update => "updating",
+        }
+    }
+}
+
 /// The instance, zone, and project arguments every per-instance gcloud
 /// command takes.
 fn target(entry: &SavedInstance) -> [String; 5] {
@@ -108,23 +137,66 @@ pub(crate) fn ssh_args(entry: &SavedInstance, forward_ports: bool) -> Vec<String
 /// The download URL of the lab script named `script` (`setup.sh` or
 /// `update.sh`).
 pub(crate) fn script_url(script: &str) -> String {
-    todo!("{script}")
+    format!("{LAB_SCRIPTS_URL}/{script}")
 }
 
-/// The command `hpds gcp update` runs on the instance.
+/// The command `hpds gcp update` runs on the instance: download
+/// `update.sh` and pipe it to bash. The pipeline runs under bash with
+/// `pipefail` whatever the login shell is, so a failed download fails the
+/// command instead of feeding bash an empty script.
 pub(crate) fn update_command() -> String {
-    todo!()
+    format!(
+        "bash -o pipefail -c 'curl -fsSL {} | bash'",
+        script_url("update.sh")
+    )
 }
 
 /// `gcloud compute ssh` for `entry`, running [`update_command`].
 pub(crate) fn update_args(entry: &SavedInstance) -> Vec<String> {
-    todo!("{entry}")
+    let mut args = command(&["compute", "ssh"], entry);
+    args.push("--command".into());
+    args.push(update_command());
+    args
 }
 
 /// The error for an update of `nickname` whose `gcloud compute ssh` ended
-/// with `code`, or by a signal when `code` is `None`.
+/// with the failure `code`, or by a signal when `code` is `None`.
+/// `brought_up` says whether hpds just started or resumed the instance.
+/// Exit code 255 is ssh's own failure to connect, so the script never ran;
+/// any other code is the script's, whose full log is [`SETUP_LOG`].
 pub(crate) fn update_failure(code: Option<i32>, brought_up: bool, nickname: &str) -> anyhow::Error {
-    todo!("{code:?} {brought_up} {nickname}")
+    let nick = shell_word(nickname);
+    let rerun = format!("`hpds gcp update {nick}`");
+    let (message, hint) = match code {
+        Some(255) => (
+            format!(
+                "could not connect to `{nickname}` to run the update script: \
+                 `gcloud compute ssh` exited with status 255"
+            ),
+            ssh_retry_hint(255, brought_up, Action::Update, nickname).unwrap_or_else(|| {
+                format!(
+                    "see ssh's message above, check that `hpds gcp ssh {nick}` connects, then rerun {rerun}"
+                )
+            }),
+        ),
+        Some(code) => (
+            format!(
+                "the update script failed on `{nickname}`: `gcloud compute ssh` exited with status {code}"
+            ),
+            format!(
+                "see the full log in {SETUP_LOG} on the instance (connect with `hpds gcp ssh {nick}`), then rerun {rerun}"
+            ),
+        ),
+        None => (
+            format!("the update of `{nickname}` was interrupted"),
+            format!(
+                "see how far it got in {SETUP_LOG} on the instance (connect with `hpds gcp ssh {nick}`), then rerun {rerun}"
+            ),
+        ),
+    };
+    Err::<(), _>(anyhow::anyhow!(message))
+        .hint(hint)
+        .unwrap_err()
 }
 
 /// `args` as a gcloud command line someone can paste.
@@ -266,15 +338,16 @@ pub(crate) fn classify_describe(output: &CommandOutput) -> InstanceStatus {
     InstanceStatus::Unavailable(Unavailable::reported(detail))
 }
 
-/// What `hpds gcp ssh` does after checking the status.
+/// What a command that needs the instance running ([`Action`]) does after
+/// checking the status.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum SshStep {
-    /// The instance is running: connect.
-    Connect,
-    /// The instance is on its way up: connect, after showing this note.
-    ConnectWithNote(String),
+pub(crate) enum ReadyStep {
+    /// The instance is running: go ahead.
+    Proceed,
+    /// The instance is on its way up: go ahead, after showing this note.
+    ProceedWithNote(String),
     /// The instance is stopped or suspended (`status`): offer to bring it
-    /// up with `power`, then connect.
+    /// up with `power`, then go ahead.
     OfferStart {
         /// The status gcloud reported.
         status: String,
@@ -283,20 +356,22 @@ pub(crate) enum SshStep {
     },
 }
 
-/// Pure decision for `hpds gcp ssh` on the instance saved as `nickname`,
-/// given its `status`. An instance that is missing, unreachable, on its way
-/// down, or stopped while the session cannot prompt is an error that says
-/// what to do next.
-pub(crate) fn ssh_step(
+/// Pure decision for `action` on the instance saved as `nickname`, given
+/// its `status`. An instance that is missing, unreachable, on its way down,
+/// or stopped while the session cannot prompt is an error that says what to
+/// do next.
+pub(crate) fn ready_step(
+    action: Action,
     nickname: &str,
     entry: &SavedInstance,
     status: &InstanceStatus,
     can_prompt: bool,
-) -> anyhow::Result<SshStep> {
+) -> anyhow::Result<ReadyStep> {
     let nick = shell_word(nickname);
+    let again = format!("`hpds gcp {} {nick}`", action.subcommand());
     match status {
         InstanceStatus::Reported(status) => match status.as_str() {
-            "RUNNING" => Ok(SshStep::Connect),
+            "RUNNING" => Ok(ReadyStep::Proceed),
             "TERMINATED" | "STOPPED" | "SUSPENDED" => {
                 let power = if status == "SUSPENDED" {
                     Power::Resume
@@ -304,7 +379,7 @@ pub(crate) fn ssh_step(
                     Power::Start
                 };
                 if can_prompt {
-                    return Ok(SshStep::OfferStart {
+                    return Ok(ReadyStep::OfferStart {
                         status: status.clone(),
                         power,
                     });
@@ -322,15 +397,16 @@ pub(crate) fn ssh_step(
                 "`{nickname}` ({entry}) is {status}"
             ))
             .hint(format!(
-                "wait a minute for it to stop, then run `hpds gcp ssh {nick}` again to start it"
+                "wait a minute for it to stop, then run {again} again to start it"
             )),
             "SUSPENDING" => Err(anyhow::anyhow!("`{nickname}` ({entry}) is {status}")).hint(
                 format!(
-                    "wait a minute for it to finish suspending, then run `hpds gcp ssh {nick}` again to resume it"
+                    "wait a minute for it to finish suspending, then run {again} again to resume it"
                 ),
             ),
-            _ => Ok(SshStep::ConnectWithNote(format!(
-                "`{nickname}` is {status}, not RUNNING yet; connecting anyway, which can fail until it is up"
+            _ => Ok(ReadyStep::ProceedWithNote(format!(
+                "`{nickname}` is {status}, not RUNNING yet; {} anyway, which can fail until it is up",
+                action.gerund()
             ))),
         },
         InstanceStatus::NotCreated => Err(anyhow::anyhow!(
@@ -348,13 +424,21 @@ pub(crate) fn ssh_step(
 }
 
 /// What to do after `gcloud compute instances start|stop|resume` failed
-/// for the instance saved as `nickname`.
-pub(crate) fn power_failure_hint(power: Power, nickname: &str) -> String {
+/// for the instance saved as `nickname`. `offered_by` is the command that
+/// offered the start or resume, if any.
+pub(crate) fn power_failure_hint(
+    power: Power,
+    nickname: &str,
+    offered_by: Option<Action>,
+) -> String {
     let nick = shell_word(nickname);
     match power {
-        // There is no `hpds gcp resume`: ssh is what offers the resume.
+        // There is no `hpds gcp resume`: the command that offered the
+        // resume offers it again. Only those commands resume, so without
+        // one, ssh is named as the command that does.
         Power::Resume => format!(
-            "see gcloud's message above, then retry with `hpds gcp ssh {nick}`, which offers the resume again"
+            "see gcloud's message above, then retry with `hpds gcp {} {nick}`, which offers the resume again",
+            offered_by.unwrap_or(Action::Ssh).subcommand()
         ),
         Power::Start | Power::Stop => format!(
             "see gcloud's message above, then retry with `hpds gcp {} {nick}`",
@@ -363,15 +447,21 @@ pub(crate) fn power_failure_hint(power: Power, nickname: &str) -> String {
     }
 }
 
-/// The hint to show when the ssh session to `nickname` ended with `code`,
-/// if any. `brought_up` says whether hpds just started or resumed the
-/// instance.
-pub(crate) fn ssh_retry_hint(code: i32, brought_up: bool, nickname: &str) -> Option<String> {
+/// The hint to show when the ssh session `action` opened to `nickname`
+/// ended with `code`, if any. `brought_up` says whether hpds just started
+/// or resumed the instance.
+pub(crate) fn ssh_retry_hint(
+    code: i32,
+    brought_up: bool,
+    action: Action,
+    nickname: &str,
+) -> Option<String> {
     // 255 is ssh's own exit code for a connection that failed; right after
     // a start, sshd on the instance is often not listening yet.
     (brought_up && code == 255).then(|| {
         format!(
-            "the instance just came up and sshd may still be starting; rerun `hpds gcp ssh {}` in a moment",
+            "the instance just came up and sshd may still be starting; rerun `hpds gcp {} {}` in a moment",
+            action.subcommand(),
             shell_word(nickname)
         )
     })
@@ -657,8 +747,15 @@ mod tests {
     fn a_running_instance_connects() {
         for can_prompt in [true, false] {
             assert_eq!(
-                ssh_step("alpha", &alpha(), &reported("RUNNING"), can_prompt).unwrap(),
-                SshStep::Connect
+                ready_step(
+                    Action::Ssh,
+                    "alpha",
+                    &alpha(),
+                    &reported("RUNNING"),
+                    can_prompt
+                )
+                .unwrap(),
+                ReadyStep::Proceed
             );
         }
     }
@@ -667,16 +764,16 @@ mod tests {
     fn a_stopped_instance_is_offered_a_start_when_it_can_ask() {
         for status in ["TERMINATED", "STOPPED"] {
             assert_eq!(
-                ssh_step("alpha", &alpha(), &reported(status), true).unwrap(),
-                SshStep::OfferStart {
+                ready_step(Action::Ssh, "alpha", &alpha(), &reported(status), true).unwrap(),
+                ReadyStep::OfferStart {
                     status: status.into(),
                     power: Power::Start,
                 }
             );
         }
         assert_eq!(
-            ssh_step("alpha", &alpha(), &reported("SUSPENDED"), true).unwrap(),
-            SshStep::OfferStart {
+            ready_step(Action::Ssh, "alpha", &alpha(), &reported("SUSPENDED"), true).unwrap(),
+            ReadyStep::OfferStart {
                 status: "SUSPENDED".into(),
                 power: Power::Resume,
             }
@@ -685,7 +782,14 @@ mod tests {
 
     #[test]
     fn a_stopped_instance_without_a_prompt_points_at_start() {
-        let err = ssh_step("alpha", &alpha(), &reported("TERMINATED"), false).unwrap_err();
+        let err = ready_step(
+            Action::Ssh,
+            "alpha",
+            &alpha(),
+            &reported("TERMINATED"),
+            false,
+        )
+        .unwrap_err();
         let out = render_error(&err, false);
         assert!(out.contains("TERMINATED"), "out was: {out}");
         assert!(out.contains("hpds gcp start alpha"), "out was: {out}");
@@ -693,7 +797,14 @@ mod tests {
 
     #[test]
     fn a_suspended_instance_without_a_prompt_points_at_resume() {
-        let err = ssh_step("alpha", &alpha(), &reported("SUSPENDED"), false).unwrap_err();
+        let err = ready_step(
+            Action::Ssh,
+            "alpha",
+            &alpha(),
+            &reported("SUSPENDED"),
+            false,
+        )
+        .unwrap_err();
         let out = render_error(&err, false);
         assert!(out.contains("SUSPENDED"), "out was: {out}");
         assert!(
@@ -707,8 +818,8 @@ mod tests {
     #[test]
     fn a_starting_instance_connects_with_a_note() {
         for status in ["STAGING", "PROVISIONING"] {
-            match ssh_step("alpha", &alpha(), &reported(status), false).unwrap() {
-                SshStep::ConnectWithNote(note) => {
+            match ready_step(Action::Ssh, "alpha", &alpha(), &reported(status), false).unwrap() {
+                ReadyStep::ProceedWithNote(note) => {
                     assert!(note.contains(status), "note was: {note}");
                     assert!(note.contains("alpha"), "note was: {note}");
                 }
@@ -720,7 +831,8 @@ mod tests {
     #[test]
     fn a_stopping_instance_is_an_error() {
         for status in ["STOPPING", "SUSPENDING"] {
-            let err = ssh_step("alpha", &alpha(), &reported(status), true).unwrap_err();
+            let err =
+                ready_step(Action::Ssh, "alpha", &alpha(), &reported(status), true).unwrap_err();
             let out = render_error(&err, false);
             assert!(out.contains(status), "out was: {out}");
             assert!(out.contains("hint:"), "out was: {out}");
@@ -729,7 +841,14 @@ mod tests {
 
     #[test]
     fn a_missing_instance_points_at_remove() {
-        let err = ssh_step("alpha", &alpha(), &InstanceStatus::NotCreated, true).unwrap_err();
+        let err = ready_step(
+            Action::Ssh,
+            "alpha",
+            &alpha(),
+            &InstanceStatus::NotCreated,
+            true,
+        )
+        .unwrap_err();
         let out = render_error(&err, false);
         assert!(out.contains("alpha-workbench"), "out was: {out}");
         assert!(out.contains("hpds gcp remove alpha"), "out was: {out}");
@@ -743,7 +862,7 @@ mod tests {
             ],
             cause: UnavailableCause::Reported,
         });
-        let err = ssh_step("alpha", &alpha(), &status, true).unwrap_err();
+        let err = ready_step(Action::Ssh, "alpha", &alpha(), &status, true).unwrap_err();
         let out = render_error(&err, false);
         assert!(out.contains("valid credentials"), "out was: {out}");
         assert!(out.contains("gcloud auth login"), "out was: {out}");
@@ -787,7 +906,14 @@ mod tests {
 
     #[test]
     fn a_suspending_instance_is_resumed_next_not_started() {
-        let err = ssh_step("alpha", &alpha(), &reported("SUSPENDING"), true).unwrap_err();
+        let err = ready_step(
+            Action::Ssh,
+            "alpha",
+            &alpha(),
+            &reported("SUSPENDING"),
+            true,
+        )
+        .unwrap_err();
         let out = render_error(&err, false);
         assert!(out.contains("resume"), "out was: {out}");
         assert!(!out.contains("start it"), "out was: {out}");
@@ -795,7 +921,14 @@ mod tests {
 
     #[test]
     fn a_pending_stop_is_treated_like_stopping() {
-        let err = ssh_step("alpha", &alpha(), &reported("PENDING_STOP"), true).unwrap_err();
+        let err = ready_step(
+            Action::Ssh,
+            "alpha",
+            &alpha(),
+            &reported("PENDING_STOP"),
+            true,
+        )
+        .unwrap_err();
         let out = render_error(&err, false);
         assert!(out.contains("PENDING_STOP"), "out was: {out}");
         assert!(out.contains("hint:"), "out was: {out}");
@@ -803,24 +936,59 @@ mod tests {
 
     #[test]
     fn a_failed_start_or_stop_points_at_the_same_command() {
-        assert!(power_failure_hint(Power::Start, "alpha").contains("`hpds gcp start alpha`"));
-        assert!(power_failure_hint(Power::Stop, "alpha").contains("`hpds gcp stop alpha`"));
+        assert!(power_failure_hint(Power::Start, "alpha", None).contains("`hpds gcp start alpha`"));
+        assert!(power_failure_hint(Power::Stop, "alpha", None).contains("`hpds gcp stop alpha`"));
+        assert!(
+            power_failure_hint(Power::Start, "alpha", Some(Action::Update))
+                .contains("`hpds gcp start alpha`")
+        );
     }
 
     #[test]
     fn a_failed_resume_points_at_ssh_not_a_resume_command() {
-        let hint = power_failure_hint(Power::Resume, "alpha");
+        let hint = power_failure_hint(Power::Resume, "alpha", Some(Action::Ssh));
         assert!(hint.contains("`hpds gcp ssh alpha`"), "hint was: {hint}");
         assert!(!hint.contains("hpds gcp resume"), "hint was: {hint}");
     }
 
     #[test]
+    fn a_failed_resume_offered_by_update_points_at_update() {
+        let hint = power_failure_hint(Power::Resume, "alpha", Some(Action::Update));
+        assert!(hint.contains("`hpds gcp update alpha`"), "hint was: {hint}");
+    }
+
+    #[test]
+    fn update_hints_name_the_update_command() {
+        for status in ["STOPPING", "SUSPENDING"] {
+            let err =
+                ready_step(Action::Update, "alpha", &alpha(), &reported(status), true).unwrap_err();
+            let out = render_error(&err, false);
+            assert!(out.contains("hpds gcp update alpha"), "out was: {out}");
+            assert!(!out.contains("hpds gcp ssh"), "out was: {out}");
+        }
+        match ready_step(
+            Action::Update,
+            "alpha",
+            &alpha(),
+            &reported("STAGING"),
+            true,
+        )
+        .unwrap()
+        {
+            ReadyStep::ProceedWithNote(note) => {
+                assert!(note.contains("updating anyway"), "note was: {note}");
+            }
+            other => panic!("expected a note, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn a_255_right_after_bringing_the_instance_up_suggests_rerunning() {
-        let hint = ssh_retry_hint(255, true, "alpha").unwrap();
+        let hint = ssh_retry_hint(255, true, Action::Ssh, "alpha").unwrap();
         assert!(hint.contains("hpds gcp ssh alpha"), "hint was: {hint}");
         assert!(hint.contains("sshd"), "hint was: {hint}");
-        assert_eq!(ssh_retry_hint(255, false, "alpha"), None);
-        assert_eq!(ssh_retry_hint(1, true, "alpha"), None);
+        assert_eq!(ssh_retry_hint(255, false, Action::Ssh, "alpha"), None);
+        assert_eq!(ssh_retry_hint(1, true, Action::Ssh, "alpha"), None);
     }
 
     #[test]

@@ -4,7 +4,7 @@ expression: "help_output(& [\"gcp\", \"--help\"])"
 ---
 Manage lab GCP VM instances by nickname
 
-Saves short nicknames for the lab's Google Cloud VM instances. `add` picks a project and instance through `gcloud` and saves it; `remove` forgets a saved nickname without touching the VM. `list` shows each saved instance's status, `start` and `stop` change it, and `ssh` connects with the RStudio Server and code-server ports forwarded. Needs the Google Cloud CLI, logged in with `gcloud auth login`. Saved instances live in gcp.toml in the hpds user config directory.
+Saves short nicknames for the lab's Google Cloud VM instances. `add` picks a project and instance through `gcloud` and saves it; `remove` forgets a saved nickname without touching the VM. `list` shows each saved instance's status, `start` and `stop` change it, `ssh` connects with the RStudio Server and code-server ports forwarded, and `update` runs the lab update script on it. Needs the Google Cloud CLI, logged in with `gcloud auth login`. Saved instances live in gcp.toml in the hpds user config directory.
 
 Usage: hpds gcp [OPTIONS] <COMMAND>
 
@@ -15,6 +15,7 @@ Commands:
   start   Start a saved GCP VM instance
   stop    Stop a saved GCP VM instance
   ssh     Connect to a saved GCP VM instance over ssh
+  update  Update the lab software on a saved GCP VM instance
   help    Print this message or the help of the given subcommand(s)
 
 Options:

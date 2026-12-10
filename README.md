@@ -347,6 +347,15 @@ $ hpds gcp ssh alpha --no-ports
 $ hpds gcp ssh
 ```
 
+`hpds gcp update` updates the lab software on a saved instance: it runs the lab's update script there over ssh, showing the script's output as it goes.
+The full log is `~/hpds-setup.log` on the instance, and the script's next steps say whether a reboot is pending.
+As with `ssh`, a stopped instance is offered a start first, and the nickname can be left out to pick one:
+
+```console
+$ hpds gcp update alpha
+$ hpds gcp update
+```
+
 ## Documentation
 
 - [docs/audit-bot.md](docs/audit-bot.md): how the audit bot files issues and comments on pull requests.

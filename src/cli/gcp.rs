@@ -11,7 +11,7 @@ use rayon::prelude::*;
 use crate::gcp::gcloud::{self, Gcloud, GcloudState};
 use crate::gcp::listing::{self, InstanceChoice};
 use crate::gcp::registry::{self, Registry, ReplaceStep, SavedInstance};
-use crate::gcp::remote::{self, Power, SshStep};
+use crate::gcp::remote::{self, Action, Power, ReadyStep};
 use crate::gcp::table::{self, StatusRow};
 use crate::install::{SystemRunner, shell_word};
 use crate::ui::{self, HintExt};
@@ -73,6 +73,16 @@ pub enum GcpCommand {
     /// a start first, and a suspended one a resume. hpds exits with ssh's
     /// exit code.
     Ssh(SshArgs),
+    /// Update the lab software on a saved GCP VM instance
+    ///
+    /// Runs the lab's update script (`update.sh` from the
+    /// StanfordHPDS/gcp_setup_script releases) on the instance through
+    /// `gcloud compute ssh`, showing its output as it goes. The script's
+    /// full log is ~/hpds-setup.log on the instance, and its next steps say
+    /// whether a reboot is pending. A stopped instance is offered a start
+    /// first, and a suspended one a resume. Without a nickname, pick one of
+    /// the saved instances.
+    Update(UpdateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -147,6 +157,13 @@ pub struct SshArgs {
     pub no_ports: bool,
 }
 
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    /// Nickname of the saved instance to update (omit to pick one)
+    #[arg(value_name = "NICK")]
+    pub nickname: Option<String>,
+}
+
 pub fn run(args: GcpArgs) -> anyhow::Result<()> {
     match args.command {
         GcpCommand::Add(args) => add(args),
@@ -155,6 +172,7 @@ pub fn run(args: GcpArgs) -> anyhow::Result<()> {
         GcpCommand::Start(args) => start(args),
         GcpCommand::Stop(args) => stop(args),
         GcpCommand::Ssh(args) => ssh(args),
+        GcpCommand::Update(args) => update(args),
     }
 }
 
@@ -257,7 +275,7 @@ fn start(args: StartArgs) -> anyhow::Result<()> {
     let runner = SystemRunner;
     let gcloud = Gcloud::from_env(&runner);
     preflight(&gcloud)?;
-    change_power(&gcloud, Power::Start, &nickname, &entry)
+    change_power(&gcloud, Power::Start, &nickname, &entry, None)
 }
 
 /// `hpds gcp stop`: stop one saved instance, or every one with `--all`.
@@ -271,7 +289,7 @@ fn stop(args: StopArgs) -> anyhow::Result<()> {
         let runner = SystemRunner;
         let gcloud = Gcloud::from_env(&runner);
         preflight(&gcloud)?;
-        return change_power(&gcloud, Power::Stop, &nickname, &entry);
+        return change_power(&gcloud, Power::Stop, &nickname, &entry, None);
     }
 
     let saved = Registry::load(&Registry::path()?)?;
@@ -285,7 +303,7 @@ fn stop(args: StopArgs) -> anyhow::Result<()> {
     let mut failed = Vec::new();
     for (nickname, entry) in saved.iter() {
         ui::println(&format!("stopping `{nickname}` ({entry})"));
-        if let Err(err) = change_power(&gcloud, Power::Stop, nickname, entry) {
+        if let Err(err) = change_power(&gcloud, Power::Stop, nickname, entry, None) {
             ui::warn(&format!("{err:#}"));
             failed.push(nickname);
         }
@@ -305,12 +323,13 @@ fn stop(args: StopArgs) -> anyhow::Result<()> {
 
 /// Run `gcloud compute instances start|stop|resume` for `entry` attached
 /// to the terminal, so gcloud shows its own progress, and report the
-/// outcome.
+/// outcome. `offered_by` is the command that offered the change, if any.
 fn change_power(
     gcloud: &Gcloud<'_>,
     power: Power,
     nickname: &str,
     entry: &SavedInstance,
+    offered_by: Option<Action>,
 ) -> anyhow::Result<()> {
     let args = remote::power_args(power, entry);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -324,7 +343,7 @@ fn change_power(
         "could not {verb} `{nickname}`: `gcloud compute instances {verb}` {}",
         exit_how(&status)
     ))
-    .hint(remote::power_failure_hint(power, nickname))
+    .hint(remote::power_failure_hint(power, nickname, offered_by))
 }
 
 /// `exited with status N`, or `was interrupted` for a process ended by a
@@ -333,6 +352,56 @@ fn exit_how(status: &std::process::ExitStatus) -> String {
     match status.code() {
         Some(code) => format!("exited with status {code}"),
         None => "was interrupted".to_string(),
+    }
+}
+
+/// Whether a command that needs the instance running goes ahead.
+#[derive(Debug, PartialEq, Eq)]
+enum Readiness {
+    /// Go ahead; `brought_up` says whether hpds just started or resumed
+    /// the instance.
+    Ready { brought_up: bool },
+    /// The user declined to bring the instance up; stop without an error.
+    Declined,
+}
+
+/// Check that `entry` is running before `action` works on it, offering a
+/// start for a stopped instance and a resume for a suspended one (see
+/// [`remote::ready_step`]).
+fn bring_up(
+    gcloud: &Gcloud<'_>,
+    action: Action,
+    nickname: &str,
+    entry: &SavedInstance,
+) -> anyhow::Result<Readiness> {
+    let step = remote::ready_step(
+        action,
+        nickname,
+        entry,
+        &gcloud.status(entry),
+        ui::can_prompt(),
+    )?;
+    match step {
+        ReadyStep::Proceed => Ok(Readiness::Ready { brought_up: false }),
+        ReadyStep::ProceedWithNote(note) => {
+            ui::warn(&note);
+            Ok(Readiness::Ready { brought_up: false })
+        }
+        ReadyStep::OfferStart { status, power } => {
+            let question = format!(
+                "`{nickname}` is {status}. {} it now?",
+                capitalized(power.verb())
+            );
+            if !ui::confirm(&question, true)? {
+                ui::println(&format!(
+                    "left `{nickname}` {status}; not {}",
+                    action.gerund()
+                ));
+                return Ok(Readiness::Declined);
+            }
+            change_power(gcloud, power, nickname, entry, Some(action))?;
+            Ok(Readiness::Ready { brought_up: true })
+        }
     }
 }
 
@@ -347,24 +416,10 @@ fn ssh(args: SshArgs) -> anyhow::Result<()> {
     let runner = SystemRunner;
     let gcloud = Gcloud::from_env(&runner);
     preflight(&gcloud)?;
-    let can_prompt = ui::can_prompt();
-    let mut brought_up = false;
-    match remote::ssh_step(&nickname, &entry, &gcloud.status(&entry), can_prompt)? {
-        SshStep::Connect => {}
-        SshStep::ConnectWithNote(note) => ui::warn(&note),
-        SshStep::OfferStart { status, power } => {
-            let question = format!(
-                "`{nickname}` is {status}. {} it now?",
-                capitalized(power.verb())
-            );
-            if !ui::confirm(&question, true)? {
-                ui::println(&format!("left `{nickname}` {status}; not connecting"));
-                return Ok(());
-            }
-            change_power(&gcloud, power, &nickname, &entry)?;
-            brought_up = true;
-        }
-    }
+    let brought_up = match bring_up(&gcloud, Action::Ssh, &nickname, &entry)? {
+        Readiness::Ready { brought_up } => brought_up,
+        Readiness::Declined => return Ok(()),
+    };
 
     let forward_ports = !args.no_ports;
     if forward_ports {
@@ -381,7 +436,7 @@ fn ssh(args: SshArgs) -> anyhow::Result<()> {
     match status.code() {
         // ssh (or gcloud) has already said what went wrong.
         Some(code) => {
-            if let Some(hint) = remote::ssh_retry_hint(code, brought_up, &nickname) {
+            if let Some(hint) = remote::ssh_retry_hint(code, brought_up, Action::Ssh, &nickname) {
                 ui::hint_line(&hint);
             }
             Err(anyhow::Error::new(crate::cli::SilentExit {
@@ -393,6 +448,39 @@ fn ssh(args: SshArgs) -> anyhow::Result<()> {
             shell_word(&nickname)
         )),
     }
+}
+
+/// `hpds gcp update`: run the lab update script on a saved instance over
+/// ssh, starting the instance first when it is stopped and the user agrees.
+fn update(args: UpdateArgs) -> anyhow::Result<()> {
+    let (nickname, entry) = saved_entry(
+        args.nickname.as_deref(),
+        "Instance to update",
+        "hpds gcp update <NICK>",
+    )?;
+    let runner = SystemRunner;
+    let gcloud = Gcloud::from_env(&runner);
+    preflight(&gcloud)?;
+    let brought_up = match bring_up(&gcloud, Action::Update, &nickname, &entry)? {
+        Readiness::Ready { brought_up } => brought_up,
+        Readiness::Declined => return Ok(()),
+    };
+
+    ui::println(&format!(
+        "running the lab update script on `{nickname}` ({entry})"
+    ));
+    let update_args = remote::update_args(&entry);
+    let update_args: Vec<&str> = update_args.iter().map(String::as_str).collect();
+    let status = gcloud.run_interactive(&update_args)?;
+    if !status.success() {
+        return Err(remote::update_failure(status.code(), brought_up, &nickname));
+    }
+    ui::success(&format!("updated `{nickname}` ({entry})"));
+    ui::println(&format!(
+        "the full log is in {} on the instance; if a reboot is pending, the script's next steps above say so",
+        remote::SETUP_LOG
+    ));
+    Ok(())
 }
 
 /// `word` with its first letter in upper case.
