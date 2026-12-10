@@ -5,6 +5,7 @@
 mod audit;
 mod cli;
 mod config;
+mod gcp;
 mod gitx;
 mod inbox;
 mod install;

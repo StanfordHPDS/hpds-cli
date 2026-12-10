@@ -1,0 +1,517 @@
+//! Integration tests for `hpds gcp add` and `hpds gcp remove`.
+//!
+//! These tests never call the real `gcloud`: the internal `HPDS_GCLOUD`
+//! override points hpds at a shim script, which also sits first on `PATH`
+//! as a second line of defense. The shim logs its argv to
+//! `$GCLOUD_SHIM_LOG` and answers from the synthetic fixtures under
+//! `tests/fixtures/tool-output/gcloud/`, driven by env vars
+//! (`GCLOUD_ACCOUNT`, `GCLOUD_TOKEN_EXIT`, `GCLOUD_INSTANCES`,
+//! `GCLOUD_INSTANCES_EXIT`). `HPDS_CONFIG_DIR` points at a temp dir so the
+//! registry never touches the developer's config.
+//!
+//! Unix-only: a script shim cannot stand in for `gcloud.cmd` on Windows.
+//! The logic under test is platform-independent and unit-tested in
+//! `src/gcp/`.
+#![cfg(unix)]
+
+mod common;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use assert_cmd::Command;
+use common::write_executable_shim;
+use predicates::prelude::*;
+
+const GCLOUD_SHIM: &str = r#"#!/bin/sh
+printf 'gcloud %s\n' "$*" >> "$GCLOUD_SHIM_LOG"
+case "$1 $2" in
+  "auth list")
+    printf '%s\n' "${GCLOUD_ACCOUNT-alice-example@example.org}"
+    exit 0
+    ;;
+  "auth print-access-token")
+    if [ "${GCLOUD_TOKEN_EXIT:-0}" = 0 ]; then
+      echo fake-token
+      exit 0
+    fi
+    cat "$GCLOUD_FIXTURES/auth-print-access-token-no-credentials.stderr" >&2
+    exit "$GCLOUD_TOKEN_EXIT"
+    ;;
+  "projects list")
+    cat "$GCLOUD_FIXTURES/projects-list.json"
+    exit 0
+    ;;
+  "compute instances")
+    if [ "${GCLOUD_INSTANCES_EXIT:-0}" = 0 ]; then
+      cat "$GCLOUD_FIXTURES/${GCLOUD_INSTANCES:-instances-list.json}"
+      exit 0
+    fi
+    cat "$GCLOUD_FIXTURES/instances-list-compute-disabled.stderr" >&2
+    exit "$GCLOUD_INSTANCES_EXIT"
+    ;;
+esac
+echo "unexpected gcloud call: $*" >&2
+exit 3
+"#;
+
+struct GcpEnv {
+    /// Keeps the temp dir alive for the duration of the test.
+    _tmp: tempfile::TempDir,
+    config_dir: PathBuf,
+    log: PathBuf,
+    gcloud: PathBuf,
+    path: std::ffi::OsString,
+}
+
+fn setup() -> GcpEnv {
+    let tmp = tempfile::tempdir().expect("create tempdir");
+    let shim_dir = tmp.path().join("bin");
+    fs::create_dir(&shim_dir).expect("create shim dir");
+    let gcloud = shim_dir.join("gcloud");
+    write_executable_shim(&gcloud, GCLOUD_SHIM);
+
+    let orig_path = std::env::var_os("PATH").unwrap_or_default();
+    let path =
+        std::env::join_paths(std::iter::once(shim_dir).chain(std::env::split_paths(&orig_path)))
+            .expect("join PATH");
+
+    GcpEnv {
+        config_dir: tmp.path().join("config"),
+        log: tmp.path().join("gcloud.log"),
+        gcloud,
+        path,
+        _tmp: tmp,
+    }
+}
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tool-output/gcloud")
+}
+
+fn hpds(env: &GcpEnv) -> Command {
+    let mut cmd = Command::cargo_bin("hpds").expect("hpds binary should build");
+    cmd.env("PATH", &env.path)
+        .env("HPDS_GCLOUD", &env.gcloud)
+        .env("HPDS_CONFIG_DIR", &env.config_dir)
+        .env("GCLOUD_SHIM_LOG", &env.log)
+        .env("GCLOUD_FIXTURES", fixtures())
+        .env("NO_COLOR", "1");
+    cmd
+}
+
+fn gcloud_log(env: &GcpEnv) -> Vec<String> {
+    fs::read_to_string(&env.log)
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_string)
+        .collect()
+}
+
+fn registry_path(env: &GcpEnv) -> PathBuf {
+    env.config_dir.join("gcp.toml")
+}
+
+fn registry(env: &GcpEnv) -> toml::Value {
+    let text = fs::read_to_string(registry_path(env)).expect("gcp.toml should exist");
+    toml::from_str(&text).expect("gcp.toml should parse")
+}
+
+fn saved(env: &GcpEnv, nickname: &str) -> Option<(String, String, String)> {
+    let value = registry(env);
+    let entry = value.get("instances")?.get(nickname)?;
+    let field = |key: &str| entry.get(key)?.as_str().map(str::to_string);
+    Some((field("project")?, field("zone")?, field("instance")?))
+}
+
+fn write_registry(env: &GcpEnv, text: &str) {
+    fs::create_dir_all(&env.config_dir).expect("create config dir");
+    fs::write(registry_path(env), text).expect("write gcp.toml");
+}
+
+const TWO_ENTRIES: &str = r#"[instances.alpha]
+project = "example-lab-analysis"
+zone = "us-west1-b"
+instance = "alpha-workbench"
+
+[instances.beta]
+project = "example-lab-analysis"
+zone = "us-central1-a"
+instance = "beta-gpu-box"
+"#;
+
+#[test]
+fn add_with_every_flag_saves_without_listing() {
+    let env = setup();
+    hpds(&env)
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "example-lab-analysis",
+            "--instance",
+            "alpha-workbench",
+            "--zone",
+            "us-west1-b",
+            "--name",
+            "alpha",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("alpha"))
+        .stdout(predicate::str::contains("hpds gcp ssh alpha"));
+
+    assert_eq!(
+        saved(&env, "alpha"),
+        Some((
+            "example-lab-analysis".into(),
+            "us-west1-b".into(),
+            "alpha-workbench".into()
+        ))
+    );
+    let log = gcloud_log(&env);
+    assert!(
+        log.iter().any(|line| line.starts_with("gcloud auth list")),
+        "log was: {log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|line| line == "gcloud auth print-access-token"),
+        "log was: {log:?}"
+    );
+    assert!(
+        !log.iter()
+            .any(|line| line.contains("instances list") || line.contains("projects list")),
+        "log was: {log:?}"
+    );
+}
+
+#[test]
+fn add_without_zone_looks_it_up_and_defaults_the_nickname() {
+    let env = setup();
+    hpds(&env)
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "example-lab-analysis",
+            "--instance",
+            "beta-gpu-box",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("hpds gcp ssh beta-gpu-box"));
+
+    assert_eq!(
+        saved(&env, "beta-gpu-box"),
+        Some((
+            "example-lab-analysis".into(),
+            "us-central1-a".into(),
+            "beta-gpu-box".into()
+        ))
+    );
+    assert!(
+        gcloud_log(&env).contains(
+            &"gcloud compute instances list --project example-lab-analysis --format=json"
+                .to_string()
+        ),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+}
+
+#[test]
+fn add_with_an_ambiguous_instance_asks_for_zone() {
+    let env = setup();
+    hpds(&env)
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "example-lab-analysis",
+            "--instance",
+            "alpha-workbench",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("us-west1-b"))
+        .stderr(predicate::str::contains("us-west1-c"))
+        .stderr(predicate::str::contains("--zone"));
+    assert!(!registry_path(&env).exists());
+}
+
+#[test]
+fn add_with_an_unknown_instance_lists_the_project_instances() {
+    let env = setup();
+    hpds(&env)
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "example-lab-analysis",
+            "--instance",
+            "gamma",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("gamma"))
+        .stderr(predicate::str::contains("alpha-workbench, beta-gpu-box"));
+}
+
+#[test]
+fn add_in_a_project_without_instances_errors() {
+    let env = setup();
+    hpds(&env)
+        .env("GCLOUD_INSTANCES", "instances-list-empty.json")
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "sandbox-project-42",
+            "--instance",
+            "anything",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no VM instances"))
+        .stderr(predicate::str::contains("hint:"));
+}
+
+#[test]
+fn add_in_a_project_without_compute_explains() {
+    let env = setup();
+    hpds(&env)
+        .env("GCLOUD_INSTANCES_EXIT", "1")
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "sandbox-project-42",
+            "--instance",
+            "anything",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("Compute Engine API"))
+        .stderr(predicate::str::contains("hint:"));
+}
+
+#[test]
+fn add_without_gcloud_points_at_the_installer() {
+    let env = setup();
+    let missing = env.config_dir.join("no-such-gcloud");
+    hpds(&env)
+        .env("HPDS_GCLOUD", &missing)
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "p",
+            "--instance",
+            "i",
+            "--zone",
+            "z",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "https://cloud.google.com/sdk/docs/install",
+        ))
+        .stderr(predicate::str::contains("hint:"));
+    assert!(!registry_path(&env).exists());
+}
+
+#[test]
+fn add_with_invalid_credentials_non_interactive_errors_without_login() {
+    let env = setup();
+    hpds(&env)
+        .env("GCLOUD_TOKEN_EXIT", "1")
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "p",
+            "--instance",
+            "i",
+            "--zone",
+            "z",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("alice-example@example.org"))
+        .stderr(predicate::str::contains("gcloud auth login"));
+    let log = gcloud_log(&env);
+    assert!(
+        !log.iter().any(|line| line == "gcloud auth login"),
+        "log was: {log:?}"
+    );
+    assert!(!registry_path(&env).exists());
+}
+
+#[test]
+fn add_without_an_active_account_non_interactive_errors() {
+    let env = setup();
+    hpds(&env)
+        .env("GCLOUD_ACCOUNT", "")
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "p",
+            "--instance",
+            "i",
+            "--zone",
+            "z",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("gcloud auth login"));
+}
+
+#[test]
+fn add_refuses_to_replace_a_saved_nickname_without_force() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "lorem-ipsum-study",
+            "--instance",
+            "delta",
+            "--zone",
+            "us-east1-b",
+            "--name",
+            "alpha",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("alpha"))
+        .stderr(predicate::str::contains("--force"));
+    assert_eq!(
+        saved(&env, "alpha"),
+        Some((
+            "example-lab-analysis".into(),
+            "us-west1-b".into(),
+            "alpha-workbench".into()
+        ))
+    );
+}
+
+#[test]
+fn add_with_force_replaces_a_saved_nickname() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "lorem-ipsum-study",
+            "--instance",
+            "delta",
+            "--zone",
+            "us-east1-b",
+            "--name",
+            "alpha",
+            "--force",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        saved(&env, "alpha"),
+        Some((
+            "lorem-ipsum-study".into(),
+            "us-east1-b".into(),
+            "delta".into()
+        ))
+    );
+    assert!(saved(&env, "beta").is_some());
+}
+
+#[test]
+fn add_rejects_an_empty_nickname() {
+    let env = setup();
+    hpds(&env)
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "p",
+            "--instance",
+            "i",
+            "--zone",
+            "z",
+            "--name",
+            "  ",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("hint:"));
+    assert!(!registry_path(&env).exists());
+}
+
+#[test]
+fn a_malformed_registry_names_its_path() {
+    let env = setup();
+    write_registry(&env, "[instances.alpha\n");
+    hpds(&env)
+        .args(["gcp", "remove", "alpha"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("gcp.toml"))
+        .stderr(predicate::str::contains("hint:"));
+}
+
+#[test]
+fn remove_forgets_one_nickname_without_calling_gcloud() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args(["gcp", "remove", "alpha"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("alpha"));
+    assert_eq!(saved(&env, "alpha"), None);
+    assert!(saved(&env, "beta").is_some());
+    assert!(
+        gcloud_log(&env).is_empty(),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+}
+
+#[test]
+fn remove_of_an_unknown_nickname_lists_the_saved_ones() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args(["gcp", "remove", "gamma"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("gamma"))
+        .stderr(predicate::str::contains("alpha, beta"));
+}
+
+#[test]
+fn remove_with_nothing_saved_points_at_add() {
+    let env = setup();
+    hpds(&env)
+        .args(["gcp", "remove", "alpha"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("hpds gcp add"));
+}
+
+#[test]
+fn remove_without_a_nickname_non_interactive_asks_for_one() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args(["gcp", "remove"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("non-interactively"));
+    assert!(saved(&env, "alpha").is_some());
+}

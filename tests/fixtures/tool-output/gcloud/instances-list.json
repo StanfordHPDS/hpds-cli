@@ -1,0 +1,64 @@
+[
+  {
+    "canIpForward": false,
+    "cpuPlatform": "Intel Cascade Lake",
+    "creationTimestamp": "2024-03-02T10:14:27.123-08:00",
+    "deletionProtection": false,
+    "disks": [
+      {
+        "autoDelete": true,
+        "boot": true,
+        "deviceName": "persistent-disk-0",
+        "diskSizeGb": "100",
+        "index": 0,
+        "interface": "SCSI",
+        "kind": "compute#attachedDisk",
+        "mode": "READ_WRITE",
+        "source": "https://www.googleapis.com/compute/v1/projects/example-lab-analysis/zones/us-west1-b/disks/alpha-workbench",
+        "type": "PERSISTENT"
+      }
+    ],
+    "id": "1234567890123456789",
+    "kind": "compute#instance",
+    "labelFingerprint": "42WmSpB8rSM=",
+    "machineType": "https://www.googleapis.com/compute/v1/projects/example-lab-analysis/zones/us-west1-b/machineTypes/n2-standard-8",
+    "name": "alpha-workbench",
+    "networkInterfaces": [
+      {
+        "kind": "compute#networkInterface",
+        "name": "nic0",
+        "network": "https://www.googleapis.com/compute/v1/projects/example-lab-analysis/global/networks/default",
+        "networkIP": "10.138.0.2"
+      }
+    ],
+    "scheduling": {
+      "automaticRestart": true,
+      "onHostMaintenance": "MIGRATE",
+      "preemptible": false
+    },
+    "selfLink": "https://www.googleapis.com/compute/v1/projects/example-lab-analysis/zones/us-west1-b/instances/alpha-workbench",
+    "status": "RUNNING",
+    "zone": "https://www.googleapis.com/compute/v1/projects/example-lab-analysis/zones/us-west1-b"
+  },
+  {
+    "creationTimestamp": "2024-05-19T08:01:55.987-07:00",
+    "id": "9876543210987654321",
+    "kind": "compute#instance",
+    "lastStopTimestamp": "2024-11-01T17:30:00.000-07:00",
+    "machineType": "https://www.googleapis.com/compute/v1/projects/example-lab-analysis/zones/us-central1-a/machineTypes/e2-standard-4",
+    "name": "beta-gpu-box",
+    "selfLink": "https://www.googleapis.com/compute/v1/projects/example-lab-analysis/zones/us-central1-a/instances/beta-gpu-box",
+    "status": "TERMINATED",
+    "zone": "https://www.googleapis.com/compute/v1/projects/example-lab-analysis/zones/us-central1-a"
+  },
+  {
+    "creationTimestamp": "2024-06-07T12:00:00.000-07:00",
+    "id": "5555555555555555555",
+    "kind": "compute#instance",
+    "machineType": "https://www.googleapis.com/compute/v1/projects/example-lab-analysis/zones/us-west1-c/machineTypes/e2-medium",
+    "name": "alpha-workbench",
+    "selfLink": "https://www.googleapis.com/compute/v1/projects/example-lab-analysis/zones/us-west1-c/instances/alpha-workbench",
+    "status": "SUSPENDED",
+    "zone": "https://www.googleapis.com/compute/v1/projects/example-lab-analysis/zones/us-west1-c"
+  }
+]

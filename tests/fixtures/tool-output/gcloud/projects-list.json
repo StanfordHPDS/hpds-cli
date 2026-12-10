@@ -1,0 +1,30 @@
+[
+  {
+    "createTime": "2023-04-11T17:02:33.418Z",
+    "lifecycleState": "ACTIVE",
+    "name": "Example Lab Analysis",
+    "projectId": "example-lab-analysis",
+    "projectNumber": "104857600123"
+  },
+  {
+    "createTime": "2024-01-09T21:45:10.002Z",
+    "lifecycleState": "ACTIVE",
+    "name": "sandbox-project-42",
+    "projectId": "sandbox-project-42",
+    "projectNumber": "209715200456"
+  },
+  {
+    "createTime": "2022-08-30T09:12:00.551Z",
+    "labels": {
+      "team": "example-team"
+    },
+    "lifecycleState": "ACTIVE",
+    "name": "Lorem Ipsum Study",
+    "parent": {
+      "id": "314159265358",
+      "type": "folder"
+    },
+    "projectId": "lorem-ipsum-study",
+    "projectNumber": "314159265789"
+  }
+]
