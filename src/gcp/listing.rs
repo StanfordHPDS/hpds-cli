@@ -314,6 +314,18 @@ mod tests {
     }
 
     #[test]
+    fn errors_that_only_name_the_compute_host_are_not_a_disabled_api() {
+        let connectivity = "ERROR: (gcloud.compute.instances.list) There was a problem refreshing \
+            your current auth tokens: HTTPSConnectionPool(host='compute.googleapis.com', port=443): \
+            Max retries exceeded with url: /compute/v1/projects/example-lab-analysis/aggregated/instances";
+        let quota = "ERROR: (gcloud.compute.instances.list) Quota exceeded for quota metric \
+            'Read requests' and limit 'Read requests per minute' of service \
+            'compute.googleapis.com' for consumer 'project_number:104857600123'.";
+        assert!(!compute_api_disabled(connectivity));
+        assert!(!compute_api_disabled(quota));
+    }
+
+    #[test]
     fn name_and_zone_choose_one_instance() {
         let list = fixture_instances();
         let choice = choose_instance(

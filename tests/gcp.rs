@@ -5,8 +5,10 @@
 //! as a second line of defense. The shim logs its argv to
 //! `$GCLOUD_SHIM_LOG` and answers from the synthetic fixtures under
 //! `tests/fixtures/tool-output/gcloud/`, driven by env vars
-//! (`GCLOUD_ACCOUNT`, `GCLOUD_TOKEN_EXIT`, `GCLOUD_INSTANCES`,
-//! `GCLOUD_INSTANCES_EXIT`). `HPDS_CONFIG_DIR` points at a temp dir so the
+//! (`GCLOUD_ACCOUNT`, `GCLOUD_TOKEN_EXIT`, `GCLOUD_PROJECTS`,
+//! `GCLOUD_INSTANCES`, `GCLOUD_INSTANCES_EXIT`, and `GCLOUD_SIDE_ENTRY`,
+//! which the instance listing appends to the registry to stand in for a
+//! concurrent `hpds gcp add`). `HPDS_CONFIG_DIR` points at a temp dir so the
 //! registry never touches the developer's config.
 //!
 //! Unix-only: a script shim cannot stand in for `gcloud.cmd` on Windows.
@@ -39,10 +41,13 @@ case "$1 $2" in
     exit "$GCLOUD_TOKEN_EXIT"
     ;;
   "projects list")
-    cat "$GCLOUD_FIXTURES/projects-list.json"
+    cat "$GCLOUD_FIXTURES/${GCLOUD_PROJECTS:-projects-list.json}"
     exit 0
     ;;
   "compute instances")
+    if [ -n "$GCLOUD_SIDE_ENTRY" ]; then
+      printf '%s\n' "$GCLOUD_SIDE_ENTRY" >> "$HPDS_CONFIG_DIR/gcp.toml"
+    fi
     if [ "${GCLOUD_INSTANCES_EXIT:-0}" = 0 ]; then
       cat "$GCLOUD_FIXTURES/${GCLOUD_INSTANCES:-instances-list.json}"
       exit 0
@@ -293,6 +298,7 @@ fn add_in_a_project_without_compute_explains() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("Compute Engine API"))
+        .stderr(predicate::str::contains("has not been used in project"))
         .stderr(predicate::str::contains("hint:"));
 }
 
@@ -339,6 +345,9 @@ fn add_with_invalid_credentials_non_interactive_errors_without_login() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("alice-example@example.org"))
+        .stderr(predicate::str::contains(
+            "does not have any valid credentials",
+        ))
         .stderr(predicate::str::contains("gcloud auth login"));
     let log = gcloud_log(&env);
     assert!(
@@ -512,6 +521,85 @@ fn remove_without_a_nickname_non_interactive_asks_for_one() {
         .args(["gcp", "remove"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("non-interactively"));
+        .stderr(predicate::str::contains("non-interactively"))
+        .stderr(predicate::str::contains("alpha, beta"))
+        .stderr(predicate::str::contains("hpds gcp remove <NICK>"));
+    assert!(saved(&env, "alpha").is_some());
+}
+
+#[test]
+fn add_with_no_visible_projects_errors() {
+    let env = setup();
+    hpds(&env)
+        .env("GCLOUD_PROJECTS", "projects-list-empty.json")
+        .args(["gcp", "add"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("cannot see any GCP projects"))
+        .stderr(predicate::str::contains("hint:"));
+    assert!(!registry_path(&env).exists());
+}
+
+#[test]
+fn re_adding_an_identical_entry_succeeds_without_force() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "example-lab-analysis",
+            "--instance",
+            "alpha-workbench",
+            "--zone",
+            "us-west1-b",
+            "--name",
+            "alpha",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("hpds gcp ssh alpha"));
+    assert_eq!(
+        saved(&env, "alpha"),
+        Some((
+            "example-lab-analysis".into(),
+            "us-west1-b".into(),
+            "alpha-workbench".into()
+        ))
+    );
+    assert!(saved(&env, "beta").is_some());
+}
+
+#[test]
+fn add_keeps_an_entry_saved_while_it_was_running() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env(
+            "GCLOUD_SIDE_ENTRY",
+            "[instances.gamma]\nproject = \"lorem-ipsum-study\"\nzone = \"us-east1-b\"\ninstance = \"gamma-box\"",
+        )
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "example-lab-analysis",
+            "--instance",
+            "beta-gpu-box",
+            "--name",
+            "delta",
+        ])
+        .assert()
+        .success();
+    assert!(saved(&env, "delta").is_some());
+    assert_eq!(
+        saved(&env, "gamma"),
+        Some((
+            "lorem-ipsum-study".into(),
+            "us-east1-b".into(),
+            "gamma-box".into()
+        ))
+    );
     assert!(saved(&env, "alpha").is_some());
 }

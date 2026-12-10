@@ -32,6 +32,19 @@ pub trait CommandRunner {
     /// process could not be spawned; a process that ran and failed comes
     /// back as `Ok` with `success: false`.
     fn run(&self, program: &str, args: &[&str]) -> anyhow::Result<CommandOutput>;
+
+    /// [`CommandRunner::run`] for a program named by an OS string, such as
+    /// a path from the environment that need not be UTF-8. The default
+    /// passes a UTF-8 name to `run` and refuses any other.
+    fn run_os(&self, program: &OsStr, args: &[&str]) -> anyhow::Result<CommandOutput> {
+        let name = program.to_str().ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot run `{}`: the path is not valid UTF-8",
+                program.to_string_lossy()
+            )
+        })?;
+        self.run(name, args)
+    }
 }
 
 /// The real thing: spawns processes and searches the actual `PATH`.

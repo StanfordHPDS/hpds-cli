@@ -40,7 +40,7 @@ fn gcloud_program_from(override_path: Option<OsString>) -> OsString {
 /// is a live access token, so the runner must not record command output
 /// anywhere (use [`crate::install::SystemRunner`], not a logging runner).
 pub(crate) struct Gcloud<'a> {
-    program: String,
+    program: OsString,
     runner: &'a dyn CommandRunner,
 }
 
@@ -56,6 +56,8 @@ pub(crate) enum GcloudState {
     InvalidCredentials {
         /// The active account.
         account: String,
+        /// The first line of gcloud's complaint, when it gave one.
+        detail: Option<String>,
     },
     /// The active account can get an access token.
     Ready {
@@ -72,7 +74,7 @@ impl GcloudState {
                 Some("the Google Cloud CLI (`gcloud`) is not installed or not on PATH".to_string())
             }
             GcloudState::NoAccount => Some("gcloud is not logged in to any account".to_string()),
-            GcloudState::InvalidCredentials { account } => Some(format!(
+            GcloudState::InvalidCredentials { account, .. } => Some(format!(
                 "gcloud's login for {account} does not work (it may have expired)"
             )),
             GcloudState::Ready { .. } => None,
@@ -138,7 +140,7 @@ fn active_account(stdout: &str) -> Option<String> {
 
 impl<'a> Gcloud<'a> {
     /// `program` run through `runner`.
-    pub(crate) fn new(program: impl Into<String>, runner: &'a dyn CommandRunner) -> Self {
+    pub(crate) fn new(program: impl Into<OsString>, runner: &'a dyn CommandRunner) -> Self {
         Self {
             program: program.into(),
             runner,
@@ -152,24 +154,26 @@ impl<'a> Gcloud<'a> {
 
     /// Run gcloud with `args`, capturing its output.
     pub(crate) fn run(&self, args: &[&str]) -> anyhow::Result<CommandOutput> {
-        self.runner.run(&self.program, args)
+        self.runner.run(&self.program.to_string_lossy(), args)
     }
 
     /// Run gcloud with `args` attached to the terminal (inherited stdin,
     /// stdout, and stderr), for commands the user interacts with. Returns
     /// whether it exited successfully.
-    pub(crate) fn run_interactive(&self, args: &[&str]) -> anyhow::Result<bool> {
+    pub(crate) fn run_interactive(
+        &self,
+        args: &[&str],
+    ) -> anyhow::Result<std::process::ExitStatus> {
         // Spawn what the runner's PATH search resolves, as captured runs
         // do, so `gcloud.cmd` is found on Windows.
         let resolved = self
             .runner
-            .which(&self.program)
+            .which(&self.program.to_string_lossy())
             .map(std::path::PathBuf::into_os_string)
-            .unwrap_or_else(|| OsString::from(&self.program));
+            .unwrap_or_else(|| self.program.clone());
         std::process::Command::new(resolved)
             .args(args)
             .status()
-            .map(|status| status.success())
             .with_context(|| format!("could not run `gcloud {}`", args.join(" ")))
             .hint(format!(
                 "check that the Google Cloud CLI is installed ({INSTALL_URL}), then retry"
@@ -206,7 +210,10 @@ impl<'a> Gcloud<'a> {
         Ok(if token.success {
             GcloudState::Ready { account }
         } else {
-            GcloudState::InvalidCredentials { account }
+            GcloudState::InvalidCredentials {
+                account,
+                detail: None,
+            }
         })
     }
 
@@ -276,6 +283,7 @@ pub(crate) fn ensure_ready(
 #[cfg(test)]
 mod tests {
     use std::collections::{HashMap, VecDeque};
+    use std::ffi::OsStr;
     use std::path::PathBuf;
     use std::sync::Mutex;
 
@@ -430,11 +438,39 @@ mod tests {
             let runner = ScriptedRunner::default()
                 .answer(AUTH_LIST, vec![ok(ACCOUNT)])
                 .answer(TOKEN, vec![failed(stderr)]);
-            assert_eq!(
-                gcloud(&runner).credentials().unwrap(),
-                GcloudState::InvalidCredentials { account: account() }
+            assert!(
+                matches!(
+                    gcloud(&runner).credentials().unwrap(),
+                    GcloudState::InvalidCredentials { account: got, .. } if got == account()
+                ),
+                "stderr was: {stderr}"
             );
         }
+    }
+
+    #[test]
+    fn invalid_credentials_carry_the_first_line_of_gcloud_stderr() {
+        let detail = |stderr: &str| {
+            let runner = ScriptedRunner::default()
+                .answer(AUTH_LIST, vec![ok(ACCOUNT)])
+                .answer(TOKEN, vec![failed(stderr)]);
+            match gcloud(&runner).credentials().unwrap() {
+                GcloudState::InvalidCredentials { detail, .. } => detail,
+                other => panic!("expected invalid credentials, got {other:?}"),
+            }
+        };
+        assert_eq!(
+            detail(NO_CREDENTIALS).as_deref(),
+            Some(
+                "Your current active account [alice-example@example.org] does not have any valid credentials"
+            )
+        );
+        let expired = detail(EXPIRED).unwrap();
+        assert!(
+            expired.starts_with("There was a problem refreshing your current auth tokens"),
+            "detail was: {expired}"
+        );
+        assert_eq!(detail("\n  \n"), None);
     }
 
     #[test]
@@ -458,7 +494,10 @@ mod tests {
     #[test]
     fn preflight_decisions() {
         let ready = GcloudState::Ready { account: account() };
-        let invalid = GcloudState::InvalidCredentials { account: account() };
+        let invalid = GcloudState::InvalidCredentials {
+            account: account(),
+            detail: None,
+        };
         for can_prompt in [true, false] {
             assert_eq!(preflight_step(&ready, can_prompt), PreflightStep::Proceed);
             assert_eq!(
@@ -481,10 +520,24 @@ mod tests {
     #[test]
     fn problems_describe_each_failure() {
         assert_eq!(GcloudState::Ready { account: account() }.problem(), None);
-        let invalid = GcloudState::InvalidCredentials { account: account() }
-            .problem()
-            .unwrap();
+        let invalid = GcloudState::InvalidCredentials {
+            account: account(),
+            detail: None,
+        }
+        .problem()
+        .unwrap();
         assert!(invalid.contains(&account()), "problem was: {invalid}");
+        let detailed = GcloudState::InvalidCredentials {
+            account: account(),
+            detail: Some("Max retries exceeded".into()),
+        }
+        .problem()
+        .unwrap();
+        assert!(detailed.contains(&account()), "problem was: {detailed}");
+        assert!(
+            detailed.contains("Max retries exceeded"),
+            "problem was: {detailed}"
+        );
         assert!(GcloudState::NoAccount.problem().is_some());
         assert!(GcloudState::NotInstalled.problem().is_some());
     }
@@ -553,6 +606,10 @@ mod tests {
         assert_eq!(asked, Some(GcloudState::NoAccount));
         let out = render_error(&err, false);
         assert!(out.contains("gcloud auth login"), "out was: {out}");
+        // The caller showed the problem when it asked; the error must not
+        // repeat the same sentence.
+        let problem = GcloudState::NoAccount.problem().unwrap();
+        assert!(!out.contains(&problem), "out was: {out}");
     }
 
     #[test]
@@ -626,6 +683,132 @@ mod tests {
         assert!(out.contains("Compute Engine API"), "out was: {out}");
         assert!(out.contains("sandbox-project-42"), "out was: {out}");
         assert!(out.contains("hint:"), "out was: {out}");
+        assert!(
+            out.contains("has not been used in project 209715200456"),
+            "gcloud's own output must stay in the error, out was: {out}"
+        );
+    }
+
+    #[test]
+    fn a_quota_error_naming_the_compute_service_is_not_a_disabled_api() {
+        let quota = "ERROR: (gcloud.compute.instances.list) Quota exceeded for quota metric \
+            'Read requests' of service 'compute.googleapis.com' for consumer 'project_number:1'.";
+        let runner = ScriptedRunner::default().answer(
+            "gcloud compute instances list --project example-lab-analysis --format=json",
+            vec![failed(quota)],
+        );
+        let err = gcloud(&runner)
+            .instances("example-lab-analysis")
+            .unwrap_err();
+        let out = render_error(&err, false);
+        assert!(!out.contains("not enabled"), "out was: {out}");
+        assert!(out.contains("Quota exceeded"), "out was: {out}");
+    }
+
+    /// A runner that resolves `which` to a fixed path and records the
+    /// program it is asked to run.
+    #[derive(Default)]
+    struct ResolvingRunner {
+        resolves_to: Option<PathBuf>,
+        programs: Mutex<Vec<OsString>>,
+    }
+
+    impl CommandRunner for ResolvingRunner {
+        fn which(&self, _program: &str) -> Option<PathBuf> {
+            self.resolves_to.clone()
+        }
+
+        fn run(&self, program: &str, _args: &[&str]) -> anyhow::Result<CommandOutput> {
+            self.programs.lock().unwrap().push(program.into());
+            Ok(CommandOutput {
+                success: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+
+        fn run_os(&self, program: &OsStr, _args: &[&str]) -> anyhow::Result<CommandOutput> {
+            self.programs.lock().unwrap().push(program.to_os_string());
+            Ok(CommandOutput {
+                success: true,
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_gcloud_path_reaches_the_runner_intact() {
+        use std::os::unix::ffi::OsStringExt;
+        let program = OsString::from_vec(b"/fixtures/gc\xffloud".to_vec());
+        let runner = ResolvingRunner::default();
+        Gcloud::new(program.clone(), &runner)
+            .run(&["version"])
+            .unwrap();
+        assert_eq!(runner.programs.lock().unwrap().as_slice(), [program]);
+    }
+
+    #[cfg(unix)]
+    fn shim(dir: &std::path::Path, name: &str, exit_code: i32) -> PathBuf {
+        let path = dir.join(name);
+        crate::tools::test_support::write_executable_shim(
+            &path,
+            format!("#!/bin/sh\nexit {exit_code}\n"),
+        );
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_interactive_reports_a_successful_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = shim(dir.path(), "gcloud", 0);
+        let status = Gcloud::new(program, &crate::install::SystemRunner)
+            .run_interactive(&["auth", "login"])
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_interactive_keeps_the_exit_code_of_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = shim(dir.path(), "gcloud", 3);
+        let status = Gcloud::new(program, &crate::install::SystemRunner)
+            .run_interactive(&["auth", "login"])
+            .unwrap();
+        assert!(!status.success());
+        assert_eq!(status.code(), Some(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_interactive_of_a_missing_program_is_an_error_with_a_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = Gcloud::new(
+            dir.path().join("no-such-gcloud"),
+            &crate::install::SystemRunner,
+        )
+        .run_interactive(&["auth", "login"])
+        .unwrap_err();
+        let out = render_error(&err, false);
+        assert!(out.contains("gcloud auth login"), "out was: {out}");
+        assert!(out.contains("hint:"), "out was: {out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_interactive_spawns_what_the_runner_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = ResolvingRunner {
+            resolves_to: Some(shim(dir.path(), "gcloud.cmd", 0)),
+            ..ResolvingRunner::default()
+        };
+        let status = Gcloud::new("hpds-test-gcloud-not-on-path", &runner)
+            .run_interactive(&["auth", "login"])
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]

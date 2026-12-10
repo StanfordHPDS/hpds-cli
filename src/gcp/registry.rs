@@ -221,7 +221,10 @@ pub(crate) enum SavedChoice {
 pub(crate) fn resolve_saved(
     registry: &Registry,
     nickname: Option<&str>,
+    can_prompt: bool,
+    usage: &str,
 ) -> anyhow::Result<SavedChoice> {
+    let _ = (can_prompt, usage);
     if registry.is_empty() {
         return Err(anyhow::anyhow!("no GCP instances are saved"))
             .hint("save one with `hpds gcp add`");
@@ -256,8 +259,9 @@ pub(crate) fn pick_saved(
     registry: &Registry,
     nickname: Option<&str>,
     prompt: &str,
+    usage: &str,
 ) -> anyhow::Result<String> {
-    match resolve_saved(registry, nickname)? {
+    match resolve_saved(registry, nickname, ui::can_prompt(), usage)? {
         SavedChoice::Named(nickname) => Ok(nickname),
         SavedChoice::Pick(options) => Ok(ui::select(prompt, options)?.nickname),
     }
@@ -267,6 +271,8 @@ pub(crate) fn pick_saved(
 mod tests {
     use super::*;
     use crate::ui::render_error;
+
+    const USAGE: &str = "hpds gcp remove <NICK>";
 
     fn entry(project: &str, zone: &str, instance: &str) -> SavedInstance {
         SavedInstance {
@@ -442,7 +448,7 @@ mod tests {
     #[test]
     fn a_saved_nickname_resolves_by_name() {
         assert_eq!(
-            resolve_saved(&two_entries(), Some("beta")).unwrap(),
+            resolve_saved(&two_entries(), Some("beta"), false, USAGE).unwrap(),
             SavedChoice::Named("beta".into())
         );
     }
@@ -450,7 +456,7 @@ mod tests {
     #[test]
     fn no_nickname_offers_every_saved_entry() {
         assert_eq!(
-            resolve_saved(&two_entries(), None).unwrap(),
+            resolve_saved(&two_entries(), None, true, USAGE).unwrap(),
             SavedChoice::Pick(vec![
                 SavedOption {
                     nickname: "alpha".into(),
@@ -466,7 +472,7 @@ mod tests {
 
     #[test]
     fn an_unknown_nickname_lists_the_saved_ones() {
-        let err = resolve_saved(&two_entries(), Some("gamma")).unwrap_err();
+        let err = resolve_saved(&two_entries(), Some("gamma"), true, USAGE).unwrap_err();
         let out = render_error(&err, false);
         assert!(out.contains("gamma"), "out was: {out}");
         assert!(out.contains("alpha, beta"), "out was: {out}");
@@ -475,9 +481,108 @@ mod tests {
     #[test]
     fn an_empty_registry_points_at_add() {
         for nickname in [None, Some("alpha")] {
-            let err = resolve_saved(&Registry::default(), nickname).unwrap_err();
+            let err = resolve_saved(&Registry::default(), nickname, true, USAGE).unwrap_err();
             let out = render_error(&err, false);
             assert!(out.contains("hpds gcp add"), "out was: {out}");
         }
+    }
+
+    #[test]
+    fn no_nickname_without_a_prompt_lists_the_saved_ones_and_the_usage() {
+        let err = resolve_saved(&two_entries(), None, false, USAGE).unwrap_err();
+        let out = render_error(&err, false);
+        assert!(out.contains("non-interactively"), "out was: {out}");
+        assert!(out.contains("alpha, beta"), "out was: {out}");
+        assert!(out.contains("hpds gcp remove <NICK>"), "out was: {out}");
+    }
+
+    #[test]
+    fn nicknames_must_not_start_with_a_dash_or_hold_control_characters() {
+        for bad in ["-x", "--force", "a\tb", "line\nbreak", "bell\u{7}"] {
+            let err = validate_nickname(bad).unwrap_err();
+            let out = render_error(&err, false);
+            assert!(out.contains("hint:"), "nickname {bad:?}, out was: {out}");
+        }
+        assert_eq!(validate_nickname("alpha-1").unwrap(), "alpha-1");
+        assert_eq!(validate_nickname("my box").unwrap(), "my box");
+    }
+
+    #[test]
+    fn entries_with_an_empty_field_are_rejected_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        for field in ["project", "zone", "instance"] {
+            let mut values = vec![
+                ("project", "\"p\""),
+                ("zone", "\"z\""),
+                ("instance", "\"i\""),
+            ];
+            for value in &mut values {
+                if value.0 == field {
+                    value.1 = "\"  \"";
+                }
+            }
+            let body: String = values
+                .iter()
+                .map(|(key, value)| format!("{key} = {value}\n"))
+                .collect();
+            std::fs::write(&path, format!("[instances.alpha]\n{body}")).unwrap();
+            let err = Registry::load(&path).unwrap_err();
+            let out = render_error(&err, false);
+            assert!(out.contains(&path.display().to_string()), "out was: {out}");
+            assert!(out.contains(field), "field {field}, out was: {out}");
+            assert!(out.contains("hint:"), "out was: {out}");
+        }
+    }
+
+    #[test]
+    fn a_nickname_breaking_the_rules_is_rejected_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        std::fs::write(
+            &path,
+            "[instances.\"-x\"]\nproject = \"p\"\nzone = \"z\"\ninstance = \"i\"\n",
+        )
+        .unwrap();
+        let err = Registry::load(&path).unwrap_err();
+        let out = render_error(&err, false);
+        assert!(out.contains(&path.display().to_string()), "out was: {out}");
+        assert!(out.contains("-x"), "out was: {out}");
+        assert!(out.contains("hint:"), "out was: {out}");
+    }
+
+    #[test]
+    fn a_file_that_is_not_utf8_gets_the_fix_or_delete_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        std::fs::write(&path, b"[instances.alpha]\nproject = \"\xff\"\n").unwrap();
+        let err = Registry::load(&path).unwrap_err();
+        let out = render_error(&err, false);
+        assert!(out.contains(&path.display().to_string()), "out was: {out}");
+        assert!(out.contains("delete it to start over"), "out was: {out}");
+        assert!(!out.contains("permissions"), "out was: {out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_writes_through_a_symlinked_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("dotfiles");
+        std::fs::create_dir(&target_dir).unwrap();
+        let target = target_dir.join("gcp.toml");
+        std::fs::write(&target, "").unwrap();
+        let link = dir.path().join(FILE_NAME);
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        two_entries().save(&link).unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link must stay a link"
+        );
+        assert_eq!(Registry::load(&target).unwrap(), two_entries());
     }
 }

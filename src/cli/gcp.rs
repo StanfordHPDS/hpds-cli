@@ -110,10 +110,12 @@ fn add(args: AddArgs) -> anyhow::Result<()> {
             (chosen.name, chosen.zone)
         }
     };
-    let nickname = match name {
-        Some(name) => name,
-        None if can_prompt => registry::validate_nickname(&ui::text("Nickname", &instance)?)?,
-        None => instance.clone(),
+    let nickname = match (name, nickname_step(false, false, can_prompt)) {
+        (Some(name), _) => name,
+        (None, NicknameStep::Prompt) => {
+            registry::validate_nickname(&ui::text("Nickname", &instance)?)?
+        }
+        (None, _) => instance.clone(),
     };
 
     let entry = SavedInstance {
@@ -145,6 +147,31 @@ fn add(args: AddArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Where the nickname for a new entry comes from.
+#[derive(Debug, PartialEq, Eq)]
+enum NicknameStep {
+    /// `--name` gave it.
+    Flag,
+    /// Ask, with the instance name as the default.
+    Prompt,
+    /// Use the instance name without asking.
+    InstanceName,
+}
+
+/// Pure decision for the nickname: `--name` wins, and otherwise the session
+/// asks only when it can prompt and the instance did not come entirely from
+/// flags.
+fn nickname_step(name_given: bool, fully_flagged: bool, can_prompt: bool) -> NicknameStep {
+    let _ = fully_flagged;
+    if name_given {
+        NicknameStep::Flag
+    } else if can_prompt {
+        NicknameStep::Prompt
+    } else {
+        NicknameStep::InstanceName
+    }
+}
+
 /// Say what is wrong with gcloud's credentials and ask whether to log in.
 fn ask_login(state: &GcloudState) -> anyhow::Result<bool> {
     if let Some(problem) = state.problem() {
@@ -155,7 +182,7 @@ fn ask_login(state: &GcloudState) -> anyhow::Result<bool> {
 
 /// Run `gcloud auth login` attached to the terminal.
 fn login(gcloud: &Gcloud<'_>) -> anyhow::Result<()> {
-    if gcloud.run_interactive(&["auth", "login"])? {
+    if gcloud.run_interactive(&["auth", "login"])?.success() {
         Ok(())
     } else {
         Err(anyhow::anyhow!("`gcloud auth login` did not finish"))
@@ -179,7 +206,12 @@ fn pick_project(gcloud: &Gcloud<'_>) -> anyhow::Result<String> {
 fn remove(args: RemoveArgs) -> anyhow::Result<()> {
     let path = Registry::path()?;
     let mut saved = Registry::load(&path)?;
-    let nickname = registry::pick_saved(&saved, args.nickname.as_deref(), "Instance to forget")?;
+    let nickname = registry::pick_saved(
+        &saved,
+        args.nickname.as_deref(),
+        "Instance to forget",
+        "hpds gcp remove <NICK>",
+    )?;
     let entry = saved
         .remove(&nickname)
         .ok_or_else(|| anyhow::anyhow!("no saved GCP instance is named `{nickname}`"))
@@ -189,4 +221,39 @@ fn remove(args: RemoveArgs) -> anyhow::Result<()> {
         "forgot `{nickname}` ({entry}); the VM itself is unchanged"
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_flag_always_supplies_the_nickname() {
+        for fully_flagged in [true, false] {
+            for can_prompt in [true, false] {
+                assert_eq!(
+                    nickname_step(true, fully_flagged, can_prompt),
+                    NicknameStep::Flag
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_fully_flagged_add_never_asks_for_a_nickname() {
+        assert_eq!(nickname_step(false, true, true), NicknameStep::InstanceName);
+        assert_eq!(
+            nickname_step(false, true, false),
+            NicknameStep::InstanceName
+        );
+    }
+
+    #[test]
+    fn a_picked_instance_asks_for_a_nickname_when_it_can() {
+        assert_eq!(nickname_step(false, false, true), NicknameStep::Prompt);
+        assert_eq!(
+            nickname_step(false, false, false),
+            NicknameStep::InstanceName
+        );
+    }
 }
