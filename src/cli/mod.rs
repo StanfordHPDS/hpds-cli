@@ -4,6 +4,7 @@ mod audit;
 mod audit_all;
 mod completions;
 mod config;
+mod gcp;
 mod git;
 mod inbox;
 mod init;
@@ -120,6 +121,14 @@ pub enum Command {
     /// updated work first. --format markdown prints a linked report;
     /// --format json prints a stable schema for scripts.
     Inbox(inbox::InboxArgs),
+    /// Manage lab GCP VM instances by nickname
+    ///
+    /// Saves short nicknames for the lab's Google Cloud VM instances.
+    /// `add` picks a project and instance through `gcloud` and saves it;
+    /// `remove` forgets a saved nickname without touching the VM. Needs the
+    /// Google Cloud CLI, logged in with `gcloud auth login`. Saved
+    /// instances live in gcp.toml in the hpds user config directory.
+    Gcp(gcp::GcpArgs),
     /// Audit the current repo (or the whole org) against lab standards
     ///
     /// With no subcommand, audits the current repo and exits 1 on any
@@ -198,6 +207,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Git(args) => git::run(args),
         Command::Repo(args) => repo::run(args, &global),
         Command::Inbox(args) => inbox::run(args),
+        Command::Gcp(args) => gcp::run(args),
         Command::Audit(args) => audit::run(args, &global),
         Command::Config(args) => config::run(args, &global),
         Command::Completions(args) => completions::run(args),

@@ -28,7 +28,10 @@ pub(crate) fn user_config_path() -> Option<PathBuf> {
     user_config_dir().map(|dir| dir.join("config.toml"))
 }
 
-fn user_config_dir() -> Option<PathBuf> {
+/// The hpds user config directory (`HPDS_CONFIG_DIR` when set, else the
+/// platform config dir for `hpds`). `None` when no home directory can be
+/// determined.
+pub(crate) fn user_config_dir() -> Option<PathBuf> {
     // Internal override so tests can isolate the user-config layer without
     // faking the whole platform home directory. Not documented for users.
     if let Some(dir) = std::env::var_os("HPDS_CONFIG_DIR") {

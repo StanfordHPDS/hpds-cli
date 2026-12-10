@@ -15,6 +15,7 @@ Commands:
   git          Git helpers: sensible defaults and global ignore vaccination
   repo         GitHub repository helpers
   inbox        List open GitHub work waiting on you: review requests, assigned PRs, assigned issues
+  gcp          Manage lab GCP VM instances by nickname
   audit        Audit the current repo (or the whole org) against lab standards
   config       Print the resolved configuration and where each value came from
   completions  Generate shell completions

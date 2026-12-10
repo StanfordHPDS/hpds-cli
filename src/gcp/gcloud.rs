@@ -5,10 +5,12 @@
 
 use std::ffi::OsString;
 
-use crate::install::{CommandOutput, CommandRunner};
+use anyhow::Context;
+
+use crate::install::{CommandOutput, CommandRunner, command_failure};
 use crate::ui::HintExt;
 
-use super::listing::{Project, RemoteInstance};
+use super::listing::{self, Project, RemoteInstance};
 
 /// Where to get the Google Cloud CLI.
 pub(crate) const INSTALL_URL: &str = "https://cloud.google.com/sdk/docs/install";
@@ -27,10 +29,16 @@ pub(crate) fn gcloud_program() -> OsString {
 /// Pure core of [`gcloud_program`], factored out so tests never mutate
 /// process-global environment variables.
 fn gcloud_program_from(override_path: Option<OsString>) -> OsString {
-    todo!()
+    override_path
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| OsString::from("gcloud"))
 }
 
 /// A `gcloud` executable and the runner its captured commands go through.
+///
+/// The credential probe runs `gcloud auth print-access-token`, whose stdout
+/// is a live access token, so the runner must not record command output
+/// anywhere (use [`crate::install::SystemRunner`], not a logging runner).
 pub(crate) struct Gcloud<'a> {
     program: String,
     runner: &'a dyn CommandRunner,
@@ -59,7 +67,30 @@ pub(crate) enum GcloudState {
 impl GcloudState {
     /// A one-line description of what is wrong; `None` when ready.
     pub(crate) fn problem(&self) -> Option<String> {
-        todo!()
+        match self {
+            GcloudState::NotInstalled => {
+                Some("the Google Cloud CLI (`gcloud`) is not installed or not on PATH".to_string())
+            }
+            GcloudState::NoAccount => Some("gcloud is not logged in to any account".to_string()),
+            GcloudState::InvalidCredentials { account } => Some(format!(
+                "gcloud's login for {account} does not work (it may have expired)"
+            )),
+            GcloudState::Ready { .. } => None,
+        }
+    }
+
+    /// The active account when ready, else the hinted error for the state.
+    fn into_account(self) -> anyhow::Result<String> {
+        let problem = self.problem();
+        match (self, problem) {
+            (GcloudState::Ready { account }, _) => Ok(account),
+            (GcloudState::NotInstalled, problem) => {
+                Err(anyhow::anyhow!(problem.unwrap_or_default())).hint(format!(
+                    "install it from {INSTALL_URL}, run `gcloud auth login`, then retry"
+                ))
+            }
+            (_, problem) => Err(anyhow::anyhow!(problem.unwrap_or_default())).hint(LOGIN_HINT),
+        }
     }
 }
 
@@ -77,7 +108,32 @@ pub(crate) enum PreflightStep {
 /// Pure preflight decision: a missing gcloud always fails, broken
 /// credentials offer a login when the session can prompt.
 pub(crate) fn preflight_step(state: &GcloudState, can_prompt: bool) -> PreflightStep {
-    todo!()
+    match state {
+        GcloudState::Ready { .. } => PreflightStep::Proceed,
+        GcloudState::NotInstalled => PreflightStep::Fail,
+        GcloudState::NoAccount | GcloudState::InvalidCredentials { .. } if can_prompt => {
+            PreflightStep::OfferLogin
+        }
+        GcloudState::NoAccount | GcloudState::InvalidCredentials { .. } => PreflightStep::Fail,
+    }
+}
+
+/// Whether `err` is a failure to start a program that does not exist.
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+/// The first non-empty line of `gcloud auth list --format=value(account)`.
+fn active_account(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
 }
 
 impl<'a> Gcloud<'a> {
@@ -103,23 +159,94 @@ impl<'a> Gcloud<'a> {
     /// stdout, and stderr), for commands the user interacts with. Returns
     /// whether it exited successfully.
     pub(crate) fn run_interactive(&self, args: &[&str]) -> anyhow::Result<bool> {
-        todo!()
+        // Spawn what the runner's PATH search resolves, as captured runs
+        // do, so `gcloud.cmd` is found on Windows.
+        let resolved = self
+            .runner
+            .which(&self.program)
+            .map(std::path::PathBuf::into_os_string)
+            .unwrap_or_else(|| OsString::from(&self.program));
+        std::process::Command::new(resolved)
+            .args(args)
+            .status()
+            .map(|status| status.success())
+            .with_context(|| format!("could not run `gcloud {}`", args.join(" ")))
+            .hint(format!(
+                "check that the Google Cloud CLI is installed ({INSTALL_URL}), then retry"
+            ))
     }
 
     /// Probe gcloud's credentials: an active account must exist and be able
     /// to get an access token.
     pub(crate) fn credentials(&self) -> anyhow::Result<GcloudState> {
-        todo!()
+        let listed = match self.run(&[
+            "auth",
+            "list",
+            "--filter=status:ACTIVE",
+            "--format=value(account)",
+        ]) {
+            Ok(output) => output,
+            Err(err) if is_not_found(&err) => return Ok(GcloudState::NotInstalled),
+            Err(err) => {
+                return Err(err).hint(format!(
+                    "check that the Google Cloud CLI is installed correctly ({INSTALL_URL}), then retry"
+                ));
+            }
+        };
+        if !listed.success {
+            return Err(command_failure("`gcloud auth list` failed", &listed))
+                .hint("check that the Google Cloud CLI works with `gcloud info`, then retry");
+        }
+        let Some(account) = active_account(&listed.stdout) else {
+            return Ok(GcloudState::NoAccount);
+        };
+        // The token itself is discarded: only whether gcloud could mint
+        // one matters.
+        let token = self.run(&["auth", "print-access-token"])?;
+        Ok(if token.success {
+            GcloudState::Ready { account }
+        } else {
+            GcloudState::InvalidCredentials { account }
+        })
     }
 
     /// Every project the active account can see.
     pub(crate) fn projects(&self) -> anyhow::Result<Vec<Project>> {
-        todo!()
+        let output = self.run(&["projects", "list", "--format=json"])?;
+        if !output.success {
+            return Err(command_failure("`gcloud projects list` failed", &output)).hint(
+                "check which projects your account can see with `gcloud projects list`, then retry",
+            );
+        }
+        listing::parse_projects(&output.stdout)
+            .hint("update the Google Cloud CLI with `gcloud components update`, then retry")
     }
 
     /// Every VM instance in `project`, across all zones.
     pub(crate) fn instances(&self, project: &str) -> anyhow::Result<Vec<RemoteInstance>> {
-        todo!()
+        let output = self.run(&[
+            "compute",
+            "instances",
+            "list",
+            "--project",
+            project,
+            "--format=json",
+        ])?;
+        if !output.success {
+            if listing::compute_api_disabled(&output.stderr) {
+                return Err(anyhow::anyhow!(
+                    "the Compute Engine API is not enabled in project `{project}`, so it has no VM instances"
+                ))
+                .hint("choose a project that runs VMs with --project, or ask the project's owner to enable compute.googleapis.com");
+            }
+            return Err(command_failure(
+                &format!("`gcloud compute instances list` failed for project `{project}`"),
+                &output,
+            ))
+            .hint("check the project id with `gcloud projects list`, then retry");
+        }
+        listing::parse_instances(&output.stdout)
+            .hint("update the Google Cloud CLI with `gcloud components update`, then retry")
     }
 }
 
@@ -133,7 +260,17 @@ pub(crate) fn ensure_ready(
     ask_login: impl FnOnce(&GcloudState) -> anyhow::Result<bool>,
     login: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<String> {
-    todo!()
+    let state = gcloud.credentials()?;
+    match preflight_step(&state, can_prompt) {
+        PreflightStep::Proceed | PreflightStep::Fail => state.into_account(),
+        PreflightStep::OfferLogin => {
+            if !ask_login(&state)? {
+                return state.into_account();
+            }
+            login()?;
+            gcloud.credentials()?.into_account()
+        }
+    }
 }
 
 #[cfg(test)]

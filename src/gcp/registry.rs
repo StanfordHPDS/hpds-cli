@@ -10,14 +10,21 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::ui::HintExt;
+use crate::install::shell_word;
+use crate::ui::{self, HintExt};
 
 /// The registry's file name inside the user config directory.
 pub(crate) const FILE_NAME: &str = "gcp.toml";
+
+/// The hint for a registry file hpds cannot use.
+const FIX_FILE_HINT: &str = "fix the file by hand (each entry is an `[instances.<nickname>]` table \
+     with project, zone, and instance keys), or delete it to start over";
 
 /// Where one nickname points: a VM instance in a zone of a project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,7 +40,11 @@ pub(crate) struct SavedInstance {
 impl fmt::Display for SavedInstance {
     /// `instance in zone, project project`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        write!(
+            f,
+            "{} in {}, project {}",
+            self.instance, self.zone, self.project
+        )
     }
 }
 
@@ -47,24 +58,69 @@ pub(crate) struct Registry {
 impl Registry {
     /// The registry file: `gcp.toml` in the user config directory.
     pub(crate) fn path() -> anyhow::Result<PathBuf> {
-        todo!()
+        crate::config::user_config_dir()
+            .map(|dir| dir.join(FILE_NAME))
+            .ok_or_else(|| anyhow::anyhow!("could not find the hpds user config directory"))
+            .hint("make sure your home directory is set (HOME, or USERPROFILE on Windows), then retry")
     }
 
     /// Read the registry at `path`; a missing file is an empty registry.
     /// A file that cannot be read or parsed, or that holds an empty
     /// nickname, is an error naming the path.
     pub(crate) fn load(path: &Path) -> anyhow::Result<Self> {
-        todo!()
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("could not read `{}`", path.display()))
+                    .hint("check the file's permissions, then retry");
+            }
+        };
+        let registry: Self = toml::from_str(&text)
+            .with_context(|| format!("could not parse `{}`", path.display()))
+            .hint(FIX_FILE_HINT)?;
+        if registry
+            .instances
+            .keys()
+            .any(|nickname| nickname.trim().is_empty())
+        {
+            return Err(anyhow::anyhow!(
+                "`{}` saves an instance under an empty nickname",
+                path.display()
+            ))
+            .hint(FIX_FILE_HINT);
+        }
+        Ok(registry)
     }
 
     /// Write the registry to `path` atomically, creating its directory.
     pub(crate) fn save(&self, path: &Path) -> anyhow::Result<()> {
-        todo!()
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        let hint = format!("check that `{}` is writable, then retry", dir.display());
+        let text = toml::to_string(self).context("could not serialize the saved GCP instances")?;
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("could not create `{}`", dir.display()))
+            .hint(hint.clone())?;
+        let write = || -> std::io::Result<()> {
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            tmp.write_all(text.as_bytes())?;
+            tmp.persist(path).map_err(|err| err.error)?;
+            Ok(())
+        };
+        write()
+            .with_context(|| format!("could not write `{}`", path.display()))
+            .hint(hint)
     }
 
     /// The instance saved under `nickname`.
     pub(crate) fn get(&self, nickname: &str) -> Option<&SavedInstance> {
-        todo!()
+        self.instances.get(nickname)
     }
 
     /// Save `entry` under `nickname`, returning the entry it replaced.
@@ -73,28 +129,33 @@ impl Registry {
         nickname: String,
         entry: SavedInstance,
     ) -> Option<SavedInstance> {
-        todo!()
+        self.instances.insert(nickname, entry)
     }
 
     /// Forget `nickname`, returning what it pointed at.
     pub(crate) fn remove(&mut self, nickname: &str) -> Option<SavedInstance> {
-        todo!()
+        self.instances.remove(nickname)
     }
 
     /// Every saved nickname, sorted.
     pub(crate) fn nicknames(&self) -> Vec<&str> {
-        todo!()
+        self.instances.keys().map(String::as_str).collect()
     }
 
     /// Whether nothing is saved.
     pub(crate) fn is_empty(&self) -> bool {
-        todo!()
+        self.instances.is_empty()
     }
 }
 
 /// A nickname as typed, trimmed; an empty nickname is an error.
 pub(crate) fn validate_nickname(raw: &str) -> anyhow::Result<String> {
-    todo!()
+    let nickname = raw.trim();
+    if nickname.is_empty() {
+        return Err(anyhow::anyhow!("the nickname is empty"))
+            .hint("pass a nickname with --name, or leave --name out to use the instance name");
+    }
+    Ok(nickname.to_string())
 }
 
 /// What to do when a new entry's nickname is already saved.
@@ -110,13 +171,25 @@ pub(crate) enum ReplaceStep {
 
 /// Pure decision for a nickname that is already saved.
 pub(crate) fn replace_step(force: bool, can_prompt: bool) -> ReplaceStep {
-    todo!()
+    match (force, can_prompt) {
+        (true, _) => ReplaceStep::Replace,
+        (false, true) => ReplaceStep::Ask,
+        (false, false) => ReplaceStep::Refuse,
+    }
 }
 
 /// The error for adding `nickname` when it is already saved and the
 /// session cannot ask whether to replace it.
 pub(crate) fn nickname_taken_error(nickname: &str, existing: &SavedInstance) -> anyhow::Error {
-    todo!()
+    Err::<(), _>(anyhow::anyhow!(
+        "`{nickname}` is already saved ({existing})"
+    ))
+    .hint(format!(
+        "pass --force to replace it, choose another nickname with --name, \
+         or run `hpds gcp remove {}` first",
+        shell_word(nickname)
+    ))
+    .unwrap_err()
 }
 
 /// One saved entry as a picker option: `nickname: instance in zone, ...`.
@@ -130,7 +203,7 @@ pub(crate) struct SavedOption {
 
 impl fmt::Display for SavedOption {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        write!(f, "{}: {}", self.nickname, self.entry)
     }
 }
 
@@ -149,7 +222,32 @@ pub(crate) fn resolve_saved(
     registry: &Registry,
     nickname: Option<&str>,
 ) -> anyhow::Result<SavedChoice> {
-    todo!()
+    if registry.is_empty() {
+        return Err(anyhow::anyhow!("no GCP instances are saved"))
+            .hint("save one with `hpds gcp add`");
+    }
+    match nickname {
+        Some(nickname) if registry.get(nickname).is_some() => {
+            Ok(SavedChoice::Named(nickname.to_string()))
+        }
+        Some(nickname) => Err(anyhow::anyhow!(
+            "no saved GCP instance is named `{nickname}`"
+        ))
+        .hint(format!(
+            "saved nicknames: {}; leave the nickname out to pick one",
+            registry.nicknames().join(", ")
+        )),
+        None => Ok(SavedChoice::Pick(
+            registry
+                .instances
+                .iter()
+                .map(|(nickname, entry)| SavedOption {
+                    nickname: nickname.clone(),
+                    entry: entry.clone(),
+                })
+                .collect(),
+        )),
+    }
 }
 
 /// The nickname of a saved instance: `nickname` when given and saved,
@@ -159,7 +257,10 @@ pub(crate) fn pick_saved(
     nickname: Option<&str>,
     prompt: &str,
 ) -> anyhow::Result<String> {
-    todo!()
+    match resolve_saved(registry, nickname)? {
+        SavedChoice::Named(nickname) => Ok(nickname),
+        SavedChoice::Pick(options) => Ok(ui::select(prompt, options)?.nickname),
+    }
 }
 
 #[cfg(test)]

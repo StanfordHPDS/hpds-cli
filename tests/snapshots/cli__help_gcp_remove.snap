@@ -1,0 +1,29 @@
+---
+source: tests/cli.rs
+expression: "help_output(& [\"gcp\", \"remove\", \"--help\"])"
+---
+Forget a saved GCP VM instance
+
+Removes a nickname from the saved instances. The VM itself is never touched. Without a nickname, pick one of the saved instances.
+
+Usage: hpds gcp remove [OPTIONS] [NICK]
+
+Arguments:
+  [NICK]
+          Nickname of the saved instance to forget (omit to pick one)
+
+Options:
+  -v, --verbose
+          Show more detail (underlying commands, tool names)
+
+  -q, --quiet
+          Suppress all output except errors
+
+      --no-color
+          Disable colored output
+
+      --config <PATH>
+          Use this config file instead of discovering hpds.toml
+
+  -h, --help
+          Print help (see a summary with '-h')

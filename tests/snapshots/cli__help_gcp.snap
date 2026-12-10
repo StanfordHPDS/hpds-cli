@@ -1,0 +1,30 @@
+---
+source: tests/cli.rs
+expression: "help_output(& [\"gcp\", \"--help\"])"
+---
+Manage lab GCP VM instances by nickname
+
+Saves short nicknames for the lab's Google Cloud VM instances. `add` picks a project and instance through `gcloud` and saves it; `remove` forgets a saved nickname without touching the VM. Needs the Google Cloud CLI, logged in with `gcloud auth login`. Saved instances live in gcp.toml in the hpds user config directory.
+
+Usage: hpds gcp [OPTIONS] <COMMAND>
+
+Commands:
+  add     Save a GCP VM instance under a nickname
+  remove  Forget a saved GCP VM instance
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -v, --verbose
+          Show more detail (underlying commands, tool names)
+
+  -q, --quiet
+          Suppress all output except errors
+
+      --no-color
+          Disable colored output
+
+      --config <PATH>
+          Use this config file instead of discovering hpds.toml
+
+  -h, --help
+          Print help (see a summary with '-h')

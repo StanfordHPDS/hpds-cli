@@ -5,6 +5,7 @@
 
 use std::fmt;
 
+use anyhow::Context;
 use serde::Deserialize;
 
 use crate::ui::HintExt;
@@ -23,7 +24,12 @@ pub(crate) struct Project {
 impl fmt::Display for Project {
     /// The id, followed by the display name in parentheses when it differs.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        match self.name.as_deref().map(str::trim) {
+            Some(name) if !name.is_empty() && name != self.id => {
+                write!(f, "{} ({name})", self.id)
+            }
+            _ => f.write_str(&self.id),
+        }
     }
 }
 
@@ -41,32 +47,74 @@ pub(crate) struct RemoteInstance {
 impl fmt::Display for RemoteInstance {
     /// `name (zone, STATUS)`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!()
+        write!(f, "{} ({}, {})", self.name, self.zone, self.status)
     }
+}
+
+/// The fields of one `gcloud compute instances list` entry that hpds reads.
+#[derive(Deserialize)]
+struct RawInstance {
+    name: String,
+    zone: String,
+    #[serde(default)]
+    status: Option<String>,
 }
 
 /// Parse `gcloud projects list --format=json`, sorted by project id.
 pub(crate) fn parse_projects(json: &str) -> anyhow::Result<Vec<Project>> {
-    todo!()
+    let mut projects: Vec<Project> =
+        serde_json::from_str(json).context("could not read gcloud's project list")?;
+    projects.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(projects)
 }
 
 /// Parse `gcloud compute instances list --format=json`, sorted by name and
 /// then zone.
 pub(crate) fn parse_instances(json: &str) -> anyhow::Result<Vec<RemoteInstance>> {
-    todo!()
+    let raw: Vec<RawInstance> =
+        serde_json::from_str(json).context("could not read gcloud's instance list")?;
+    let mut instances = raw
+        .into_iter()
+        .map(|raw| {
+            let zone = zone_from_url(&raw.zone)
+                .with_context(|| format!("instance `{}` has no zone in gcloud's list", raw.name))?
+                .to_string();
+            let status = raw
+                .status
+                .filter(|status| !status.trim().is_empty())
+                .unwrap_or_else(|| "UNKNOWN".to_string());
+            Ok(RemoteInstance {
+                name: raw.name,
+                zone,
+                status,
+            })
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    instances.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.zone.cmp(&b.zone)));
+    Ok(instances)
 }
 
 /// The zone name at the end of a zone URL such as
 /// `https://www.googleapis.com/compute/v1/projects/p/zones/us-west1-c`.
 /// A bare zone name is returned as it is; `None` when nothing is left.
 pub(crate) fn zone_from_url(url: &str) -> Option<&str> {
-    todo!()
+    url.trim()
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|zone| !zone.is_empty())
 }
 
 /// Whether a failed `gcloud compute instances list` failed because the
 /// Compute Engine API is not enabled in the project.
 pub(crate) fn compute_api_disabled(stderr: &str) -> bool {
-    todo!()
+    [
+        "compute.googleapis.com",
+        "has not been used in project",
+        "SERVICE_DISABLED",
+    ]
+    .iter()
+    .any(|marker| stderr.contains(marker))
 }
 
 /// What the instance flags select from a project's listing.
@@ -89,7 +137,51 @@ pub(crate) fn choose_instance(
     zone: Option<&str>,
     can_prompt: bool,
 ) -> anyhow::Result<InstanceChoice> {
-    todo!()
+    if instances.is_empty() {
+        return Err(anyhow::anyhow!("project `{project}` has no VM instances"))
+            .hint("choose another project with --project, or create an instance in the Google Cloud console first");
+    }
+    let mut matches: Vec<RemoteInstance> = instances
+        .iter()
+        .filter(|instance| name.is_none_or(|name| instance.name == name))
+        .filter(|instance| zone.is_none_or(|zone| instance.zone == zone))
+        .cloned()
+        .collect();
+    match (name, matches.len()) {
+        (Some(name), 0) => {
+            let place = match zone {
+                Some(zone) => format!("project `{project}` (zone `{zone}`)"),
+                None => format!("project `{project}`"),
+            };
+            Err(anyhow::anyhow!("no instance named `{name}` in {place}")).hint(format!(
+                "instances in this project: {}; check --instance and --zone",
+                distinct(instances.iter().map(|instance| instance.name.as_str()))
+            ))
+        }
+        (Some(_), 1) => Ok(InstanceChoice::Chosen(matches.remove(0))),
+        (Some(name), _) if !can_prompt => Err(anyhow::anyhow!(
+            "instance `{name}` exists in more than one zone of project `{project}`: {}",
+            distinct(matches.iter().map(|instance| instance.zone.as_str()))
+        ))
+        .hint("pass --zone to choose one"),
+        (None, 0) => Err(anyhow::anyhow!(
+            "project `{project}` has no VM instances in zone `{}`",
+            zone.unwrap_or_default()
+        ))
+        .hint(format!(
+            "zones with instances: {}; check --zone, or leave it out",
+            distinct(instances.iter().map(|instance| instance.zone.as_str()))
+        )),
+        _ => Ok(InstanceChoice::Pick(matches)),
+    }
+}
+
+/// `items` sorted, deduplicated, and joined with `, `.
+fn distinct<'a>(items: impl Iterator<Item = &'a str>) -> String {
+    let mut items: Vec<&str> = items.collect();
+    items.sort_unstable();
+    items.dedup();
+    items.join(", ")
 }
 
 #[cfg(test)]
