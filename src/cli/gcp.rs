@@ -696,6 +696,7 @@ fn setup(args: SetupArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
+    ui::println(&create::interrupt_note(&new));
     let create_refs: Vec<&str> = create_args.iter().map(String::as_str).collect();
     let status = gcloud.run_interactive(&create_refs)?;
     if !status.success() {
@@ -831,17 +832,7 @@ fn save_new_instance(
         saved.save(path)
     };
     save().map_err(|err| {
-        let save_by_hand = format!(
-            "save it with `hpds gcp add --project {} --instance {} --zone {} --name <NICK>`, \
-             then finish its setup with `hpds gcp update <NICK>`",
-            shell_word(&entry.project),
-            shell_word(&entry.instance),
-            shell_word(&entry.zone)
-        );
-        let hint = match ui::hint_of(&err) {
-            Some(advice) => format!("{advice}; after that, {save_by_hand}"),
-            None => save_by_hand,
-        };
+        let hint = save_by_hand_hint(ui::hint_of(&err).as_deref(), entry);
         Err::<(), _>(anyhow::anyhow!(
             "created `{}` but could not save it as `{nickname}`: {err:#}",
             entry.instance
@@ -851,9 +842,25 @@ fn save_new_instance(
     })
 }
 
+/// What to do when saving the new `entry` failed: the failure's own
+/// `advice`, if any, leading straight into saving the instance by hand
+/// with `hpds gcp add`. A "then retry" in the advice is dropped, since
+/// rerunning `hpds gcp setup` would try to create the instance again.
 fn save_by_hand_hint(advice: Option<&str>, entry: &SavedInstance) -> String {
-    let _ = (advice, entry);
-    todo!()
+    let add = format!(
+        "`hpds gcp add --project {} --instance {} --zone {} --name <NICK>`",
+        shell_word(&entry.project),
+        shell_word(&entry.instance),
+        shell_word(&entry.zone)
+    );
+    let update = "`hpds gcp update <NICK>`";
+    match advice {
+        Some(advice) => {
+            let advice = advice.strip_suffix(", then retry").unwrap_or(advice);
+            format!("{advice}, then save it with {add} and finish its setup with {update}")
+        }
+        None => format!("save it with {add}, then finish its setup with {update}"),
+    }
 }
 
 /// Probe the new instance over ssh until it answers, showing progress, or

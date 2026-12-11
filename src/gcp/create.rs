@@ -443,25 +443,57 @@ pub(crate) fn create_failure(new: &NewInstance, code: Option<i32>) -> anyhow::Er
 /// Whether `line` of a failed `gcloud compute ssh` is gcloud's own
 /// progress or a warning rather than what went wrong.
 fn is_gcloud_chatter(line: &str) -> bool {
-    const PREFIXES: [&str; 5] = [
+    const PREFIXES: [&str; 7] = [
         "Updating project ssh metadata",
         "Updating instance ssh metadata",
         "Waiting for SSH key to propagate",
+        "Using private SSH key",
+        "External IP address was not found",
         "Warning: Permanently added",
         "WARNING:",
     ];
     PREFIXES.iter().any(|prefix| line.starts_with(prefix))
 }
 
-/// What a failed `gcloud compute ssh` says went wrong. gcloud prints ssh's
-/// own complaint first, then (for some failures) a troubleshooting
-/// recommendation, then `ERROR: (gcloud.compute.ssh) [...ssh] exited with
-/// return code [255].`, so the complaint is the last line before the
-/// recommendation or the `ERROR:` line that is not gcloud's progress or a
-/// warning. Without one, gcloud's own error is quoted (see
-/// [`complaint_lines`]).
+/// Whether `line` is gcloud's closing report that ssh failed, which says
+/// only that ssh exited with an error.
+fn is_ssh_exit_report(line: &str) -> bool {
+    line.starts_with("ERROR: (gcloud.compute.ssh)") && line.contains("exited with return code")
+}
+
+/// What a failed `gcloud compute ssh` says went wrong.
+///
+/// gcloud prints ssh's own complaint first, then (for some failures) a
+/// troubleshooting recommendation, then `ERROR: (gcloud.compute.ssh)
+/// [...ssh] exited with return code [255].` Over an IAP tunnel, the
+/// tunnel's own `ERROR: (gcloud.compute.start-iap-tunnel) ...` line comes
+/// before that, often after a warning paragraph. So the first `ERROR:`
+/// line, with the indented lines that continue it, is quoted when it is
+/// anything but that closing report. Otherwise the complaint is the last
+/// line before the recommendation or the closing report that is not
+/// gcloud's progress or a notice, and without one, gcloud's own error is
+/// quoted (see [`complaint_lines`]).
 pub(crate) fn ssh_complaint(stderr: &str) -> Vec<String> {
-    let lines: Vec<&str> = stderr.lines().map(str::trim).collect();
+    let raw: Vec<&str> = stderr.lines().collect();
+    if let Some(start) = raw
+        .iter()
+        .position(|line| line.trim().starts_with("ERROR:"))
+        .filter(|&start| {
+            raw.get(start)
+                .is_some_and(|line| !is_ssh_exit_report(line.trim()))
+        })
+    {
+        // The error and the indented lines that continue it.
+        let error: Vec<&str> = raw
+            .iter()
+            .skip(start)
+            .enumerate()
+            .take_while(|(index, line)| *index == 0 || line.starts_with([' ', '\t']))
+            .map(|(_, line)| *line)
+            .collect();
+        return complaint_lines(&error.join("\n"), 3);
+    }
+    let lines: Vec<&str> = raw.iter().map(|line| line.trim()).collect();
     let end = lines
         .iter()
         .position(|line| line.starts_with("Recommendation:") || line.starts_with("ERROR:"))
@@ -478,9 +510,19 @@ pub(crate) fn ssh_complaint(stderr: &str) -> Vec<String> {
     }
 }
 
+/// One line, printed before the create starts, saying how to check for and
+/// save the instance if the create is interrupted: Ctrl-C ends hpds along
+/// with gcloud, so hpds cannot say it afterwards, and GCP may finish the
+/// create anyway.
 pub(crate) fn interrupt_note(new: &NewInstance) -> String {
-    let _ = new;
-    todo!()
+    let project = shell_word(&new.project);
+    format!(
+        "if this is interrupted, check with `gcloud compute instances list --project {project}` \
+         whether the instance exists, and save it with `hpds gcp add --project {project} \
+         --instance {} --zone {}`",
+        shell_word(&new.instance),
+        shell_word(&new.zone)
+    )
 }
 
 /// The error for a new instance, saved as `nickname`, that did not accept
