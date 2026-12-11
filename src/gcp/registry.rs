@@ -7,6 +7,10 @@
 //! zone = "us-west1-b"
 //! instance = "alpha-workbench"
 //! ```
+//!
+//! People may edit the file by hand. Loading reads only the modeled
+//! fields; saving edits the file as it stands, so comments, key order, and
+//! keys hpds does not know survive.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -49,7 +53,7 @@ impl fmt::Display for SavedInstance {
 }
 
 /// Every saved instance, keyed by nickname.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Registry {
     #[serde(default)]
     instances: BTreeMap<String, SavedInstance>,
@@ -110,8 +114,10 @@ impl Registry {
     }
 
     /// Write the registry to `path` atomically, creating its directory.
-    /// A symlinked registry is replaced at the file it points to, so the
-    /// link stays a link.
+    /// The file as it stands is edited rather than rewritten (see
+    /// [`Registry::apply_to`]), so comments, key order, and unknown keys
+    /// survive. A symlinked registry is replaced at the file it points to,
+    /// so the link stays a link.
     pub(crate) fn save(&self, path: &Path) -> anyhow::Result<()> {
         let is_symlink =
             std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink());
@@ -128,7 +134,21 @@ impl Registry {
             _ => Path::new("."),
         };
         let hint = format!("check that `{}` is writable, then retry", dir.display());
-        let text = toml::to_string(self).context("could not serialize the saved GCP instances")?;
+        let current = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("could not read `{}`", path.display()))
+                    .hint(FIX_FILE_HINT);
+            }
+        };
+        let mut document: toml_edit::DocumentMut = current
+            .parse()
+            .with_context(|| format!("could not parse `{}`", path.display()))
+            .hint(FIX_FILE_HINT)?;
+        self.apply_to(&mut document);
+        let text = document.to_string();
         std::fs::create_dir_all(dir)
             .with_context(|| format!("could not create `{}`", dir.display()))
             .hint(hint.clone())?;
@@ -141,6 +161,64 @@ impl Registry {
         write()
             .with_context(|| format!("could not write `{}`", path.display()))
             .hint(hint)
+    }
+
+    /// Make the `instances` of `document` match this registry: entries it
+    /// lacks are removed, and each saved entry's project, zone, and
+    /// instance are set where they differ. Everything else, such as
+    /// comments, other keys in an entry, and other top-level keys and
+    /// tables, is left as it is. A new entry gets a blank line before it
+    /// unless it is the first thing in the file.
+    fn apply_to(&self, document: &mut toml_edit::DocumentMut) {
+        use toml_edit::{Item, Table};
+
+        let mut empty = document.to_string().trim().is_empty();
+        // New entry tables go after every table already in the file.
+        let mut next_position = last_position(document.as_table()).map_or(0, |last| last + 1);
+        let root = document.as_table_mut();
+        if !root.get("instances").is_some_and(Item::is_table_like) {
+            let mut instances = Table::new();
+            instances.set_implicit(true);
+            root.insert("instances", Item::Table(instances));
+        }
+        let Some(instances) = root.get_mut("instances").and_then(Item::as_table_like_mut) else {
+            return;
+        };
+        let stale: Vec<String> = instances
+            .iter()
+            .map(|(nickname, _)| nickname.to_string())
+            .filter(|nickname| !self.instances.contains_key(nickname))
+            .collect();
+        for nickname in stale {
+            instances.remove(&nickname);
+        }
+        for (nickname, entry) in &self.instances {
+            if !instances.get(nickname).is_some_and(Item::is_table_like) {
+                let mut table = Table::new();
+                table.set_position(Some(next_position));
+                next_position += 1;
+                if !empty {
+                    table.decor_mut().set_prefix("\n");
+                }
+                instances.insert(nickname, Item::Table(table));
+            }
+            empty = false;
+            let Some(table) = instances
+                .get_mut(nickname)
+                .and_then(Item::as_table_like_mut)
+            else {
+                continue;
+            };
+            for (key, value) in [
+                ("project", &entry.project),
+                ("zone", &entry.zone),
+                ("instance", &entry.instance),
+            ] {
+                if table.get(key).and_then(Item::as_str) != Some(value.as_str()) {
+                    table.insert(key, toml_edit::value(value.as_str()));
+                }
+            }
+        }
     }
 
     /// The instance saved under `nickname`.
@@ -187,6 +265,17 @@ impl Registry {
     pub(crate) fn is_empty(&self) -> bool {
         self.instances.is_empty()
     }
+}
+
+/// The largest document position of `table` and the tables below it, if
+/// any has one.
+fn last_position(table: &toml_edit::Table) -> Option<isize> {
+    let below = table.iter().filter_map(|(_, item)| match item {
+        toml_edit::Item::Table(child) => last_position(child),
+        toml_edit::Item::ArrayOfTables(array) => array.iter().filter_map(last_position).max(),
+        _ => None,
+    });
+    table.position().into_iter().chain(below).max()
 }
 
 /// Why `value` cannot be saved as a nickname or as a project, zone, or
