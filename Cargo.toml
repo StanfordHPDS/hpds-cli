@@ -5,7 +5,6 @@ edition = "2024"
 description = "Unified tooling for the Stanford HPDS lab: project templates, machine setup, and repo audits"
 license = "MIT"
 repository = "https://github.com/StanfordHPDS/hpds-cli"
-homepage = "https://github.com/StanfordHPDS/hpds-cli"
 
 [dependencies]
 anstyle = "1.0.14"
