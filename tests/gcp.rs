@@ -110,7 +110,10 @@ case "$1 $2" in
     ;;
   "auth print-access-token")
     if [ "${GCLOUD_TOKEN_EXIT:-0}" = 0 ]; then
-      echo fake-token
+      # Like gcloud, print the token unless --format=none suppresses it.
+      if [ "$3" != "--format=none" ]; then
+        echo fake-token
+      fi
       exit 0
     fi
     cat "$GCLOUD_FIXTURES/auth-print-access-token-no-credentials.stderr" >&2
@@ -258,7 +261,7 @@ fn add_with_every_flag_saves_without_listing() {
     );
     assert!(
         log.iter()
-            .any(|line| line == "gcloud auth print-access-token"),
+            .any(|line| line == "gcloud auth print-access-token --format=none"),
         "log was: {log:?}"
     );
     assert!(
@@ -852,7 +855,9 @@ fn list_shows_each_saved_instance_with_its_status() {
     ));
     // Listing works without a working login, so it skips the preflight.
     assert!(
-        !ran(&env, "gcloud auth print-access-token"),
+        !gcloud_log(&env)
+            .iter()
+            .any(|line| line.starts_with("gcloud auth print-access-token")),
         "log was: {:?}",
         gcloud_log(&env)
     );
@@ -1594,7 +1599,7 @@ fn setup_creates_the_instance_saves_it_waits_for_ssh_and_runs_the_lab_setup() {
     let setup_run = position(&env, GAMMA_SETUP);
     assert!(create < probe && probe < setup_run, "log was: {log:?}");
     assert!(
-        position(&env, "gcloud auth print-access-token") < create,
+        position(&env, "gcloud auth print-access-token --format=none") < create,
         "the preflight must run before the create; log was: {log:?}"
     );
     let at_create = fs::read_to_string(env.log.with_extension("log.at-create")).unwrap_or_default();

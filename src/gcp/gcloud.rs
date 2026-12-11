@@ -430,7 +430,7 @@ mod tests {
     );
 
     const AUTH_LIST: &str = "gcloud auth list --filter=status:ACTIVE --format=value(account)";
-    const TOKEN: &str = "gcloud auth print-access-token";
+    const TOKEN: &str = "gcloud auth print-access-token --format=none";
 
     /// One scripted answer to a command line.
     #[derive(Clone)]
@@ -543,11 +543,26 @@ mod tests {
     fn working_credentials_are_ready() {
         let runner = ScriptedRunner::default()
             .answer(AUTH_LIST, vec![ok(ACCOUNT)])
-            .answer(TOKEN, vec![ok("fake-token\n")]);
+            .answer(TOKEN, vec![ok("")]);
         assert_eq!(
             gcloud(&runner).credentials().unwrap(),
             GcloudState::Ready { account: account() }
         );
+    }
+
+    #[test]
+    fn the_token_probe_prints_no_token_and_counts_only_the_exit_status() {
+        for stdout in ["", "unexpected output\n"] {
+            let runner = ScriptedRunner::default()
+                .answer(AUTH_LIST, vec![ok(ACCOUNT)])
+                .answer(TOKEN, vec![ok(stdout)]);
+            assert_eq!(
+                gcloud(&runner).credentials().unwrap(),
+                GcloudState::Ready { account: account() },
+                "stdout was {stdout:?}"
+            );
+            assert_eq!(runner.calls(), [AUTH_LIST, TOKEN]);
+        }
     }
 
     #[test]
@@ -674,7 +689,7 @@ mod tests {
     fn ensure_ready_returns_the_account_without_asking() {
         let runner = ScriptedRunner::default()
             .answer(AUTH_LIST, vec![ok(ACCOUNT)])
-            .answer(TOKEN, vec![ok("fake-token\n")]);
+            .answer(TOKEN, vec![ok("")]);
         let got = ensure_ready(
             &gcloud(&runner),
             true,
@@ -744,7 +759,7 @@ mod tests {
     fn ensure_ready_logs_in_and_checks_again() {
         let runner = ScriptedRunner::default()
             .answer(AUTH_LIST, vec![ok(ACCOUNT)])
-            .answer(TOKEN, vec![failed(EXPIRED), ok("fake-token\n")]);
+            .answer(TOKEN, vec![failed(EXPIRED), ok("")]);
         let mut logged_in = false;
         let got = ensure_ready(
             &gcloud(&runner),
