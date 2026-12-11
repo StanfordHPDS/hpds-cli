@@ -432,6 +432,133 @@ mod tests {
         );
     }
 
+    const COMMENTED: &str = r#"# Lab VMs, also edited by hand.
+schema = 1
+
+[instances.alpha]
+# the main workbench
+project = "example-lab-analysis"
+zone = "us-west1-b"
+instance = "alpha-workbench"
+note = "shared with the methods group"
+
+[instances.beta]
+project = "example-lab-analysis"
+zone = "us-central1-a"
+instance = "beta-gpu-box"
+
+[settings]
+editor = "vim"
+"#;
+
+    const BETA_BLOCK: &str = "\n[instances.beta]\nproject = \"example-lab-analysis\"\n\
+        zone = \"us-central1-a\"\ninstance = \"beta-gpu-box\"\n";
+
+    fn commented_file() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        std::fs::write(&path, COMMENTED).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn a_new_file_is_written_as_one_table_per_nickname() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        two_entries().save(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[instances.alpha]\n\
+             project = \"example-lab-analysis\"\n\
+             zone = \"us-west1-b\"\n\
+             instance = \"alpha-workbench\"\n\
+             \n\
+             [instances.beta]\n\
+             project = \"example-lab-analysis\"\n\
+             zone = \"us-central1-a\"\n\
+             instance = \"beta-gpu-box\"\n"
+        );
+    }
+
+    #[test]
+    fn saving_unchanged_entries_leaves_the_file_as_it_was() {
+        let (_dir, path) = commented_file();
+        Registry::load(&path).unwrap().save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), COMMENTED);
+    }
+
+    #[test]
+    fn adding_an_entry_keeps_comments_order_and_unknown_keys() {
+        let (_dir, path) = commented_file();
+        let mut registry = Registry::load(&path).unwrap();
+        registry
+            .insert(
+                "gamma".into(),
+                entry("lorem-ipsum-study", "us-east1-b", "gamma-box"),
+            )
+            .unwrap();
+        registry.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(COMMENTED), "text was:\n{text}");
+        assert!(
+            text.ends_with(
+                "\n[instances.gamma]\nproject = \"lorem-ipsum-study\"\nzone = \"us-east1-b\"\n\
+                 instance = \"gamma-box\"\n"
+            ),
+            "text was:\n{text}"
+        );
+        let reloaded = Registry::load(&path).unwrap();
+        assert_eq!(reloaded.nicknames(), ["alpha", "beta", "gamma"]);
+    }
+
+    #[test]
+    fn removing_an_entry_keeps_everything_else() {
+        let (_dir, path) = commented_file();
+        let mut registry = Registry::load(&path).unwrap();
+        registry.remove("beta");
+        registry.save(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            COMMENTED.replace(BETA_BLOCK, "")
+        );
+    }
+
+    #[test]
+    fn replacing_an_entry_changes_only_its_modeled_fields() {
+        let (_dir, path) = commented_file();
+        let mut registry = Registry::load(&path).unwrap();
+        registry
+            .insert(
+                "alpha".into(),
+                entry("example-lab-analysis", "us-west1-c", "alpha-workbench"),
+            )
+            .unwrap();
+        registry.save(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            COMMENTED.replace("zone = \"us-west1-b\"", "zone = \"us-west1-c\"")
+        );
+    }
+
+    #[test]
+    fn inline_entries_are_edited_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let text = "[instances]\nalpha = { project = \"p\", zone = \"z\", instance = \"i\", note = \"n\" }\n";
+        std::fs::write(&path, text).unwrap();
+        let mut registry = Registry::load(&path).unwrap();
+        registry
+            .insert("alpha".into(), entry("p", "z2", "i"))
+            .unwrap();
+        registry.save(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("note = \"n\""), "text was:\n{saved}");
+        assert_eq!(
+            Registry::load(&path).unwrap().get("alpha"),
+            Some(&entry("p", "z2", "i"))
+        );
+    }
+
     #[test]
     fn save_creates_the_config_directory() {
         let dir = tempfile::tempdir().unwrap();

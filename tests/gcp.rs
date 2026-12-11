@@ -2064,3 +2064,59 @@ fn setup_that_cannot_save_keeps_the_registry_hint_and_the_add_hint() {
         ));
     assert!(!ran_ssh(&env), "log was: {:?}", gcloud_log(&env));
 }
+
+const HAND_EDITED: &str = r#"# Lab VMs, also edited by hand.
+schema = 1
+
+[instances.alpha]
+# the main workbench
+project = "example-lab-analysis"
+zone = "us-west1-b"
+instance = "alpha-workbench"
+note = "shared with the methods group"
+
+[instances.beta]
+project = "example-lab-analysis"
+zone = "us-central1-a"
+instance = "beta-gpu-box"
+"#;
+
+#[test]
+fn add_and_remove_keep_comments_and_unknown_keys_in_the_registry() {
+    let env = setup();
+    write_registry(&env, HAND_EDITED);
+    hpds(&env)
+        .args([
+            "gcp",
+            "add",
+            "--project",
+            "lorem-ipsum-study",
+            "--instance",
+            "gamma-box",
+            "--zone",
+            "us-east1-b",
+            "--name",
+            "gamma",
+        ])
+        .assert()
+        .success();
+    let text = fs::read_to_string(registry_path(&env)).unwrap();
+    assert!(text.starts_with(HAND_EDITED), "text was:\n{text}");
+    assert!(saved(&env, "gamma").is_some());
+
+    hpds(&env)
+        .args(["gcp", "remove", "beta"])
+        .assert()
+        .success();
+    let text = fs::read_to_string(registry_path(&env)).unwrap();
+    for kept in [
+        "# Lab VMs, also edited by hand.",
+        "schema = 1",
+        "# the main workbench",
+        "note = \"shared with the methods group\"",
+        "[instances.gamma]",
+    ] {
+        assert!(text.contains(kept), "{kept}: text was:\n{text}");
+    }
+    assert!(!text.contains("beta"), "text was:\n{text}");
+}
