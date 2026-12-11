@@ -38,9 +38,9 @@ fn gcloud_program_from(override_path: Option<OsString>) -> OsString {
 
 /// A `gcloud` executable and the runner its captured commands go through.
 ///
-/// The credential probe runs `gcloud auth print-access-token`, whose stdout
-/// is a live access token, so the runner must not record command output
-/// anywhere (use [`crate::install::SystemRunner`], not a logging runner).
+/// The credential probe runs `gcloud auth print-access-token --format=none`:
+/// `--format=none` keeps the access token off stdout, so the token never
+/// reaches the runner (logging or not), and only the exit status counts.
 pub(crate) struct Gcloud<'a> {
     program: String,
     runner: &'a (dyn CommandRunner + Sync),
@@ -288,9 +288,9 @@ impl<'a> Gcloud<'a> {
         let Some(account) = active_account(&listed.stdout) else {
             return Ok(GcloudState::NoAccount);
         };
-        // The token itself is discarded: only whether gcloud could mint
-        // one matters.
-        let token = self.run(&["auth", "print-access-token"])?;
+        // Only whether gcloud could mint a token matters; `--format=none`
+        // keeps the token itself off stdout, so it never reaches hpds.
+        let token = self.run(&["auth", "print-access-token", "--format=none"])?;
         Ok(if token.success {
             GcloudState::Ready { account }
         } else {
