@@ -61,6 +61,16 @@ impl<T> HintExt<T> for anyhow::Result<T> {
     }
 }
 
+/// The hint an error chain carries (the one attached closest to the
+/// failure, as [`render_error`] shows it), if any, for a caller that wraps
+/// the error in a new one and must keep its advice.
+pub(crate) fn hint_of(err: &anyhow::Error) -> Option<String> {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<Hinted>())
+        .last()
+        .map(|hinted| hinted.innermost().hint.clone())
+}
+
 /// Render an error for the terminal: `error: <message>`, one `caused by:`
 /// line per cause, and a final `hint:` line when the chain carries a hint
 /// attached via [`HintExt::hint`].
@@ -116,6 +126,19 @@ mod tests {
     use anyhow::anyhow;
 
     const ESC: &str = "\x1b[";
+
+    #[test]
+    fn hint_of_returns_the_hint_render_error_shows() {
+        let plain = anyhow!("no hint here");
+        assert_eq!(hint_of(&plain), None);
+        let hinted = Err::<(), _>(anyhow!("inner"))
+            .hint("inner advice")
+            .map_err(|err| err.context("outer"))
+            .hint("outer advice")
+            .unwrap_err();
+        assert_eq!(hint_of(&hinted).as_deref(), Some("inner advice"));
+        assert!(render_error(&hinted, false).ends_with("hint: inner advice"));
+    }
 
     #[test]
     fn renders_error_prefix_for_a_simple_error() {

@@ -1,0 +1,13 @@
+Updating project ssh metadata...done.
+Waiting for SSH key to propagate.
+ssh: connect to host 203.0.113.10 port 22: Connection refused
+Recommendation: To check for possible causes of SSH connectivity issues and get
+recommendations, rerun the ssh command with the --troubleshoot option.
+
+gcloud compute ssh gamma-box --project=example-lab-analysis --zone=us-east1-b --troubleshoot
+
+Or, to investigate an IAP tunneling issue:
+
+gcloud compute ssh gamma-box --project=example-lab-analysis --zone=us-east1-b --troubleshoot --tunnel-through-iap
+
+ERROR: (gcloud.compute.ssh) [/usr/bin/ssh] exited with return code [255].

@@ -292,7 +292,27 @@ A name given to `--org` that matches no organization or user on GitHub is an err
 ### GCP instances
 
 Save short nicknames for the lab's Google Cloud VM instances.
-`hpds gcp add` needs the Google Cloud CLI ([install it](https://cloud.google.com/sdk/docs/install)); when gcloud is not logged in, it offers to run `gcloud auth login` for you.
+The `hpds gcp` commands need the Google Cloud CLI ([install it](https://cloud.google.com/sdk/docs/install)); when gcloud is not logged in, they offer to run `gcloud auth login` for you.
+
+`hpds gcp setup` creates a new instance and sets it up for lab work.
+It asks for the project (from a list you can filter by typing), the instance name, the zone, the machine type, the disk size, and a nickname, offering the lab's defaults: Ubuntu 24.04 LTS on an n1-standard-8 (8 vCPUs, 30 GB of memory) with a 200 GB disk in us-west1-c, saved under the instance name.
+It then shows the `gcloud compute instances create` command and asks before running it, since the instance is billed until you stop or delete it.
+Once the instance exists, hpds saves it, waits until it accepts ssh connections, and runs the lab's setup script on it, showing the script's output as it goes:
+
+```console
+$ hpds gcp setup
+$ hpds gcp setup --project example-lab-analysis --instance gamma-box --name gamma --yes
+$ hpds gcp setup --project example-lab-analysis --instance gamma-box --plan
+```
+
+Each question has a flag: `--project`, `--instance`, `--zone`, `--machine-type`, `--disk-size`, and `--name`.
+`--yes` uses the defaults for anything not given and creates the instance without asking, and `--plan` prints the create command without creating anything.
+Outside an interactive terminal, `--project`, `--instance`, and `--yes` (or `--plan`) are required.
+The setup script takes several minutes, and its full log is `~/hpds-setup.log` on the instance.
+When the system updates need it, the script reboots the instance at the end; connect with `hpds gcp ssh` a minute or two later.
+If the setup does not finish, the instance is still saved: look at the log, then finish the setup with `hpds gcp update`.
+
+`hpds gcp add` saves an instance that already exists.
 It asks which project and instance to save, with a list you can filter by typing, then asks for a nickname, offering the instance name:
 
 ```console

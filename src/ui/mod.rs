@@ -31,6 +31,7 @@ pub use sink::{log_path, with_log_path};
 #[cfg(test)]
 pub(crate) use sink::{read_log, temp_log};
 
+pub(crate) use error::hint_of;
 #[allow(unused_imports)] // consumed only by unit tests today; part of the ui API
 pub use error::render_error;
 pub use error::{HintExt, error};
@@ -40,7 +41,7 @@ pub use progress::progress_bar;
 pub use progress::{Spinner, spinner};
 pub use prompt::{
     can_prompt, confirm, multiselect_all, multiselect_with_defaults, select, set_non_interactive,
-    text,
+    text, text_no_default,
 };
 
 use std::io::IsTerminal;
@@ -218,6 +219,20 @@ pub fn log_detail(text: &str) {
 /// another program asked for.
 pub fn data(msg: &str) {
     std::println!("{msg}");
+}
+
+/// Copy a child process's output to stdout as it arrives, unchanged, for
+/// a command hpds watches while the user reads along (see
+/// `Gcloud::run_watching`). Like the output of a child attached to the
+/// terminal it is neither suppressed by `--quiet` nor written to the log.
+/// A stdout that can no longer be written is ignored, so hpds still waits
+/// for the child and reports how it ended.
+pub fn passthrough(bytes: &[u8]) {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    // Ignored on purpose; see above.
+    let _ = stdout.write_all(bytes);
+    let _ = stdout.flush();
 }
 
 /// Print a green `✓`-prefixed success line to stdout. Suppressed on the

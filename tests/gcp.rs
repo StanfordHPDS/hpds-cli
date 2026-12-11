@@ -13,9 +13,11 @@
 //! the status `NOT_FOUND` or `AUTH` makes it fail with the matching
 //! fixture. `instances start|stop|resume` fails for the instance named by
 //! `GCLOUD_POWER_FAIL`. `instances create` copies the registry as it stands
-//! to `$GCLOUD_SHIM_LOG.at-create` and exits with `GCLOUD_CREATE_EXIT`.
-//! The ssh probe (`compute ssh ... --command true`) fails with 255 for its
-//! first `GCLOUD_PROBE_FAILS` runs. Any other `compute ssh` prints
+//! to `$GCLOUD_SHIM_LOG.at-create`, then appends `GCLOUD_SIDE_ENTRY` to it
+//! (standing in for an `hpds gcp add` while the create ran), and exits
+//! with `GCLOUD_CREATE_EXIT`. The ssh probe (`compute ssh ... --command
+//! true`) fails with 255 and the recorded output of a refused connection
+//! for its first `GCLOUD_PROBE_FAILS` runs. Any other `compute ssh` prints
 //! `GCLOUD_SSH_OUTPUT` and exits with `GCLOUD_SSH_EXIT`, or is killed by
 //! SIGTERM when `GCLOUD_SSH_SIGNAL` is set.
 //! `HPDS_CONFIG_DIR` points at a temp dir so the
@@ -62,6 +64,10 @@ case "$1 $2 $3" in
     if [ -f "$HPDS_CONFIG_DIR/gcp.toml" ]; then
       cp "$HPDS_CONFIG_DIR/gcp.toml" "$GCLOUD_SHIM_LOG.at-create"
     fi
+    if [ -n "$GCLOUD_SIDE_ENTRY" ]; then
+      mkdir -p "$HPDS_CONFIG_DIR"
+      printf '%s\n' "$GCLOUD_SIDE_ENTRY" >> "$HPDS_CONFIG_DIR/gcp.toml"
+    fi
     if [ "${GCLOUD_CREATE_EXIT:-0}" != 0 ]; then
       echo "ERROR: (gcloud.compute.instances.create) Could not fetch resource: quota exceeded" >&2
       exit "$GCLOUD_CREATE_EXIT"
@@ -84,7 +90,7 @@ case "$1 $2" in
         probes=$((probes + 1))
         echo "$probes" > "$GCLOUD_SHIM_LOG.probes"
         if [ "$probes" -le "${GCLOUD_PROBE_FAILS:-0}" ]; then
-          echo "ssh: connect to host 203.0.113.10 port 22: Connection refused" >&2
+          cat "$GCLOUD_FIXTURES/compute-ssh-refused.stderr" >&2
           exit 255
         fi
         exit 0
@@ -1717,17 +1723,16 @@ fn setup_rejects_bad_flag_values_before_calling_gcloud() {
         ("--name", "-x"),
     ] {
         let env = setup();
-        let mut args = vec![
-            "gcp",
-            "setup",
-            "--project",
-            "example-lab-analysis",
-            "--instance",
-            "gamma-box",
-            "--yes",
-        ];
         let flag_value = format!("{flag}={value}");
-        args.push(&flag_value);
+        let mut args = vec!["gcp", "setup", "--yes", &flag_value];
+        for (default_flag, default_value) in [
+            ("--project", "--project=example-lab-analysis"),
+            ("--instance", "--instance=gamma-box"),
+        ] {
+            if flag != default_flag {
+                args.push(default_value);
+            }
+        }
         hpds(&env)
             .args(&args)
             .assert()
@@ -1783,7 +1788,8 @@ fn setup_plan_prints_the_create_command_and_creates_nothing() {
             "gcloud compute instances create gamma-box",
         ))
         .stdout(predicate::str::contains("--zone=us-west1-c"))
-        .stdout(predicate::str::contains("nothing was created"));
+        .stdout(predicate::str::contains("nothing was created"))
+        .stdout(predicate::str::contains("--yes"));
     assert!(
         gcloud_log(&env).is_empty(),
         "log was: {:?}",
@@ -1856,7 +1862,10 @@ fn setup_gives_up_waiting_for_ssh_with_a_hint() {
         .env("GCLOUD_PROBE_FAILS", "1000")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("Connection refused"))
+        .stderr(predicate::str::contains(
+            "caused by: ssh: connect to host 203.0.113.10 port 22: Connection refused",
+        ))
+        .stderr(predicate::str::contains("exited with return code").not())
         .stderr(predicate::str::contains("hpds gcp update gamma"))
         .stderr(predicate::str::contains("hpds gcp ssh gamma"));
     assert_eq!(saved(&env, "gamma"), gamma_entry());
@@ -1961,4 +1970,92 @@ fn setup_with_invalid_credentials_non_interactive_creates_nothing() {
         gcloud_log(&env)
     );
     assert!(!registry_path(&env).exists());
+}
+
+#[test]
+fn setup_plan_prints_even_with_quiet() {
+    let env = setup();
+    hpds(&env)
+        .args([
+            "gcp",
+            "setup",
+            "--project",
+            "example-lab-analysis",
+            "--instance",
+            "gamma-box",
+            "--plan",
+            "--quiet",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "gcloud compute instances create gamma-box",
+        ))
+        .stdout(predicate::str::contains("nothing was created"));
+    assert!(gcloud_log(&env).is_empty());
+}
+
+#[test]
+fn setup_keeps_an_entry_saved_while_the_create_ran() {
+    let env = setup();
+    setup_gamma(&env)
+        .env(
+            "GCLOUD_SIDE_ENTRY",
+            "[instances.delta]\nproject = \"lorem-ipsum-study\"\nzone = \"us-east1-b\"\ninstance = \"delta-box\"",
+        )
+        .assert()
+        .success();
+    assert_eq!(saved(&env, "gamma"), gamma_entry());
+    assert_eq!(
+        saved(&env, "delta"),
+        Some((
+            "lorem-ipsum-study".into(),
+            "us-east1-b".into(),
+            "delta-box".into()
+        ))
+    );
+}
+
+#[test]
+fn setup_does_not_replace_a_nickname_taken_while_the_create_ran() {
+    let env = setup();
+    setup_gamma(&env)
+        .env(
+            "GCLOUD_SIDE_ENTRY",
+            "[instances.gamma]\nproject = \"lorem-ipsum-study\"\nzone = \"us-east1-b\"\ninstance = \"other-box\"",
+        )
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "created `gamma-box` but could not save it",
+        ))
+        .stderr(predicate::str::contains(
+            "hpds gcp add --project example-lab-analysis --instance gamma-box --zone us-east1-b",
+        ));
+    assert_eq!(
+        saved(&env, "gamma"),
+        Some((
+            "lorem-ipsum-study".into(),
+            "us-east1-b".into(),
+            "other-box".into()
+        ))
+    );
+    assert!(!ran_ssh(&env), "log was: {:?}", gcloud_log(&env));
+}
+
+#[test]
+fn setup_that_cannot_save_keeps_the_registry_hint_and_the_add_hint() {
+    let env = setup();
+    setup_gamma(&env)
+        .env("GCLOUD_SIDE_ENTRY", "[instances.broken")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "created `gamma-box` but could not save it",
+        ))
+        .stderr(predicate::str::contains("fix the file by hand"))
+        .stderr(predicate::str::contains(
+            "hpds gcp add --project example-lab-analysis --instance gamma-box --zone us-east1-b",
+        ));
+    assert!(!ran_ssh(&env), "log was: {:?}", gcloud_log(&env));
 }

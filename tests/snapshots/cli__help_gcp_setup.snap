@@ -1,0 +1,52 @@
+---
+source: tests/cli.rs
+expression: "help_output(& [\"gcp\", \"setup\", \"--help\"])"
+---
+Create a new lab VM instance and run the lab setup on it
+
+Creates a VM instance with `gcloud compute instances create` from the lab's recipe (Ubuntu 24.04 LTS; n1-standard-8, with 8 vCPUs and 30 GB of memory, and a 200 GB disk in us-west1-c unless flags say otherwise), saves it under a nickname, waits until it accepts ssh connections, and runs the lab's setup script (`setup.sh` from the StanfordHPDS/gcp_setup_script releases) on it, showing the script's output as it goes. It shows the create command and asks before creating anything, since the instance is billed until it is stopped or deleted. Flags answer the matching questions; --yes uses the defaults for the rest and skips the confirmation, and --plan prints the create command and exits without creating anything. Outside an interactive terminal, --project, --instance, and --yes (or --plan) are required. The instance is saved as soon as it exists, so a setup that does not finish can be finished with `hpds gcp update`. The script may reboot the instance at the end to finish the system updates; connect again with `hpds gcp ssh` a minute or two later.
+
+Usage: hpds gcp setup [OPTIONS]
+
+Options:
+      --project <PROJECT>
+          GCP project id to create the instance in (skips the project picker)
+
+  -v, --verbose
+          Show more detail (underlying commands, tool names)
+
+      --instance <INSTANCE>
+          Name of the new VM instance (skips its question)
+
+  -q, --quiet
+          Suppress all output except errors
+
+      --no-color
+          Disable colored output
+
+      --zone <ZONE>
+          Zone to create the instance in [default: us-west1-c]
+
+      --config <PATH>
+          Use this config file instead of discovering hpds.toml
+
+      --machine-type <TYPE>
+          Machine type [default: n1-standard-8, with 8 vCPUs and 30 GB of memory]
+
+      --disk-size <GB>
+          Boot disk size in GB, from 10 to 65536 [default: 200]
+
+      --name <NICK>
+          Nickname to save the instance under [default: the instance name]
+
+      --force
+          Replace an instance already saved under the same nickname without asking
+
+  -y, --yes
+          Use the defaults for every setting not given and create the instance without asking
+
+      --plan
+          Print the create command and exit without creating anything
+
+  -h, --help
+          Print help (see a summary with '-h')

@@ -6,9 +6,12 @@
 use std::ffi::OsString;
 use std::time::Duration;
 
-use crate::install::CommandOutput;
+use crate::install::{CommandOutput, shell_word};
+use crate::ui::HintExt;
 
+use super::gcloud::complaint_lines;
 use super::registry::SavedInstance;
+use super::remote::{LabScript, SETUP_LOG, script_failure};
 
 /// The zone a new instance goes in unless `--zone` names another.
 pub(crate) const DEFAULT_ZONE: &str = "us-west1-c";
@@ -21,9 +24,47 @@ pub(crate) const DEFAULT_MACHINE_TYPE: &str = "n1-standard-8";
 /// another.
 pub(crate) const DEFAULT_DISK_SIZE_GB: u32 = 200;
 
+/// The smallest boot disk GCE accepts for the Ubuntu image, in GB.
+const MIN_DISK_SIZE_GB: u32 = 10;
+
+/// The largest persistent disk GCE accepts, in GB.
+const MAX_DISK_SIZE_GB: u32 = 65_536;
+
+/// The image family of the boot disk: the current Ubuntu 24.04 LTS build,
+/// which the lab setup script expects.
+const IMAGE_FAMILY: &str = "ubuntu-2404-lts-amd64";
+
+/// The project that publishes [`IMAGE_FAMILY`].
+const IMAGE_PROJECT: &str = "ubuntu-os-cloud";
+
+/// The API scopes of the instance's service account, as in the lab's
+/// instance recipe (StanfordHPDS `nero_setup`).
+const SCOPES: [&str; 8] = [
+    "https://www.googleapis.com/auth/devstorage.read_only",
+    "https://www.googleapis.com/auth/logging.write",
+    "https://www.googleapis.com/auth/monitoring.write",
+    "https://www.googleapis.com/auth/service.management.readonly",
+    "https://www.googleapis.com/auth/servicecontrol",
+    "https://www.googleapis.com/auth/trace.append",
+    "https://www.googleapis.com/auth/bigquery",
+    "https://www.googleapis.com/auth/cloud-platform",
+];
+
+/// The longest instance name GCE accepts.
+const MAX_INSTANCE_NAME: usize = 63;
+
 /// The line the lab setup script prints just before it reboots the
 /// instance to finish the system updates.
 pub(crate) const REBOOT_NOTICE: &str = "Rebooting to finish the system updates";
+
+/// The most ssh probes `hpds gcp setup` runs on a new instance.
+const SSH_ATTEMPTS: u32 = 30;
+
+/// The pause between ssh probes.
+const SSH_DELAY: Duration = Duration::from_secs(10);
+
+/// The longest `hpds gcp setup` keeps probing.
+const SSH_LIMIT: Duration = Duration::from_secs(300);
 
 /// Everything `gcloud compute instances create` needs for a new instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,45 +84,151 @@ pub(crate) struct NewInstance {
 impl NewInstance {
     /// The registry entry for the instance once it exists.
     pub(crate) fn saved(&self) -> SavedInstance {
-        todo!()
+        SavedInstance {
+            project: self.project.clone(),
+            zone: self.zone.clone(),
+            instance: self.instance.clone(),
+        }
+    }
+}
+
+/// Whether `c` may appear in a GCE resource name.
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'
+}
+
+/// Why `name` cannot name a new GCE instance, if it cannot: it must start
+/// with a lowercase letter, hold only lowercase letters, digits, and
+/// hyphens, be at most 63 characters long, and not end with a hyphen.
+fn instance_name_problem(name: &str) -> Option<&'static str> {
+    match name.chars().next() {
+        None => Some("is empty"),
+        Some(first) if !first.is_ascii_lowercase() => Some("must start with a lowercase letter"),
+        _ if !name.chars().all(is_name_char) => {
+            Some("may contain only lowercase letters, digits, and hyphens")
+        }
+        _ if name.len() > MAX_INSTANCE_NAME => Some("is longer than 63 characters"),
+        _ if name.ends_with('-') => Some("must not end with a hyphen"),
+        _ => None,
     }
 }
 
 /// A new instance's name as typed, trimmed and checked against the GCE
-/// naming rules. `label` names where it came from in the error.
+/// naming rules. `label` names where it came from in the error
+/// (`--instance`, or the prompt).
 pub(crate) fn validate_instance_name(label: &str, raw: &str) -> anyhow::Result<String> {
-    let _ = (label, raw);
-    todo!()
+    let name = raw.trim();
+    match instance_name_problem(name) {
+        None => Ok(name.to_string()),
+        Some(problem) => Err(anyhow::anyhow!("{label} {name:?} {problem}")).hint(
+            "GCE instance names start with a lowercase letter, hold only lowercase letters, \
+             digits, and hyphens, are at most 63 characters long, and do not end with a hyphen \
+             (for example `--instance my-workbench`)",
+        ),
+    }
 }
 
-/// A zone as typed, trimmed and checked.
+/// `raw` trimmed, when it is a non-empty GCE word (lowercase letters,
+/// digits, and hyphens, not starting with a hyphen); otherwise an error
+/// naming `label` with `hint`.
+fn gce_word(label: &str, raw: &str, hint: &str) -> anyhow::Result<String> {
+    let value = raw.trim();
+    let problem = if value.is_empty() {
+        Some("is empty")
+    } else if value.starts_with('-') {
+        Some("starts with `-`")
+    } else if !value.chars().all(is_name_char) {
+        Some("may contain only lowercase letters, digits, and hyphens")
+    } else {
+        None
+    };
+    match problem {
+        None => Ok(value.to_string()),
+        Some(problem) => Err(anyhow::anyhow!("{label} {value:?} {problem}")).hint(hint),
+    }
+}
+
+/// A zone as typed (`--zone`, or the prompt, named by `label`), trimmed
+/// and checked.
 pub(crate) fn validate_zone(label: &str, raw: &str) -> anyhow::Result<String> {
-    let _ = (label, raw);
-    todo!()
+    gce_word(
+        label,
+        raw,
+        "pass a zone such as us-west1-c with --zone; list them with `gcloud compute zones list`",
+    )
 }
 
-/// A machine type as typed, trimmed and checked.
+/// A machine type as typed (`--machine-type`, or the prompt, named by
+/// `label`), trimmed and checked.
 pub(crate) fn validate_machine_type(label: &str, raw: &str) -> anyhow::Result<String> {
-    let _ = (label, raw);
-    todo!()
+    gce_word(
+        label,
+        raw,
+        "pass a machine type such as n1-standard-8 with --machine-type; list a zone's types \
+         with `gcloud compute machine-types list --zones <ZONE>`",
+    )
 }
 
-/// A boot disk size in GB as typed.
+/// A boot disk size in GB as typed: a whole number from 10 to 65536. The
+/// error is the reason alone, as clap shows it after the flag and value.
 pub(crate) fn parse_disk_size(raw: &str) -> Result<u32, String> {
-    let _ = raw;
-    todo!()
+    let reason =
+        || format!("must be a whole number of GB from {MIN_DISK_SIZE_GB} to {MAX_DISK_SIZE_GB}");
+    let size: u32 = raw.trim().parse().map_err(|_| reason())?;
+    if (MIN_DISK_SIZE_GB..=MAX_DISK_SIZE_GB).contains(&size) {
+        Ok(size)
+    } else {
+        Err(reason())
+    }
 }
 
-/// `gcloud compute instances create` for `new`.
+/// `gcloud compute instances create` for `new`: the lab's instance recipe
+/// (StanfordHPDS `nero_setup`), with the boot image taken from the Ubuntu
+/// 24.04 LTS image family so a new instance starts from a current build.
 pub(crate) fn create_args(new: &NewInstance) -> Vec<String> {
-    let _ = new;
-    todo!()
+    vec![
+        "compute".into(),
+        "instances".into(),
+        "create".into(),
+        new.instance.clone(),
+        format!("--project={}", new.project),
+        format!("--zone={}", new.zone),
+        format!("--machine-type={}", new.machine_type),
+        "--network-interface=network-tier=PREMIUM,stack-type=IPV4_ONLY".into(),
+        "--maintenance-policy=MIGRATE".into(),
+        "--provisioning-model=STANDARD".into(),
+        format!("--scopes={}", SCOPES.join(",")),
+        "--tags=ssh".into(),
+        format!(
+            "--create-disk=auto-delete=yes,boot=yes,device-name={},image-family={IMAGE_FAMILY},\
+             image-project={IMAGE_PROJECT},mode=rw,size={},type=pd-balanced",
+            new.instance, new.disk_size_gb
+        ),
+        "--no-shielded-secure-boot".into(),
+        "--shielded-vtpm".into(),
+        "--shielded-integrity-monitoring".into(),
+        "--labels=goog-ec-src=vm_add-gcloud".into(),
+        "--reservation-affinity=any".into(),
+    ]
 }
 
-/// `gcloud` followed by `args`, shell-quoted, one flag per line.
+/// `gcloud` followed by `args`, each word shell-quoted, as a command a
+/// shell can run: the words before the first flag on the first line, then
+/// one flag per line, joined with backslash continuations.
 pub(crate) fn render_command(args: &[String]) -> String {
-    let _ = args;
-    todo!()
+    let split = args
+        .iter()
+        .position(|arg| arg.starts_with("--"))
+        .unwrap_or(args.len());
+    let (head, flags) = args.split_at(split);
+    let first = std::iter::once("gcloud".to_string())
+        .chain(head.iter().map(|word| shell_word(word)))
+        .collect::<Vec<_>>()
+        .join(" ");
+    std::iter::once(first)
+        .chain(flags.iter().map(|flag| format!("  {}", shell_word(flag))))
+        .collect::<Vec<_>>()
+        .join(" \\\n")
 }
 
 /// How long `hpds gcp setup` keeps probing a new instance over ssh.
@@ -97,22 +244,40 @@ pub(crate) struct SshWait {
 
 impl SshWait {
     /// Whether to probe again after `attempts_made` failed probes,
-    /// `elapsed` after the first started.
+    /// `elapsed` after the first started: until either limit is reached.
     pub(crate) fn keep_trying(&self, attempts_made: u32, elapsed: Duration) -> bool {
-        let _ = (attempts_made, elapsed);
-        todo!()
+        attempts_made < self.attempts && elapsed < self.limit
     }
 }
 
-/// Pure core of the ssh wait plan.
-fn ssh_wait_from(delay_ms: Option<OsString>) -> SshWait {
-    let _ = delay_ms;
-    todo!()
+/// How long to wait for ssh on a new instance: up to 30 probes, 10 seconds
+/// apart, for at most 5 minutes. The internal `HPDS_GCP_SSH_RETRY_DELAY_MS`
+/// override (milliseconds) replaces the pause; the test suite sets it to 0.
+pub(crate) fn ssh_wait() -> SshWait {
+    ssh_wait_from(std::env::var_os("HPDS_GCP_SSH_RETRY_DELAY_MS"))
 }
 
-/// Watches the setup script's output for [`REBOOT_NOTICE`].
+/// Pure core of [`ssh_wait`], factored out so tests never mutate
+/// process-global environment variables. An override that is not a whole
+/// number of milliseconds is ignored.
+fn ssh_wait_from(delay_ms: Option<OsString>) -> SshWait {
+    let delay = delay_ms
+        .as_deref()
+        .and_then(|value| value.to_str())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(SSH_DELAY, Duration::from_millis);
+    SshWait {
+        attempts: SSH_ATTEMPTS,
+        delay,
+        limit: SSH_LIMIT,
+    }
+}
+
+/// Watches the setup script's output, chunk by chunk as it arrives, for
+/// [`REBOOT_NOTICE`], which may be split across chunks.
 #[derive(Debug, Default)]
 pub(crate) struct RebootWatch {
+    /// The end of the output so far, too short to hold the notice.
     tail: Vec<u8>,
     seen: bool,
 }
@@ -120,8 +285,18 @@ pub(crate) struct RebootWatch {
 impl RebootWatch {
     /// Look at the next `chunk` of output.
     pub(crate) fn feed(&mut self, chunk: &[u8]) {
-        let _ = (chunk, &mut self.tail);
-        todo!()
+        if self.seen {
+            return;
+        }
+        let notice = REBOOT_NOTICE.as_bytes();
+        let mut window = std::mem::take(&mut self.tail);
+        window.extend_from_slice(chunk);
+        if window.windows(notice.len()).any(|part| part == notice) {
+            self.seen = true;
+            return;
+        }
+        let keep = notice.len().saturating_sub(1).min(window.len());
+        self.tail = window.split_off(window.len() - keep);
     }
 
     /// Whether the output so far announced a reboot.
@@ -137,45 +312,200 @@ pub(crate) enum SetupEnd {
     Finished,
     /// The script finished and is rebooting the instance.
     FinishedRebooting,
-    /// The script announced a reboot and the connection then closed.
+    /// The script announced a reboot and the connection then closed, as a
+    /// reboot closes it; whether each step succeeded shows in the
+    /// script's output.
     Rebooting,
 }
 
-/// How the setup run on `nickname` ended.
+/// How the setup run on `nickname` ended, given the exit `code` of its
+/// `gcloud compute ssh` (`None` for a signal) and whether its output
+/// announced a reboot ([`REBOOT_NOTICE`]).
+///
+/// The script reboots the instance after its last step when the system
+/// updates need it, whether or not the steps succeeded. The reboot can end
+/// the session before the script's exit status comes back, so ssh exits
+/// with 255; it can also come back first. Exit 255 without the notice is a
+/// connection that failed or dropped, with the script maybe still running
+/// (see [`script_failure`]).
 pub(crate) fn setup_outcome(
     code: Option<i32>,
     reboot_announced: bool,
     nickname: &str,
 ) -> anyhow::Result<SetupEnd> {
-    let _ = (code, reboot_announced, nickname);
-    todo!()
+    match (code, reboot_announced) {
+        (Some(0), false) => Ok(SetupEnd::Finished),
+        (Some(0), true) => Ok(SetupEnd::FinishedRebooting),
+        (Some(255), true) => Ok(SetupEnd::Rebooting),
+        (Some(code), true) => {
+            let nick = shell_word(nickname);
+            Err(anyhow::anyhow!(
+                "the setup of `{nickname}` did not finish: `gcloud compute ssh` exited with \
+                 status {code}, and the setup script is rebooting the instance"
+            ))
+            .hint(format!(
+                "wait a minute or two for it to come back, check {SETUP_LOG} on the instance \
+                 (connect with `hpds gcp ssh {nick}`), then finish the setup with \
+                 `hpds gcp update {nick}`"
+            ))
+        }
+        (code, _) => Err(script_failure(LabScript::Setup, code, false, nickname)),
+    }
 }
 
-/// The error for a non-interactive run missing answers, if any are missing.
+/// `items` as an English list: `a`, `a and b`, or `a, b, and c`.
+fn english_list(items: &[&str]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [first, second] => format!("{first} and {second}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    }
+}
+
+/// The error for a run that cannot prompt and lacks answers, if it lacks
+/// any: the project and instance name always need flags, and the
+/// confirmation to create a billable instance needs `--yes` unless the
+/// run is a `--plan`. The other settings have defaults.
 pub(crate) fn missing_answers(
     project: bool,
     instance: bool,
     yes: bool,
     plan: bool,
 ) -> Option<anyhow::Error> {
-    let _ = (project, instance, yes, plan);
-    todo!()
+    let mut missing = Vec::new();
+    if !project {
+        missing.push("the project (--project)");
+    }
+    if !instance {
+        missing.push("the instance name (--instance)");
+    }
+    if !yes && !plan {
+        missing.push("confirmation to create a billable VM (--yes)");
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    let last_flag = if plan { "--plan" } else { "--yes" };
+    let usage = format!("hpds gcp setup --project <PROJECT> --instance <INSTANCE> {last_flag}");
+    let hint = if plan {
+        format!("pass every answer as a flag: `{usage}`")
+    } else {
+        format!(
+            "pass every answer as a flag: `{usage}`, or use --plan instead of --yes to print the \
+             create command without creating anything"
+        )
+    };
+    Some(
+        Err::<(), _>(anyhow::anyhow!(
+            "hpds is running non-interactively, so it cannot ask for {}",
+            english_list(&missing)
+        ))
+        .hint(hint)
+        .unwrap_err(),
+    )
 }
 
-/// The error for a failed `gcloud compute instances create`.
+/// The error for a `gcloud compute instances create` of `new` that exited
+/// with the failure `code`, or by a signal when `code` is `None`. Nothing
+/// is saved before the create succeeds; an interrupted create may still
+/// finish on GCP's side, so its hint says how to check and save it.
 pub(crate) fn create_failure(new: &NewInstance, code: Option<i32>) -> anyhow::Error {
-    let _ = (new, code);
-    todo!()
+    let how = match code {
+        Some(code) => format!("exited with status {code}"),
+        None => "was interrupted".to_string(),
+    };
+    let message = format!(
+        "could not create `{}` in {}, project {}: `gcloud compute instances create` {how}",
+        new.instance, new.zone, new.project
+    );
+    let hint = match code {
+        Some(_) => "see gcloud's message above; nothing was saved. Fix what it reports \
+             (for example, choose another --instance name or --zone), then rerun `hpds gcp setup`"
+            .to_string(),
+        None => {
+            let project = shell_word(&new.project);
+            let instance = shell_word(&new.instance);
+            format!(
+                "the instance may have been created anyway: check with `gcloud compute instances \
+                 list --project {project}`, and if it is there, save it with `hpds gcp add \
+                 --project {project} --instance {instance} --zone {}` and finish its setup with \
+                 `hpds gcp update {instance}`; otherwise rerun `hpds gcp setup`",
+                shell_word(&new.zone)
+            )
+        }
+    };
+    Err::<(), _>(anyhow::anyhow!(message))
+        .hint(hint)
+        .unwrap_err()
 }
 
-/// The error for a new instance that never accepted ssh connections.
+/// Whether `line` of a failed `gcloud compute ssh` is gcloud's own
+/// progress or a warning rather than what went wrong.
+fn is_gcloud_chatter(line: &str) -> bool {
+    const PREFIXES: [&str; 5] = [
+        "Updating project ssh metadata",
+        "Updating instance ssh metadata",
+        "Waiting for SSH key to propagate",
+        "Warning: Permanently added",
+        "WARNING:",
+    ];
+    PREFIXES.iter().any(|prefix| line.starts_with(prefix))
+}
+
+/// What a failed `gcloud compute ssh` says went wrong. gcloud prints ssh's
+/// own complaint first, then (for some failures) a troubleshooting
+/// recommendation, then `ERROR: (gcloud.compute.ssh) [...ssh] exited with
+/// return code [255].`, so the complaint is the last line before the
+/// recommendation or the `ERROR:` line that is not gcloud's progress or a
+/// warning. Without one, gcloud's own error is quoted (see
+/// [`complaint_lines`]).
+pub(crate) fn ssh_complaint(stderr: &str) -> Vec<String> {
+    let lines: Vec<&str> = stderr.lines().map(str::trim).collect();
+    let end = lines
+        .iter()
+        .position(|line| line.starts_with("Recommendation:") || line.starts_with("ERROR:"))
+        .unwrap_or(lines.len());
+    let complaint = lines
+        .get(..end)
+        .unwrap_or_default()
+        .iter()
+        .rev()
+        .find(|line| !line.is_empty() && !is_gcloud_chatter(line));
+    match complaint {
+        Some(line) => vec![(*line).to_string()],
+        None => complaint_lines(stderr, 3),
+    }
+}
+
+/// The error for a new instance, saved as `nickname`, that did not accept
+/// ssh connections in `attempts` probes; `last` is the last probe's
+/// output, whose complaint the error quotes.
 pub(crate) fn ssh_timeout_error(
     nickname: &str,
     attempts: u32,
     last: Option<&CommandOutput>,
 ) -> anyhow::Error {
-    let _ = (nickname, attempts, last);
-    todo!()
+    let nick = shell_word(nickname);
+    let tries = if attempts == 1 { "try" } else { "tries" };
+    let headline = format!(
+        "`{nickname}` was created and saved, but it did not accept ssh connections after \
+         {attempts} {tries}"
+    );
+    let detail = last
+        .map(|output| ssh_complaint(&output.stderr))
+        .unwrap_or_default();
+    let err = if detail.is_empty() {
+        anyhow::anyhow!(headline)
+    } else {
+        anyhow::anyhow!(detail.join("\n")).context(headline)
+    };
+    Err::<(), _>(err)
+        .hint(format!(
+            "give it a minute, then run the lab setup with `hpds gcp update {nick}`, or connect \
+             with `hpds gcp ssh {nick}` to look into it"
+        ))
+        .unwrap_err()
 }
 
 #[cfg(test)]
@@ -545,16 +875,57 @@ mod tests {
         );
     }
 
+    const SSH_REFUSED: &str =
+        include_str!("../../tests/fixtures/tool-output/gcloud/compute-ssh-refused.stderr");
+
+    #[test]
+    fn the_ssh_complaint_comes_before_gcloud_recommendation_and_error() {
+        assert_eq!(
+            ssh_complaint(SSH_REFUSED),
+            ["ssh: connect to host 203.0.113.10 port 22: Connection refused"]
+        );
+    }
+
+    #[test]
+    fn the_ssh_complaint_skips_gcloud_progress_lines() {
+        let stderr = "Updating project ssh metadata...done.\n\
+            Waiting for SSH key to propagate.\n\
+            Warning: Permanently added 'compute.123' (ED25519) to the list of known hosts.\n\
+            alice@203.0.113.10: Permission denied (publickey).\n\
+            ERROR: (gcloud.compute.ssh) [/usr/bin/ssh] exited with return code [255].\n";
+        assert_eq!(
+            ssh_complaint(stderr),
+            ["alice@203.0.113.10: Permission denied (publickey)."]
+        );
+    }
+
+    #[test]
+    fn without_an_ssh_complaint_gcloud_error_is_quoted() {
+        let stderr = "ERROR: (gcloud.compute.ssh) Could not fetch resource:\n - The resource was not found\n";
+        assert_eq!(
+            ssh_complaint(stderr),
+            ["Could not fetch resource:", "- The resource was not found"]
+        );
+        assert!(ssh_complaint("").is_empty());
+    }
+
     #[test]
     fn an_ssh_timeout_quotes_the_last_complaint_and_points_at_update() {
         let last = CommandOutput {
             success: false,
             stdout: String::new(),
-            stderr: "ssh: connect to host 203.0.113.10 port 22: Connection refused\n".into(),
+            stderr: SSH_REFUSED.into(),
         };
         let out = render_error(&ssh_timeout_error("gamma", 30, Some(&last)), false);
         assert!(out.contains("30"), "out was: {out}");
-        assert!(out.contains("Connection refused"), "out was: {out}");
+        assert!(
+            out.contains(
+                "caused by: ssh: connect to host 203.0.113.10 port 22: Connection refused"
+            ),
+            "out was: {out}"
+        );
+        assert!(!out.contains("return code"), "out was: {out}");
+        assert!(!out.contains("Recommendation"), "out was: {out}");
         assert!(out.contains("hpds gcp update gamma"), "out was: {out}");
         assert!(out.contains("hpds gcp ssh gamma"), "out was: {out}");
         let out = render_error(&ssh_timeout_error("gamma", 1, None), false);

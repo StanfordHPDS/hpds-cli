@@ -8,10 +8,11 @@ use clap::{Args, Subcommand, ValueEnum};
 use anyhow::Context;
 use rayon::prelude::*;
 
+use crate::gcp::create::{self, NewInstance, RebootWatch, SetupEnd};
 use crate::gcp::gcloud::{self, Gcloud, GcloudState};
 use crate::gcp::listing::{self, InstanceChoice};
 use crate::gcp::registry::{self, Registry, ReplaceStep, SavedInstance};
-use crate::gcp::remote::{self, Action, Power, ReadyStep};
+use crate::gcp::remote::{self, Action, LabScript, Power, ReadyStep};
 use crate::gcp::table::{self, StatusRow};
 use crate::install::{SystemRunner, shell_word};
 use crate::ui::{self, HintExt};
@@ -24,6 +25,25 @@ pub struct GcpArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum GcpCommand {
+    /// Create a new lab VM instance and run the lab setup on it
+    ///
+    /// Creates a VM instance with `gcloud compute instances create` from the
+    /// lab's recipe (Ubuntu 24.04 LTS; n1-standard-8, with 8 vCPUs and 30 GB
+    /// of memory, and a 200 GB disk in us-west1-c unless flags say
+    /// otherwise), saves it under a nickname, waits until it accepts ssh
+    /// connections, and runs the lab's setup script (`setup.sh` from the
+    /// StanfordHPDS/gcp_setup_script releases) on it, showing the script's
+    /// output as it goes. It shows the create command and asks before
+    /// creating anything, since the instance is billed until it is stopped
+    /// or deleted. Flags answer the matching questions; --yes uses the
+    /// defaults for the rest and skips the confirmation, and --plan prints
+    /// the create command and exits without creating anything. Outside an
+    /// interactive terminal, --project, --instance, and --yes (or --plan)
+    /// are required. The instance is saved as soon as it exists, so a setup
+    /// that does not finish can be finished with `hpds gcp update`. The
+    /// script may reboot the instance at the end to finish the system
+    /// updates; connect again with `hpds gcp ssh` a minute or two later.
+    Setup(SetupArgs),
     /// Save a GCP VM instance under a nickname
     ///
     /// Picks a project and one of its VM instances through `gcloud` and
@@ -111,6 +131,45 @@ pub struct AddArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct SetupArgs {
+    /// GCP project id to create the instance in (skips the project picker)
+    #[arg(long, value_name = "PROJECT", value_parser = NonEmptyStringValueParser::new())]
+    pub project: Option<String>,
+
+    /// Name of the new VM instance (skips its question)
+    #[arg(long, value_name = "INSTANCE", value_parser = NonEmptyStringValueParser::new())]
+    pub instance: Option<String>,
+
+    /// Zone to create the instance in [default: us-west1-c]
+    #[arg(long, value_name = "ZONE", value_parser = NonEmptyStringValueParser::new())]
+    pub zone: Option<String>,
+
+    /// Machine type [default: n1-standard-8, with 8 vCPUs and 30 GB of memory]
+    #[arg(long, value_name = "TYPE", value_parser = NonEmptyStringValueParser::new())]
+    pub machine_type: Option<String>,
+
+    /// Boot disk size in GB, from 10 to 65536 [default: 200]
+    #[arg(long, value_name = "GB", value_parser = create::parse_disk_size)]
+    pub disk_size: Option<u32>,
+
+    /// Nickname to save the instance under [default: the instance name]
+    #[arg(long, value_name = "NICK")]
+    pub name: Option<String>,
+
+    /// Replace an instance already saved under the same nickname without asking
+    #[arg(long)]
+    pub force: bool,
+
+    /// Use the defaults for every setting not given and create the instance without asking
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+
+    /// Print the create command and exit without creating anything
+    #[arg(long)]
+    pub plan: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct RemoveArgs {
     /// Nickname of the saved instance to forget (omit to pick one)
     #[arg(value_name = "NICK")]
@@ -168,6 +227,7 @@ pub struct UpdateArgs {
 
 pub fn run(args: GcpArgs) -> anyhow::Result<()> {
     match args.command {
+        GcpCommand::Setup(args) => setup(args),
         GcpCommand::Add(args) => add(args),
         GcpCommand::Remove(args) => remove(args),
         GcpCommand::List(args) => list(args),
@@ -481,11 +541,16 @@ fn update(args: UpdateArgs) -> anyhow::Result<()> {
     ui::println(&format!(
         "running the lab update script on `{nickname}` ({entry})"
     ));
-    let update_args = remote::update_args(&entry);
+    let update_args = remote::script_args(LabScript::Update, &entry);
     let update_args: Vec<&str> = update_args.iter().map(String::as_str).collect();
     let status = gcloud.run_interactive(&update_args)?;
     if !status.success() {
-        return Err(remote::update_failure(status.code(), brought_up, &nickname));
+        return Err(remote::script_failure(
+            LabScript::Update,
+            status.code(),
+            brought_up,
+            &nickname,
+        ));
     }
     ui::success(&format!("updated `{nickname}` ({entry})"));
     ui::println(&format!(
@@ -493,6 +558,335 @@ fn update(args: UpdateArgs) -> anyhow::Result<()> {
         remote::SETUP_LOG
     ));
     Ok(())
+}
+
+/// `hpds gcp setup`: resolve the new instance's settings from flags and
+/// prompts, show the create command and confirm, create the instance, save
+/// it, wait for ssh, and run the lab setup script on it.
+///
+/// Nothing is saved until the instance exists. Once it does it is saved
+/// right away, so when a later step fails the error can point at `hpds gcp
+/// update` (which runs the same server setup) and `hpds gcp ssh`.
+fn setup(args: SetupArgs) -> anyhow::Result<()> {
+    let path = Registry::path()?;
+    // Fail on an unusable registry before any gcloud call; it is read
+    // again before creating and before saving.
+    Registry::load(&path)?;
+    let project_flag = args
+        .project
+        .map(|value| registry::validate_field("--project", &value))
+        .transpose()?;
+    let instance_flag = args
+        .instance
+        .map(|value| create::validate_instance_name("--instance", &value))
+        .transpose()?;
+    let zone_flag = args
+        .zone
+        .map(|value| create::validate_zone("--zone", &value))
+        .transpose()?;
+    let machine_type_flag = args
+        .machine_type
+        .map(|value| create::validate_machine_type("--machine-type", &value))
+        .transpose()?;
+    let name_flag = args
+        .name
+        .as_deref()
+        .map(registry::validate_nickname)
+        .transpose()?;
+    let can_prompt = ui::can_prompt();
+    if !can_prompt
+        && let Some(err) = create::missing_answers(
+            project_flag.is_some(),
+            instance_flag.is_some(),
+            args.yes,
+            args.plan,
+        )
+    {
+        return Err(err);
+    }
+
+    let runner = SystemRunner;
+    let gcloud = Gcloud::from_env(&runner);
+    // A plan creates nothing, so it needs gcloud only to list projects.
+    if !args.plan || project_flag.is_none() {
+        preflight(&gcloud)?;
+    }
+    let project = match project_flag {
+        Some(project) => project,
+        None => pick_project(&gcloud)?,
+    };
+    let instance = match instance_flag {
+        Some(instance) => instance,
+        None => ask_until_valid("Instance name", None, |raw| {
+            create::validate_instance_name("the instance name", raw)
+        })?,
+    };
+    // --yes takes the defaults; otherwise a session that can prompt asks,
+    // offering them.
+    let ask = can_prompt && !args.yes;
+    let zone = match zone_flag {
+        Some(zone) => zone,
+        None if ask => ask_until_valid("Zone", Some(create::DEFAULT_ZONE), |raw| {
+            create::validate_zone("the zone", raw)
+        })?,
+        None => create::DEFAULT_ZONE.to_string(),
+    };
+    let machine_type = match machine_type_flag {
+        Some(machine_type) => machine_type,
+        None if ask => {
+            ask_until_valid("Machine type", Some(create::DEFAULT_MACHINE_TYPE), |raw| {
+                create::validate_machine_type("the machine type", raw)
+            })?
+        }
+        None => create::DEFAULT_MACHINE_TYPE.to_string(),
+    };
+    let disk_size_gb = match args.disk_size {
+        Some(size) => size,
+        None if ask => ask_until_valid(
+            "Disk size in GB",
+            Some(&create::DEFAULT_DISK_SIZE_GB.to_string()),
+            |raw| {
+                create::parse_disk_size(raw)
+                    .map_err(|reason| anyhow::anyhow!("the disk size {:?} {reason}", raw.trim()))
+            },
+        )?,
+        None => create::DEFAULT_DISK_SIZE_GB,
+    };
+    // A valid instance name is always a valid nickname.
+    let nickname = match name_flag {
+        Some(name) => name,
+        None if ask => ask_until_valid("Nickname", Some(&instance), registry::validate_nickname)?,
+        None => instance.clone(),
+    };
+
+    let new = NewInstance {
+        project,
+        zone,
+        instance,
+        machine_type,
+        disk_size_gb,
+    };
+    let entry = new.saved();
+    let create_args = create::create_args(&new);
+    if args.plan {
+        // The plan is what was asked for, so --quiet does not hide it.
+        show_plan(&new, &nickname, &create_args, ui::data);
+        ui::data(
+            "--plan: nothing was created; run the same command without --plan to create it, \
+             adding --yes when it runs outside an interactive terminal",
+        );
+        return Ok(());
+    }
+
+    let replace_approved = match approve_nickname(&path, &nickname, &entry, args.force, can_prompt)?
+    {
+        Some(approved) => approved,
+        None => return Ok(()),
+    };
+    // The confirmation needs the plan on screen, even under --quiet.
+    let print: fn(&str) = if args.yes { ui::println } else { ui::data };
+    show_plan(&new, &nickname, &create_args, print);
+    if !args.yes
+        && !ui::confirm(
+            "Create this instance now? It is billed until you stop or delete it",
+            true,
+        )?
+    {
+        ui::println("nothing was created");
+        return Ok(());
+    }
+
+    let create_refs: Vec<&str> = create_args.iter().map(String::as_str).collect();
+    let status = gcloud.run_interactive(&create_refs)?;
+    if !status.success() {
+        return Err(create::create_failure(&new, status.code()));
+    }
+    save_new_instance(&path, &nickname, &entry, replace_approved)?;
+    ui::success(&format!(
+        "created `{}` and saved it as `{nickname}` ({entry})",
+        new.instance
+    ));
+
+    wait_for_ssh(&gcloud, &nickname, &entry)?;
+    ui::println(&format!(
+        "running the lab setup script on `{nickname}`; it takes several minutes, and its full log is {} on the instance",
+        remote::SETUP_LOG
+    ));
+    let setup_args = remote::script_args(LabScript::Setup, &entry);
+    let setup_refs: Vec<&str> = setup_args.iter().map(String::as_str).collect();
+    let mut watch = RebootWatch::default();
+    let status = gcloud.run_watching(&setup_refs, |chunk| {
+        ui::passthrough(chunk);
+        watch.feed(chunk);
+    })?;
+    let nick = shell_word(&nickname);
+    match create::setup_outcome(status.code(), watch.seen(), &nickname)? {
+        SetupEnd::Finished => ui::success(&format!("set up `{nickname}` ({entry})")),
+        SetupEnd::FinishedRebooting => {
+            ui::success(&format!("set up `{nickname}` ({entry})"));
+            ui::println(&format!(
+                "`{nickname}` is rebooting to finish the system updates; give it a minute or two before connecting"
+            ));
+        }
+        SetupEnd::Rebooting => ui::println(&format!(
+            "`{nickname}` is rebooting to finish the system updates, which closed the connection; \
+             the setup script's steps above show whether each one finished, and its full log is {} on the instance. \
+             Give it a minute or two before connecting",
+            remote::SETUP_LOG
+        )),
+    }
+    ui::println("next steps:");
+    ui::println(&format!(
+        "  connect with `hpds gcp ssh {nick}`, which opens RStudio Server at http://localhost:8787 and code-server at http://localhost:8080"
+    ));
+    ui::println(&format!(
+        "  stop the instance with `hpds gcp stop {nick}` when you are not using it, to save costs"
+    ));
+    Ok(())
+}
+
+/// Ask `prompt` (offering `default`, if any) until `check` accepts the
+/// answer, warning about each answer it refuses.
+fn ask_until_valid<T>(
+    prompt: &str,
+    default: Option<&str>,
+    check: impl Fn(&str) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    loop {
+        let answer = match default {
+            Some(default) => ui::text(prompt, default)?,
+            None => ui::text_no_default(prompt)?,
+        };
+        match check(&answer) {
+            Ok(value) => return Ok(value),
+            Err(err) => ui::warn(&format!("{err:#}")),
+        }
+    }
+}
+
+/// Print what `hpds gcp setup` is about to create and the create command
+/// with `print`.
+fn show_plan(new: &NewInstance, nickname: &str, create_args: &[String], print: fn(&str)) {
+    print(&format!(
+        "new instance `{}` in {}, project {}: {} with a {} GB Ubuntu 24.04 LTS disk, saved as `{nickname}`",
+        new.instance, new.zone, new.project, new.machine_type, new.disk_size_gb
+    ));
+    print(&create::render_command(create_args));
+}
+
+/// Check, before anything is created, that `nickname` can be saved for
+/// `entry`: free, already pointing at `entry`, or replaceable (with
+/// `--force`, or after the user agrees). `Some(true)` means replacing was
+/// approved, `Some(false)` that nothing needed replacing, and `None` that
+/// the user declined, so nothing is created.
+fn approve_nickname(
+    path: &std::path::Path,
+    nickname: &str,
+    entry: &SavedInstance,
+    force: bool,
+    can_prompt: bool,
+) -> anyhow::Result<Option<bool>> {
+    let saved = Registry::load(path)?;
+    let Some(existing) = saved.get(nickname).filter(|existing| *existing != entry) else {
+        return Ok(Some(false));
+    };
+    match registry::replace_step(force, can_prompt) {
+        ReplaceStep::Replace => Ok(Some(true)),
+        ReplaceStep::Refuse => Err(registry::nickname_taken_error(nickname, existing)),
+        ReplaceStep::Ask => {
+            let question = format!(
+                "`{nickname}` is already saved ({existing}). Save the new instance under it instead?"
+            );
+            if ui::confirm(&question, false)? {
+                Ok(Some(true))
+            } else {
+                ui::println(&format!(
+                    "kept the saved `{nickname}`; nothing was created. Choose another nickname with --name"
+                ));
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Save the just-created `entry` as `nickname`, reading the registry again
+/// so entries saved meanwhile are kept. A nickname taken meanwhile by
+/// another instance is replaced only when `replace_approved`. Any failure
+/// says that the instance exists and how to save it by hand, after the
+/// failure's own advice (such as how to fix an unreadable registry).
+fn save_new_instance(
+    path: &std::path::Path,
+    nickname: &str,
+    entry: &SavedInstance,
+    replace_approved: bool,
+) -> anyhow::Result<()> {
+    let save = || -> anyhow::Result<()> {
+        let mut saved = Registry::load(path)?;
+        if let Some(existing) = saved.get(nickname).filter(|existing| *existing != entry)
+            && !replace_approved
+        {
+            anyhow::bail!("`{nickname}` was saved for another instance meanwhile ({existing})");
+        }
+        saved.insert(nickname.to_string(), entry.clone())?;
+        saved.save(path)
+    };
+    save().map_err(|err| {
+        let save_by_hand = format!(
+            "save it with `hpds gcp add --project {} --instance {} --zone {} --name <NICK>`, \
+             then finish its setup with `hpds gcp update <NICK>`",
+            shell_word(&entry.project),
+            shell_word(&entry.instance),
+            shell_word(&entry.zone)
+        );
+        let hint = match ui::hint_of(&err) {
+            Some(advice) => format!("{advice}; after that, {save_by_hand}"),
+            None => save_by_hand,
+        };
+        Err::<(), _>(anyhow::anyhow!(
+            "created `{}` but could not save it as `{nickname}`: {err:#}",
+            entry.instance
+        ))
+        .hint(hint)
+        .unwrap_err()
+    })
+}
+
+/// Probe the new instance over ssh until it answers, showing progress, or
+/// fail with what the last probe said once the wait runs out (see
+/// [`create::ssh_wait`]).
+fn wait_for_ssh(gcloud: &Gcloud<'_>, nickname: &str, entry: &SavedInstance) -> anyhow::Result<()> {
+    let wait = create::ssh_wait();
+    ui::println(&format!(
+        "waiting for `{nickname}` to accept ssh connections; this can take a few minutes"
+    ));
+    let probe = remote::probe_args(entry, !cfg!(windows));
+    let probe: Vec<&str> = probe.iter().map(String::as_str).collect();
+    let spinner = ui::spinner(format!("waiting for ssh on `{nickname}`"));
+    let started = std::time::Instant::now();
+    let mut attempts = 0;
+    let last = loop {
+        attempts += 1;
+        let output = gcloud.run(&probe).hint(format!(
+            "check that the Google Cloud CLI works with `gcloud --version`, then run the lab setup with `hpds gcp update {}`",
+            shell_word(nickname)
+        ))?;
+        if output.success {
+            spinner.finish_and_clear();
+            ui::success(&format!("`{nickname}` accepts ssh connections"));
+            return Ok(());
+        }
+        if !wait.keep_trying(attempts, started.elapsed()) {
+            break output;
+        }
+        spinner.set_message(format!(
+            "waiting for ssh on `{nickname}` (try {} of {})",
+            attempts + 1,
+            wait.attempts
+        ));
+        std::thread::sleep(wait.delay);
+    };
+    spinner.finish_and_clear();
+    Err(create::ssh_timeout_error(nickname, attempts, Some(&last)))
 }
 
 /// `word` with its first letter in upper case.

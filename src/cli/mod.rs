@@ -124,8 +124,10 @@ pub enum Command {
     /// Manage lab GCP VM instances by nickname
     ///
     /// Saves short nicknames for the lab's Google Cloud VM instances.
-    /// `add` picks a project and instance through `gcloud` and saves it;
-    /// `remove` forgets a saved nickname without touching the VM. `list`
+    /// `setup` creates a new instance, saves it, and runs the lab setup on
+    /// it; `add` picks an existing project and instance through `gcloud`
+    /// and saves it; `remove` forgets a saved nickname without touching the
+    /// VM. `list`
     /// shows each saved instance's status, `start` and `stop` change it,
     /// `ssh` connects with the RStudio Server and code-server ports
     /// forwarded, and `update` runs the lab update script on it. Needs the

@@ -209,31 +209,59 @@ impl<'a> Gcloud<'a> {
         &self,
         args: &[&str],
     ) -> anyhow::Result<std::process::ExitStatus> {
-        // Spawn what the runner's PATH search resolves, as captured runs
-        // do, so `gcloud.cmd` is found on Windows.
+        self.command(args)
+            .status()
+            .with_context(|| spawn_failure(args))
+            .hint(spawn_hint())
+    }
+
+    /// A process for gcloud with `args`. It spawns what the runner's PATH
+    /// search resolves, as captured runs do, so `gcloud.cmd` is found on
+    /// Windows.
+    fn command(&self, args: &[&str]) -> std::process::Command {
         let resolved = self
             .runner
             .which(&self.program)
             .map(std::path::PathBuf::into_os_string)
             .unwrap_or_else(|| OsString::from(&self.program));
-        std::process::Command::new(resolved)
-            .args(args)
-            .status()
-            .with_context(|| format!("could not run `gcloud {}`", args.join(" ")))
-            .hint(format!(
-                "check that the Google Cloud CLI is installed ({INSTALL_URL}), then retry"
-            ))
+        let mut command = std::process::Command::new(resolved);
+        command.args(args);
+        command
     }
 
     /// Run gcloud with `args`, handing its stdout to `on_output` as it
     /// arrives; stdin and stderr stay attached to the terminal.
+    ///
+    /// For a command the user watches while hpds reads its output too:
+    /// `on_output` gets every chunk in order, as soon as gcloud writes it,
+    /// and is expected to show it. Returns gcloud's exit status. A failure
+    /// to read the output stops the reading but still waits for gcloud.
     pub(crate) fn run_watching(
         &self,
         args: &[&str],
-        on_output: impl FnMut(&[u8]),
+        mut on_output: impl FnMut(&[u8]),
     ) -> anyhow::Result<std::process::ExitStatus> {
-        let _ = (args, on_output);
-        todo!()
+        let mut child = self
+            .command(args)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .with_context(|| spawn_failure(args))
+            .hint(spawn_hint())?;
+        if let Some(mut stdout) = child.stdout.take() {
+            let mut buffer = [0u8; 8192];
+            loop {
+                match std::io::Read::read(&mut stdout, &mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => on_output(buffer.get(..read).unwrap_or_default()),
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        child
+            .wait()
+            .with_context(|| format!("could not wait for `gcloud {}`", args.join(" ")))
+            .hint("check whether the command finished on the instance, then retry")
     }
 
     /// Probe gcloud's credentials: an active account must exist and be able
@@ -332,6 +360,16 @@ impl<'a> Gcloud<'a> {
         listing::parse_instances(&output.stdout)
             .hint("update the Google Cloud CLI with `gcloud components update`, then retry")
     }
+}
+
+/// The context for a gcloud with `args` that could not be started.
+fn spawn_failure(args: &[&str]) -> String {
+    format!("could not run `gcloud {}`", args.join(" "))
+}
+
+/// The hint for a gcloud that could not be started.
+fn spawn_hint() -> String {
+    format!("check that the Google Cloud CLI is installed ({INSTALL_URL}), then retry")
 }
 
 /// Make sure gcloud is installed and logged in, returning the active

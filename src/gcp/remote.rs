@@ -1,8 +1,9 @@
 //! What hpds asks gcloud to do to one saved instance: the command lines
-//! for describing, starting, stopping, connecting to, and updating it, how
-//! a `describe` answer becomes a status, and what `hpds gcp start`, `hpds
-//! gcp ssh`, and `hpds gcp update` do for each status. Everything here is
-//! pure; the command layer runs gcloud.
+//! for describing, starting, stopping, probing, and connecting to it and
+//! for running the lab scripts on it, how a `describe` answer becomes a
+//! status, what `hpds gcp start`, `hpds gcp ssh`, and `hpds gcp update` do
+//! for each status, and the errors for a lab script run that failed.
+//! Everything here is pure; the command layer runs gcloud.
 
 use anyhow::Context;
 
@@ -146,76 +147,6 @@ pub(crate) fn script_url(script: &str) -> String {
     format!("{LAB_SCRIPTS_URL}/{script}")
 }
 
-/// The command `hpds gcp update` runs on the instance: download
-/// `update.sh` and pipe it to bash. The pipeline runs under bash with
-/// `pipefail` whatever the login shell is, so a failed download fails the
-/// command instead of feeding bash an empty script.
-pub(crate) fn update_command() -> String {
-    format!(
-        "bash -o pipefail -c 'curl -fsSL {} | bash'",
-        script_url("update.sh")
-    )
-}
-
-/// `gcloud compute ssh` for `entry`, running [`update_command`].
-pub(crate) fn update_args(entry: &SavedInstance) -> Vec<String> {
-    let mut args = command(&["compute", "ssh"], entry);
-    args.push("--command".into());
-    args.push(update_command());
-    args
-}
-
-/// The error for an update of `nickname` whose `gcloud compute ssh` ended
-/// with the failure `code`, or by a signal when `code` is `None`.
-/// `brought_up` says whether hpds just started or resumed the instance.
-///
-/// Exit code 255 is ssh's own: the connection failed, or an established
-/// session dropped while the script ran. The command runs without a
-/// terminal, so a dropped session can leave the script running on the
-/// instance. Any other code can come from the script, from the download,
-/// or from gcloud itself. Every case points at [`SETUP_LOG`] on the
-/// instance, which shows whether and how far the script ran, except a
-/// connection that failed right after hpds brought the instance up, where
-/// sshd is most likely still starting.
-pub(crate) fn update_failure(code: Option<i32>, brought_up: bool, nickname: &str) -> anyhow::Error {
-    let nick = shell_word(nickname);
-    let rerun = format!("`hpds gcp update {nick}`");
-    let check_log =
-        format!("check {SETUP_LOG} on the instance (connect with `hpds gcp ssh {nick}`)");
-    let (message, hint) = match code {
-        Some(255) => (
-            format!(
-                "the connection to `{nickname}` failed or was lost during the update: \
-                 `gcloud compute ssh` exited with status 255"
-            ),
-            ssh_retry_hint(255, brought_up, Action::Update, nickname).unwrap_or_else(|| {
-                format!(
-                    "see ssh's message above; the update script may not have started, or may still be running, \
-                     so {check_log} to see whether and how far it ran, then rerun {rerun} once it has stopped"
-                )
-            }),
-        ),
-        Some(code) => (
-            format!(
-                "the update of `{nickname}` did not finish: `gcloud compute ssh` exited with status {code}"
-            ),
-            format!(
-                "see the messages above and the full log: {check_log}, then rerun {rerun}"
-            ),
-        ),
-        None => (
-            format!("the update of `{nickname}` was interrupted"),
-            format!(
-                "the update script may still be running on the instance; {check_log} to see how far it got, \
-                 then rerun {rerun} once it has stopped"
-            ),
-        ),
-    };
-    Err::<(), _>(anyhow::anyhow!(message))
-        .hint(hint)
-        .unwrap_err()
-}
-
 /// A lab script hpds runs on an instance over ssh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LabScript {
@@ -225,33 +156,121 @@ pub(crate) enum LabScript {
     Update,
 }
 
-/// The command that runs `script` on the instance.
+impl LabScript {
+    /// The script's file name in the release.
+    fn file(self) -> &'static str {
+        match self {
+            LabScript::Setup => "setup.sh",
+            LabScript::Update => "update.sh",
+        }
+    }
+
+    /// What a run of the script is called in messages: `setup` or
+    /// `update`.
+    fn noun(self) -> &'static str {
+        match self {
+            LabScript::Setup => "setup",
+            LabScript::Update => "update",
+        }
+    }
+}
+
+/// The command that runs `script` on the instance: download it and pipe it
+/// to bash. The pipeline runs under bash with `pipefail` whatever the login
+/// shell is, so a failed download fails the command instead of feeding
+/// bash an empty script.
 pub(crate) fn script_command(script: LabScript) -> String {
-    let _ = script;
-    todo!()
+    format!(
+        "bash -o pipefail -c 'curl -fsSL {} | bash'",
+        script_url(script.file())
+    )
 }
 
 /// `gcloud compute ssh` for `entry`, running [`script_command`].
 pub(crate) fn script_args(script: LabScript, entry: &SavedInstance) -> Vec<String> {
-    let _ = (script, entry);
-    todo!()
+    let mut args = command(&["compute", "ssh"], entry);
+    args.push("--command".into());
+    args.push(script_command(script));
+    args
 }
 
-/// The error for a run of `script` that failed.
+/// `gcloud compute ssh` for `entry` running only `true`, to learn whether
+/// the instance accepts ssh connections yet. `--quiet` keeps gcloud from
+/// asking anything (it creates a missing ssh key without a passphrase).
+/// When gcloud runs OpenSSH (`openssh`, everywhere but Windows), ssh gives
+/// up on a connection after 10 seconds. On Windows gcloud runs PuTTY's
+/// plink, which has no `-o` option, and gcloud passes `--ssh-flag` values
+/// through unchanged, so the flag is left out there.
+pub(crate) fn probe_args(entry: &SavedInstance, openssh: bool) -> Vec<String> {
+    let mut args = command(&["compute", "ssh"], entry);
+    args.push("--quiet".into());
+    if openssh {
+        args.push("--ssh-flag=-oConnectTimeout=10".into());
+    }
+    args.push("--command".into());
+    args.push("true".into());
+    args
+}
+
+/// The error for a run of `script` on `nickname` whose `gcloud compute
+/// ssh` ended with the failure `code`, or by a signal when `code` is
+/// `None`. `brought_up` says whether hpds just started or resumed the
+/// instance.
+///
+/// Exit code 255 is ssh's own: the connection failed, or an established
+/// session dropped while the script ran. The command runs without a
+/// terminal, so a dropped session can leave the script running on the
+/// instance. Any other code can come from the script, from the download,
+/// or from gcloud itself. Every case points at [`SETUP_LOG`] on the
+/// instance, which shows whether and how far the script ran, except a
+/// connection that failed right after hpds brought the instance up, where
+/// sshd is most likely still starting. A setup that did not finish is
+/// finished with `hpds gcp update`, whose script installs hpds when it is
+/// missing and runs the same server setup.
 pub(crate) fn script_failure(
     script: LabScript,
     code: Option<i32>,
     brought_up: bool,
     nickname: &str,
 ) -> anyhow::Error {
-    let _ = (script, code, brought_up, nickname);
-    todo!()
-}
-
-/// The quiet ssh probe for `entry`.
-pub(crate) fn probe_args(entry: &SavedInstance) -> Vec<String> {
-    let _ = entry;
-    todo!()
+    let nick = shell_word(nickname);
+    let noun = script.noun();
+    let next = match script {
+        LabScript::Update => format!("rerun `hpds gcp update {nick}`"),
+        LabScript::Setup => format!("finish the setup with `hpds gcp update {nick}`"),
+    };
+    let check_log =
+        format!("check {SETUP_LOG} on the instance (connect with `hpds gcp ssh {nick}`)");
+    let (message, hint) = match code {
+        Some(255) => (
+            format!(
+                "the connection to `{nickname}` failed or was lost during the {noun}: \
+                 `gcloud compute ssh` exited with status 255"
+            ),
+            ssh_retry_hint(255, brought_up, Action::Update, nickname).unwrap_or_else(|| {
+                format!(
+                    "see ssh's message above; the {noun} script may not have started, or may still be running, \
+                     so {check_log} to see whether and how far it ran, then {next} once it has stopped"
+                )
+            }),
+        ),
+        Some(code) => (
+            format!(
+                "the {noun} of `{nickname}` did not finish: `gcloud compute ssh` exited with status {code}"
+            ),
+            format!("see the messages above, {check_log}, then {next}"),
+        ),
+        None => (
+            format!("the {noun} of `{nickname}` was interrupted"),
+            format!(
+                "the {noun} script may still be running on the instance; {check_log} to see how far it got, \
+                 then {next} once it has stopped"
+            ),
+        ),
+    };
+    Err::<(), _>(anyhow::anyhow!(message))
+        .hint(hint)
+        .unwrap_err()
 }
 
 /// What gcloud says about a saved instance.
@@ -711,7 +730,7 @@ mod tests {
     #[test]
     fn the_ssh_probe_is_quiet_and_bounded() {
         assert_eq!(
-            probe_args(&alpha()),
+            probe_args(&alpha(), true),
             [
                 "compute",
                 "ssh",
@@ -722,6 +741,25 @@ mod tests {
                 "example-lab-analysis",
                 "--quiet",
                 "--ssh-flag=-oConnectTimeout=10",
+                "--command",
+                "true",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_ssh_probe_passes_no_openssh_flag_to_plink() {
+        assert_eq!(
+            probe_args(&alpha(), false),
+            [
+                "compute",
+                "ssh",
+                "alpha-workbench",
+                "--zone",
+                "us-west1-b",
+                "--project",
+                "example-lab-analysis",
+                "--quiet",
                 "--command",
                 "true",
             ]

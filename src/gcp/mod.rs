@@ -2,7 +2,8 @@
 //! ([`gcloud`]), parsing of `gcloud ... --format=json` listings
 //! ([`listing`]), the saved-instance registry in `gcp.toml`
 //! ([`registry`]), the per-instance gcloud commands and statuses
-//! ([`remote`]), and the `hpds gcp list` rendering ([`table`]).
+//! ([`remote`]), creating a new instance for `hpds gcp setup`
+//! ([`create`]), and the `hpds gcp list` rendering ([`table`]).
 //!
 //! Nothing here prints directly. Interactive choices go through
 //! `ui::prompt`, and every prompt has a flag-driven alternative in the
