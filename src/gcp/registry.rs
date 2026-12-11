@@ -9,8 +9,9 @@
 //! ```
 //!
 //! People may edit the file by hand. Loading reads only the modeled
-//! fields; saving edits the file as it stands, so comments, key order, and
-//! keys hpds does not know survive.
+//! fields; saving edits the file as it stands, so comments (including one
+//! after a value hpds changes), key order, and keys hpds does not know
+//! survive.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -165,7 +166,8 @@ impl Registry {
 
     /// Make the `instances` of `document` match this registry: entries it
     /// lacks are removed, and each saved entry's project, zone, and
-    /// instance are set where they differ. Everything else, such as
+    /// instance are set where they differ, keeping a changed value's
+    /// spacing and same-line comment. Everything else, such as
     /// comments, other keys in an entry, and other top-level keys and
     /// tables, is left as it is. A new entry gets a blank line before it
     /// unless it is the first thing in the file.
@@ -214,8 +216,22 @@ impl Registry {
                 ("zone", &entry.zone),
                 ("instance", &entry.instance),
             ] {
-                if table.get(key).and_then(Item::as_str) != Some(value.as_str()) {
-                    table.insert(key, toml_edit::value(value.as_str()));
+                match table.get_mut(key) {
+                    Some(item) if item.as_str() == Some(value.as_str()) => {}
+                    Some(item) => {
+                        // Assign in place so the key keeps its spacing,
+                        // and carry the old value's decor over so a
+                        // same-line comment survives the change.
+                        let decor = item.as_value().map(|old| old.decor().clone());
+                        let mut replacement = toml_edit::Value::from(value.as_str());
+                        if let Some(decor) = decor {
+                            *replacement.decor_mut() = decor;
+                        }
+                        *item = Item::Value(replacement);
+                    }
+                    None => {
+                        table.insert(key, toml_edit::value(value.as_str()));
+                    }
                 }
             }
         }

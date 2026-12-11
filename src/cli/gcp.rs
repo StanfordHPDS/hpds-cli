@@ -696,7 +696,8 @@ fn setup(args: SetupArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    ui::println(&create::interrupt_note(&new));
+    // Recovery guidance for a Ctrl-C mid-create, so --quiet does not hide it.
+    ui::data(&create::interrupt_note(&new));
     let create_refs: Vec<&str> = create_args.iter().map(String::as_str).collect();
     let status = gcloud.run_interactive(&create_refs)?;
     if !status.success() {
