@@ -1618,7 +1618,10 @@ fn setup_shows_the_create_command_before_running_it() {
         .stdout(predicate::str::contains(
             "gcloud compute instances create gamma-box",
         ))
-        .stdout(predicate::str::contains("--machine-type=e2-standard-4"));
+        .stdout(predicate::str::contains("--machine-type=e2-standard-4"))
+        .stdout(predicate::str::contains(
+            "if this is interrupted, check with `gcloud compute instances list --project example-lab-analysis`",
+        ));
 }
 
 #[test]
@@ -2059,6 +2062,7 @@ fn setup_that_cannot_save_keeps_the_registry_hint_and_the_add_hint() {
             "created `gamma-box` but could not save it",
         ))
         .stderr(predicate::str::contains("fix the file by hand"))
+        .stderr(predicate::str::contains("retry").not())
         .stderr(predicate::str::contains(
             "hpds gcp add --project example-lab-analysis --instance gamma-box --zone us-east1-b",
         ));

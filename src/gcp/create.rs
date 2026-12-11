@@ -478,6 +478,11 @@ pub(crate) fn ssh_complaint(stderr: &str) -> Vec<String> {
     }
 }
 
+pub(crate) fn interrupt_note(new: &NewInstance) -> String {
+    let _ = new;
+    todo!()
+}
+
 /// The error for a new instance, saved as `nickname`, that did not accept
 /// ssh connections in `attempts` probes; `last` is the last probe's
 /// output, whose complaint the error quotes.
@@ -883,6 +888,47 @@ mod tests {
         assert_eq!(
             ssh_complaint(SSH_REFUSED),
             ["ssh: connect to host 203.0.113.10 port 22: Connection refused"]
+        );
+    }
+
+    const SSH_IAP_FAILED: &str =
+        include_str!("../../tests/fixtures/tool-output/gcloud/compute-ssh-iap-failed.stderr");
+
+    #[test]
+    fn an_iap_tunnel_error_is_quoted_instead_of_a_warning_paragraph() {
+        assert_eq!(
+            ssh_complaint(SSH_IAP_FAILED),
+            ["Error while connecting [4033: 'not authorized']."]
+        );
+    }
+
+    #[test]
+    fn the_ssh_complaint_skips_key_and_iap_notices() {
+        let stderr = "External IP address was not found; defaulting to using IAP tunneling.\n\
+            Using private SSH key /home/alice-example/.ssh/google_compute_engine to log in.\n\
+            ERROR: (gcloud.compute.ssh) [/usr/bin/ssh] exited with return code [255].\n";
+        assert_eq!(
+            ssh_complaint(stderr),
+            ["[/usr/bin/ssh] exited with return code [255]."]
+        );
+    }
+
+    #[test]
+    fn the_create_announces_how_to_recover_from_an_interruption() {
+        let note = interrupt_note(&gamma());
+        assert!(
+            note.starts_with("if this is interrupted"),
+            "note was: {note}"
+        );
+        assert!(
+            note.contains("gcloud compute instances list --project example-lab-analysis"),
+            "note was: {note}"
+        );
+        assert!(
+            note.contains(
+                "hpds gcp add --project example-lab-analysis --instance gamma-box --zone us-west1-c"
+            ),
+            "note was: {note}"
         );
     }
 

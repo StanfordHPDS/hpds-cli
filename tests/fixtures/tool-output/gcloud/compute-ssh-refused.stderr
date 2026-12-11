@@ -1,6 +1,8 @@
 Updating project ssh metadata...done.
 Waiting for SSH key to propagate.
+Using private SSH key /home/alice-example/.ssh/google_compute_engine to log in.
 ssh: connect to host 203.0.113.10 port 22: Connection refused
+
 Recommendation: To check for possible causes of SSH connectivity issues and get
 recommendations, rerun the ssh command with the --troubleshoot option.
 

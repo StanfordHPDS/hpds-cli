@@ -1,0 +1,21 @@
+External IP address was not found; defaulting to using IAP tunneling.
+Using private SSH key /home/alice-example/.ssh/google_compute_engine to log in.
+WARNING:
+
+To increase the performance of the tunnel, consider installing NumPy. For instructions,
+please see https://cloud.google.com/iap/docs/using-tcp-forwarding#increasing_the_tcp_upload_bandwidth
+
+ERROR: (gcloud.compute.start-iap-tunnel) Error while connecting [4033: 'not authorized'].
+kex_exchange_identification: Connection closed by remote host
+Connection closed by UNKNOWN port 65535
+
+Recommendation: To check for possible causes of SSH connectivity issues and get
+recommendations, rerun the ssh command with the --troubleshoot option.
+
+gcloud compute ssh gamma-box --project=example-lab-analysis --zone=us-east1-b --troubleshoot
+
+Or, to investigate an IAP tunneling issue:
+
+gcloud compute ssh gamma-box --project=example-lab-analysis --zone=us-east1-b --troubleshoot --tunnel-through-iap
+
+ERROR: (gcloud.compute.ssh) [/usr/bin/ssh] exited with return code [255].

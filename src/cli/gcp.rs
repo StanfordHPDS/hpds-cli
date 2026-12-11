@@ -851,6 +851,11 @@ fn save_new_instance(
     })
 }
 
+fn save_by_hand_hint(advice: Option<&str>, entry: &SavedInstance) -> String {
+    let _ = (advice, entry);
+    todo!()
+}
+
 /// Probe the new instance over ssh until it answers, showing progress, or
 /// fail with what the last probe said once the wait runs out (see
 /// [`create::ssh_wait`]).
@@ -1088,6 +1093,41 @@ fn remove(args: RemoveArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gamma_entry() -> SavedInstance {
+        SavedInstance {
+            project: "example-lab-analysis".into(),
+            zone: "us-east1-b".into(),
+            instance: "gamma-box".into(),
+        }
+    }
+
+    const ADD: &str = "`hpds gcp add --project example-lab-analysis --instance gamma-box --zone us-east1-b --name <NICK>`";
+
+    #[test]
+    fn a_save_failure_without_advice_points_at_add_and_update() {
+        let hint = save_by_hand_hint(None, &gamma_entry());
+        assert_eq!(
+            hint,
+            format!("save it with {ADD}, then finish its setup with `hpds gcp update <NICK>`")
+        );
+    }
+
+    #[test]
+    fn a_save_failure_leads_from_its_advice_to_add_without_a_retry() {
+        let hint = save_by_hand_hint(
+            Some("check that `/home/alice-example/.config/hpds` is writable, then retry"),
+            &gamma_entry(),
+        );
+        assert_eq!(
+            hint,
+            format!(
+                "check that `/home/alice-example/.config/hpds` is writable, then save it with \
+                 {ADD} and finish its setup with `hpds gcp update <NICK>`"
+            )
+        );
+        assert!(!hint.contains("retry"), "hint was: {hint}");
+    }
 
     #[test]
     fn a_name_flag_always_supplies_the_nickname() {
