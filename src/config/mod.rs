@@ -12,6 +12,8 @@
 mod discover;
 pub(crate) mod raw;
 
+pub(crate) use discover::user_config_dir;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;

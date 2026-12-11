@@ -5,7 +5,6 @@ edition = "2024"
 description = "Unified tooling for the Stanford HPDS lab: project templates, machine setup, and repo audits"
 license = "MIT"
 repository = "https://github.com/StanfordHPDS/hpds-cli"
-homepage = "https://github.com/StanfordHPDS/hpds-cli"
 
 [dependencies]
 anstyle = "1.0.14"
@@ -28,6 +27,7 @@ tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 toml = "0.9"
+toml_edit = "0.24"
 ureq = "3"
 zip = { version = "8.6.0", default-features = false, features = ["deflate"] }
 

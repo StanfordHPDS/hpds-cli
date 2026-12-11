@@ -90,6 +90,14 @@ pub fn text(prompt: &str, default: &str) -> anyhow::Result<String> {
         .with_context(|| format!("could not read an answer to \"{prompt}\""))
 }
 
+/// Ask for a line of text with no default answer, for a value hpds cannot
+/// suggest; pressing enter answers with the empty string.
+pub fn text_no_default(prompt: &str) -> anyhow::Result<String> {
+    ensure_interactive(prompt)?;
+    with_prompt(|| inquire::Text::new(prompt).prompt())
+        .with_context(|| format!("could not read an answer to \"{prompt}\""))
+}
+
 /// Ask a yes/no question. `default` is used as the highlighted answer.
 pub fn confirm(prompt: &str, default: bool) -> anyhow::Result<bool> {
     ensure_interactive(prompt)?;

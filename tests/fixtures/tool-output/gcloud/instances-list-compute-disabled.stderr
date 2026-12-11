@@ -1,0 +1,9 @@
+ERROR: (gcloud.compute.instances.list) Some requests did not succeed:
+ - Compute Engine API has not been used in project 209715200456 before or it is disabled. Enable it by visiting https://console.developers.google.com/apis/api/compute.googleapis.com/overview?project=209715200456 then retry. If you enabled this API recently, wait a few minutes for the action to propagate to our systems and retry.
+ - '@type': type.googleapis.com/google.rpc.ErrorInfo
+   domain: googleapis.com
+   metadata:
+     consumer: projects/209715200456
+     service: compute.googleapis.com
+   reason: SERVICE_DISABLED
+

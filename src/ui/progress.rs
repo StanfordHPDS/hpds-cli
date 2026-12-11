@@ -137,6 +137,11 @@ impl Spinner {
         self.bar.is_hidden()
     }
 
+    /// Replace the text beside the spinner.
+    pub fn set_message(&self, msg: impl Into<String>) {
+        self.bar.set_message(msg.into());
+    }
+
     /// Remove the spinner from the screen.
     pub fn finish_and_clear(self) {
         drop(self);

@@ -31,6 +31,7 @@ pub use sink::{log_path, with_log_path};
 #[cfg(test)]
 pub(crate) use sink::{read_log, temp_log};
 
+pub(crate) use error::hint_of;
 #[allow(unused_imports)] // consumed only by unit tests today; part of the ui API
 pub use error::render_error;
 pub use error::{HintExt, error};
@@ -40,7 +41,7 @@ pub use progress::progress_bar;
 pub use progress::{Spinner, spinner};
 pub use prompt::{
     can_prompt, confirm, multiselect_all, multiselect_with_defaults, select, set_non_interactive,
-    text,
+    text, text_no_default,
 };
 
 use std::io::IsTerminal;
@@ -220,6 +221,20 @@ pub fn data(msg: &str) {
     std::println!("{msg}");
 }
 
+/// Copy a child process's output to stdout as it arrives, unchanged, for
+/// a command hpds watches while the user reads along (see
+/// `Gcloud::run_watching`). Like the output of a child attached to the
+/// terminal it is neither suppressed by `--quiet` nor written to the log.
+/// A stdout that can no longer be written is ignored, so hpds still waits
+/// for the child and reports how it ended.
+pub fn passthrough(bytes: &[u8]) {
+    use std::io::Write as _;
+    let mut stdout = std::io::stdout().lock();
+    // Ignored on purpose; see above.
+    let _ = stdout.write_all(bytes);
+    let _ = stdout.flush();
+}
+
 /// Print a green `✓`-prefixed success line to stdout. Suppressed on the
 /// terminal by `--quiet`; still written to the log.
 pub fn success(msg: &str) {
@@ -245,6 +260,23 @@ fn success_line(msg: &str, quiet: bool) {
 /// visible alongside errors.
 pub fn warn(msg: &str) {
     emit(LineKind::Warning, msg, &render_warn(msg, stderr_colors()));
+}
+
+fn render_hint(msg: &str, use_color: bool) -> String {
+    format!("{} {msg}", paint(HINT_STYLE, "hint:", use_color))
+}
+
+/// Print a `hint:`-prefixed line to stderr saying what to do next, for
+/// advice that follows a warning or a child process's own error rather
+/// than an hpds error (whose hint [`fn@error`] renders). Not suppressed by
+/// `--quiet`. In compact mode, which only `hpds setup` uses, the hint goes
+/// to the log only, as a `Notice` line.
+pub fn hint_line(msg: &str) {
+    emit(
+        LineKind::Notice,
+        &format!("hint: {msg}"),
+        &render_hint(msg, stderr_colors()),
+    );
 }
 
 #[cfg(test)]
@@ -365,6 +397,30 @@ mod tests {
     #[test]
     fn warn_line_with_color_contains_ansi() {
         assert!(render_warn("careful", true).contains(ESC));
+    }
+
+    #[test]
+    fn hint_line_without_color_has_hint_prefix_and_no_ansi() {
+        let out = render_hint("run `gcloud auth login`, then retry", false);
+        assert_eq!(out, "hint: run `gcloud auth login`, then retry");
+    }
+
+    #[test]
+    fn hint_line_goes_to_stderr_as_plain_hint_text() {
+        let ((), transcript) = capture(|| hint_line("rerun `hpds gcp ssh alpha` in a moment"));
+        let entries = transcript.entries();
+        assert_eq!(entries.len(), 1, "entries were: {entries:?}");
+        assert_eq!(entries[0].kind.stream(), Some(Stream::Stderr));
+        let plain = entries[0].plain();
+        assert_eq!(plain, "hint: rerun `hpds gcp ssh alpha` in a moment");
+        assert!(!plain.contains(ESC), "plain was: {plain:?}");
+    }
+
+    #[test]
+    fn hint_line_with_color_contains_ansi() {
+        let out = render_hint("retry", true);
+        assert!(out.contains(ESC), "out was: {out:?}");
+        assert!(out.ends_with(" retry"), "out was: {out:?}");
     }
 
     #[test]

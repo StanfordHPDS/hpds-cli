@@ -289,6 +289,94 @@ When GitHub returns only part of the results, for example because an organizatio
 The markdown report then ends with a note, and the JSON document lists GitHub's messages in its `warnings` array, which is empty when the results are complete.
 A name given to `--org` that matches no organization or user on GitHub is an error, not an empty list.
 
+### GCP instances
+
+Save short nicknames for the lab's Google Cloud VM instances.
+The `hpds gcp` commands need the Google Cloud CLI ([install it](https://cloud.google.com/sdk/docs/install)); when gcloud is not logged in, they offer to run `gcloud auth login` for you.
+
+`hpds gcp setup` creates a new instance and sets it up for lab work.
+It asks for the project (from a list you can filter by typing), the instance name, the zone, the machine type, the disk size, and a nickname, offering the lab's defaults: Ubuntu 24.04 LTS on an n1-standard-8 (8 vCPUs, 30 GB of memory) with a 200 GB disk in us-west1-c, saved under the instance name.
+It then shows the `gcloud compute instances create` command and asks before running it, since the instance is billed until you stop or delete it.
+Once the instance exists, hpds saves it, waits until it accepts ssh connections, and runs the lab's setup script on it, showing the script's output as it goes:
+
+```console
+$ hpds gcp setup
+$ hpds gcp setup --project example-lab-analysis --instance gamma-box --name gamma --yes
+$ hpds gcp setup --project example-lab-analysis --instance gamma-box --plan
+```
+
+Each question has a flag: `--project`, `--instance`, `--zone`, `--machine-type`, `--disk-size`, and `--name`.
+`--yes` uses the defaults for anything not given and creates the instance without asking, and `--plan` prints the create command without creating anything.
+Outside an interactive terminal, `--project`, `--instance`, and `--yes` (or `--plan`) are required.
+The setup script takes several minutes, and its full log is `~/hpds-setup.log` on the instance.
+When the system updates need it, the script reboots the instance at the end; connect with `hpds gcp ssh` a minute or two later.
+If the setup does not finish, the instance is still saved: look at the log, then finish the setup with `hpds gcp update`.
+
+`hpds gcp add` saves an instance that already exists.
+It asks which project and instance to save, with a list you can filter by typing, then asks for a nickname, offering the instance name:
+
+```console
+$ hpds gcp add
+$ hpds gcp add --project example-lab-analysis --instance alpha-workbench --zone us-west1-b --name alpha
+```
+
+Flags skip the matching questions: with `--project` and `--instance`, hpds looks up the zone itself.
+With all three, it lists nothing and does not ask for a nickname: the instance is saved under its own name unless `--name` gives another.
+Saving a different instance over a nickname that already exists asks first; pass `--force` to replace it without asking.
+Saved instances live in `gcp.toml` in the hpds user config directory, beside `config.toml`.
+
+`hpds gcp remove` forgets a saved nickname; it never touches the VM itself.
+In an interactive terminal, leave the nickname out to pick from the saved ones:
+
+```console
+$ hpds gcp remove alpha
+$ hpds gcp remove
+```
+
+`hpds gcp list` shows every saved instance with the status gcloud reports for it:
+
+```console
+$ hpds gcp list
+NAME   INSTANCE         STATUS      ZONE           PROJECT
+alpha  alpha-workbench  RUNNING     us-west1-b     example-lab-analysis
+beta   beta-gpu-box     TERMINATED  us-central1-a  example-lab-analysis
+$ hpds gcp list --format json
+```
+
+`NOT_CREATED` means the saved instance no longer exists in its zone and project; forget it with `hpds gcp remove`.
+`UNAVAILABLE` means gcloud could not say, for example because its login expired; the table still lists every saved entry, and the reason gcloud gave follows it with what to do next.
+
+`hpds gcp start` and `hpds gcp stop` start and stop a saved instance, showing gcloud's own progress.
+`hpds gcp start` also resumes a suspended instance, and leaves one that is already running as it is.
+`hpds gcp stop --all` stops every saved instance, carries on past any that fail, and exits non-zero if one did:
+
+```console
+$ hpds gcp start alpha
+$ hpds gcp stop alpha
+$ hpds gcp stop --all
+```
+
+`hpds gcp ssh` connects to a saved instance and forwards local ports 8787 and 8080 to it, so RStudio Server opens at <http://localhost:8787> and code-server at <http://localhost:8080> while the session lasts.
+Pass `--no-ports` to connect without forwarding.
+When the instance is stopped, hpds offers to start it first (or to resume a suspended one); outside an interactive terminal it stops with the command to run instead.
+hpds exits with ssh's exit code.
+As with `remove`, leave the nickname out of `start`, `stop`, or `ssh` in an interactive terminal to pick from the saved instances:
+
+```console
+$ hpds gcp ssh alpha
+$ hpds gcp ssh alpha --no-ports
+$ hpds gcp ssh
+```
+
+`hpds gcp update` updates the lab software on a saved instance: it runs the lab's update script there over ssh, showing the script's output as it goes.
+The full log is `~/hpds-setup.log` on the instance, and the script's next steps say whether a reboot is pending.
+As with `ssh`, a stopped instance is offered a start first, and the nickname can be left out to pick one:
+
+```console
+$ hpds gcp update alpha
+$ hpds gcp update
+```
+
 ## Documentation
 
 - [docs/audit-bot.md](docs/audit-bot.md): how the audit bot files issues and comments on pull requests.

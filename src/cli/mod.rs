@@ -4,6 +4,7 @@ mod audit;
 mod audit_all;
 mod completions;
 mod config;
+mod gcp;
 mod git;
 mod inbox;
 mod init;
@@ -120,6 +121,19 @@ pub enum Command {
     /// updated work first. --format markdown prints a linked report;
     /// --format json prints a stable schema for scripts.
     Inbox(inbox::InboxArgs),
+    /// Manage lab GCP VM instances by nickname
+    ///
+    /// Saves short nicknames for the lab's Google Cloud VM instances.
+    /// `setup` creates a new instance, saves it, and runs the lab setup on
+    /// it; `add` picks an existing project and instance through `gcloud`
+    /// and saves it; `remove` forgets a saved nickname without touching the
+    /// VM. `list`
+    /// shows each saved instance's status, `start` and `stop` change it,
+    /// `ssh` connects with the RStudio Server and code-server ports
+    /// forwarded, and `update` runs the lab update script on it. Needs the
+    /// Google Cloud CLI, logged in with `gcloud auth login`. Saved
+    /// instances live in gcp.toml in the hpds user config directory.
+    Gcp(gcp::GcpArgs),
     /// Audit the current repo (or the whole org) against lab standards
     ///
     /// With no subcommand, audits the current repo and exits 1 on any
@@ -198,6 +212,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Git(args) => git::run(args),
         Command::Repo(args) => repo::run(args, &global),
         Command::Inbox(args) => inbox::run(args),
+        Command::Gcp(args) => gcp::run(args),
         Command::Audit(args) => audit::run(args, &global),
         Command::Config(args) => config::run(args, &global),
         Command::Completions(args) => completions::run(args),
@@ -241,6 +256,16 @@ impl UsageError {
     pub fn hint(&self) -> String {
         self.hint.clone()
     }
+}
+
+/// A failure a child process has already reported on the terminal, such
+/// as an ssh session that ended with an error. `main` exits with `code`
+/// and prints nothing more.
+#[derive(Debug, thiserror::Error)]
+#[error("the command exited with status {code}")]
+pub struct SilentExit {
+    /// The exit code hpds passes on.
+    pub code: u8,
 }
 
 /// Convenience constructor for command-level usage errors.

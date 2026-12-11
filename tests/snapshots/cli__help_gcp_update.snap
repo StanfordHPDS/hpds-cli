@@ -1,0 +1,29 @@
+---
+source: tests/cli.rs
+expression: "help_output(& [\"gcp\", \"update\", \"--help\"])"
+---
+Update the lab software on a saved GCP VM instance
+
+Runs the lab's update script (`update.sh` from the StanfordHPDS/gcp_setup_script releases) on the instance through `gcloud compute ssh`, showing its output as it goes. The script's full log is ~/hpds-setup.log on the instance, and its next steps say whether a reboot is pending. A stopped instance is offered a start first, and a suspended one a resume. Without a nickname, pick one of the saved instances.
+
+Usage: hpds gcp update [OPTIONS] [NICK]
+
+Arguments:
+  [NICK]
+          Nickname of the saved instance to update (omit to pick one)
+
+Options:
+  -v, --verbose
+          Show more detail (underlying commands, tool names)
+
+  -q, --quiet
+          Suppress all output except errors
+
+      --no-color
+          Disable colored output
+
+      --config <PATH>
+          Use this config file instead of discovering hpds.toml
+
+  -h, --help
+          Print help (see a summary with '-h')

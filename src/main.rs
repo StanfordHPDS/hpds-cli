@@ -5,6 +5,7 @@
 mod audit;
 mod cli;
 mod config;
+mod gcp;
 mod gitx;
 mod inbox;
 mod install;
@@ -27,8 +28,14 @@ fn main() -> ExitCode {
 }
 
 /// Render a top-level error through `ui` and pick the exit code (the design:
-/// 1 = failure, 2 = usage error).
+/// 1 = failure, 2 = usage error, or the code a child process exited with
+/// for [`cli::SilentExit`]).
 fn render_error(err: anyhow::Error) -> ExitCode {
+    // A child process (ssh, say) already said what went wrong; pass its
+    // exit code on without another message.
+    if let Some(exit) = err.downcast_ref::<cli::SilentExit>() {
+        return ExitCode::from(exit.code);
+    }
     let usage_hint = err
         .downcast_ref::<cli::UsageError>()
         .map(|u| u.hint())
