@@ -8,6 +8,7 @@
 //! `ui::prompt`, and every prompt has a flag-driven alternative in the
 //! `hpds gcp` commands.
 
+pub(crate) mod create;
 pub(crate) mod gcloud;
 pub(crate) mod listing;
 pub(crate) mod registry;

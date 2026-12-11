@@ -225,6 +225,17 @@ impl<'a> Gcloud<'a> {
             ))
     }
 
+    /// Run gcloud with `args`, handing its stdout to `on_output` as it
+    /// arrives; stdin and stderr stay attached to the terminal.
+    pub(crate) fn run_watching(
+        &self,
+        args: &[&str],
+        on_output: impl FnMut(&[u8]),
+    ) -> anyhow::Result<std::process::ExitStatus> {
+        let _ = (args, on_output);
+        todo!()
+    }
+
     /// Probe gcloud's credentials: an active account must exist and be able
     /// to get an access token.
     pub(crate) fn credentials(&self) -> anyhow::Result<GcloudState> {
@@ -867,6 +878,41 @@ mod tests {
             .run_interactive(&["auth", "login"])
             .unwrap();
         assert!(status.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_watching_hands_over_stdout_and_keeps_the_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gcloud");
+        crate::tools::test_support::write_executable_shim(
+            &path,
+            "#!/bin/sh\nprintf 'step one... '\nprintf 'done\\n%s\\n' \"$*\"\nexit 7\n",
+        );
+        let mut seen = Vec::new();
+        let status = Gcloud::new(program(&path), &crate::install::SystemRunner)
+            .run_watching(&["compute", "ssh"], |chunk| seen.extend_from_slice(chunk))
+            .unwrap();
+        assert_eq!(status.code(), Some(7));
+        assert_eq!(
+            String::from_utf8(seen).unwrap(),
+            "step one... done\ncompute ssh\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_watching_a_missing_program_is_an_error_with_a_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = Gcloud::new(
+            program(&dir.path().join("no-such-gcloud")),
+            &crate::install::SystemRunner,
+        )
+        .run_watching(&["compute", "ssh"], |_| {})
+        .unwrap_err();
+        let out = render_error(&err, false);
+        assert!(out.contains("gcloud compute ssh"), "out was: {out}");
+        assert!(out.contains("hint:"), "out was: {out}");
     }
 
     const DESCRIBE: &str = "gcloud compute instances describe alpha-workbench --zone us-west1-b \

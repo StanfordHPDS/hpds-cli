@@ -216,6 +216,44 @@ pub(crate) fn update_failure(code: Option<i32>, brought_up: bool, nickname: &str
         .unwrap_err()
 }
 
+/// A lab script hpds runs on an instance over ssh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LabScript {
+    /// `setup.sh`, run by `hpds gcp setup` on a new instance.
+    Setup,
+    /// `update.sh`, run by `hpds gcp update`.
+    Update,
+}
+
+/// The command that runs `script` on the instance.
+pub(crate) fn script_command(script: LabScript) -> String {
+    let _ = script;
+    todo!()
+}
+
+/// `gcloud compute ssh` for `entry`, running [`script_command`].
+pub(crate) fn script_args(script: LabScript, entry: &SavedInstance) -> Vec<String> {
+    let _ = (script, entry);
+    todo!()
+}
+
+/// The error for a run of `script` that failed.
+pub(crate) fn script_failure(
+    script: LabScript,
+    code: Option<i32>,
+    brought_up: bool,
+    nickname: &str,
+) -> anyhow::Error {
+    let _ = (script, code, brought_up, nickname);
+    todo!()
+}
+
+/// The quiet ssh probe for `entry`.
+pub(crate) fn probe_args(entry: &SavedInstance) -> Vec<String> {
+    let _ = entry;
+    todo!()
+}
+
 /// What gcloud says about a saved instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InstanceStatus {
@@ -636,42 +674,83 @@ mod tests {
     #[test]
     fn the_update_command_pipes_the_update_script_to_bash() {
         assert_eq!(
-            update_command(),
+            script_command(LabScript::Update),
             format!("bash -o pipefail -c 'curl -fsSL {UPDATE_URL} | bash'")
         );
     }
 
     #[test]
-    fn update_runs_the_update_command_over_ssh() {
+    fn the_setup_command_pipes_the_setup_script_to_bash() {
         assert_eq!(
-            update_args(&alpha()),
+            script_command(LabScript::Setup),
+            "bash -o pipefail -c 'curl -fsSL \
+             https://github.com/StanfordHPDS/gcp_setup_script/releases/latest/download/setup.sh | bash'"
+        );
+    }
+
+    #[test]
+    fn scripts_run_over_ssh() {
+        for script in [LabScript::Update, LabScript::Setup] {
+            assert_eq!(
+                script_args(script, &alpha()),
+                [
+                    "compute".to_string(),
+                    "ssh".into(),
+                    "alpha-workbench".into(),
+                    "--zone".into(),
+                    "us-west1-b".into(),
+                    "--project".into(),
+                    "example-lab-analysis".into(),
+                    "--command".into(),
+                    script_command(script),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn the_ssh_probe_is_quiet_and_bounded() {
+        assert_eq!(
+            probe_args(&alpha()),
             [
-                "compute".to_string(),
-                "ssh".into(),
-                "alpha-workbench".into(),
-                "--zone".into(),
-                "us-west1-b".into(),
-                "--project".into(),
-                "example-lab-analysis".into(),
-                "--command".into(),
-                update_command(),
+                "compute",
+                "ssh",
+                "alpha-workbench",
+                "--zone",
+                "us-west1-b",
+                "--project",
+                "example-lab-analysis",
+                "--quiet",
+                "--ssh-flag=-oConnectTimeout=10",
+                "--command",
+                "true",
             ]
         );
     }
 
     #[test]
     fn a_failed_update_points_at_the_log() {
-        let out = render_error(&update_failure(Some(1), false, "alpha"), false);
+        let out = render_error(
+            &script_failure(LabScript::Update, Some(1), false, "alpha"),
+            false,
+        );
         assert!(out.contains("did not finish"), "out was: {out}");
         assert!(!out.contains("script failed"), "out was: {out}");
         assert!(out.contains("status 1"), "out was: {out}");
-        assert!(out.contains("~/hpds-setup.log"), "out was: {out}");
+        assert!(
+            out.contains("hint: see the messages above, check ~/hpds-setup.log on the instance"),
+            "out was: {out}"
+        );
+        assert!(!out.contains("the full log:"), "out was: {out}");
         assert!(out.contains("hpds gcp update alpha"), "out was: {out}");
     }
 
     #[test]
     fn a_failed_or_lost_connection_points_at_the_log_of_a_script_that_may_still_run() {
-        let out = render_error(&update_failure(Some(255), false, "alpha"), false);
+        let out = render_error(
+            &script_failure(LabScript::Update, Some(255), false, "alpha"),
+            false,
+        );
         assert!(out.contains("failed or was lost"), "out was: {out}");
         assert!(!out.contains("could not connect"), "out was: {out}");
         assert!(out.contains("~/hpds-setup.log"), "out was: {out}");
@@ -682,7 +761,10 @@ mod tests {
 
     #[test]
     fn a_connection_failure_right_after_a_start_suggests_waiting() {
-        let out = render_error(&update_failure(Some(255), true, "alpha"), false);
+        let out = render_error(
+            &script_failure(LabScript::Update, Some(255), true, "alpha"),
+            false,
+        );
         assert!(out.contains("failed or was lost"), "out was: {out}");
         assert!(out.contains("sshd"), "out was: {out}");
         assert!(out.contains("hpds gcp update alpha"), "out was: {out}");
@@ -690,11 +772,31 @@ mod tests {
 
     #[test]
     fn an_interrupted_update_points_at_the_log() {
-        let out = render_error(&update_failure(None, false, "alpha"), false);
+        let out = render_error(
+            &script_failure(LabScript::Update, None, false, "alpha"),
+            false,
+        );
         assert!(out.contains("interrupted"), "out was: {out}");
         assert!(out.contains("may still be running"), "out was: {out}");
         assert!(out.contains("~/hpds-setup.log"), "out was: {out}");
         assert!(out.contains("hpds gcp update alpha"), "out was: {out}");
+    }
+
+    #[test]
+    fn setup_failures_name_the_setup_and_finish_it_with_update() {
+        for code in [Some(1), Some(255), None] {
+            let out = render_error(
+                &script_failure(LabScript::Setup, code, false, "gamma"),
+                false,
+            );
+            assert!(out.contains("setup"), "{code:?}: {out}");
+            assert!(!out.contains("the update"), "{code:?}: {out}");
+            assert!(out.contains("~/hpds-setup.log"), "{code:?}: {out}");
+            assert!(
+                out.contains("finish the setup with `hpds gcp update gamma`"),
+                "{code:?}: {out}"
+            );
+        }
     }
 
     #[test]
