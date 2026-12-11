@@ -630,6 +630,43 @@ editor = "vim"
     }
 
     #[test]
+    fn replacing_a_value_keeps_its_same_line_comment_and_spacing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let text = "[instances.alpha]\n\
+                    project = \"p\"\n\
+                    zone   =   \"z\"   # the zone\n\
+                    instance = \"i\"\n";
+        std::fs::write(&path, text).unwrap();
+        let mut registry = Registry::load(&path).unwrap();
+        registry
+            .insert("alpha".into(), entry("p", "us-west1-c", "i"))
+            .unwrap();
+        registry.save(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            text.replace("\"z\"", "\"us-west1-c\"")
+        );
+    }
+
+    #[test]
+    fn replacing_an_inline_value_keeps_its_spacing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let text = "[instances]\nalpha = { project = \"p\", zone =  \"z\" , instance = \"i\" }\n";
+        std::fs::write(&path, text).unwrap();
+        let mut registry = Registry::load(&path).unwrap();
+        registry
+            .insert("alpha".into(), entry("p", "z2", "i"))
+            .unwrap();
+        registry.save(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            text.replace("\"z\"", "\"z2\"")
+        );
+    }
+
+    #[test]
     fn inline_entries_are_edited_in_place() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE_NAME);

@@ -1625,6 +1625,21 @@ fn setup_shows_the_create_command_before_running_it() {
 }
 
 #[test]
+fn setup_shows_how_to_recover_from_an_interruption_even_with_quiet() {
+    let env = setup();
+    setup_gamma(&env)
+        .arg("--quiet")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "if this is interrupted, check with `gcloud compute instances list --project example-lab-analysis`",
+        ))
+        .stdout(predicate::str::contains(
+            "hpds gcp add --project example-lab-analysis --instance gamma-box --zone us-east1-b",
+        ));
+}
+
+#[test]
 fn setup_with_yes_uses_the_defaults_for_everything_else() {
     let env = setup();
     hpds(&env)
