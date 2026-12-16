@@ -2909,6 +2909,10 @@ E: Unable to fetch some archives, maybe run apt-get update or try with --fix-mis
                     && line.contains("retrying")),
             "{lines:#?}"
         );
+        // The server-setup harness counts the first announcement; the
+        // recovery refresh announces itself differently.
+        only_line(&lines, "refreshing apt package lists");
+        only_line(&lines, "refreshing the out-of-date apt package lists");
     }
 
     #[test]
@@ -3054,6 +3058,119 @@ E: Unable to fetch some archives, maybe run apt-get update or try with --fix-mis
                 "hint: fix the apt error above and rerun server setup; completed steps are idempotent"
             )),
             "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn a_base_install_still_stale_after_the_refresh_fails_with_the_hint() {
+        // Everything third-party is installed, so the prelude installs the
+        // distribution packages alone and has no fallback.
+        let python = "Python + PPM pip configuration";
+        let selected = server_steps_titled(&[SYSTEM_UPDATES, SYSTEM_LIBRARIES, python]);
+        let sim = Sim::default().failing(&apt_install(&base_packages()), STALE_LISTS);
+        let (results, _, lines) =
+            run_sim_captured(&sim, &SimHost::default(), SimRstudio::default(), &selected);
+
+        assert_eq!(
+            sim.apt_calls()[..5],
+            [
+                REFRESH_LINE.to_string(),
+                UPGRADE_LINE.to_string(),
+                apt_install(&base_packages()),
+                REFRESH_LINE.to_string(),
+                apt_install(&base_packages()),
+            ]
+        );
+        let step_one = results[1].error.as_deref().expect("step 1 fails");
+        assert!(step_one.contains("404  Not Found"), "{step_one}");
+        assert!(
+            lines.iter().any(|line| line.contains(
+                "hint: fix the apt error above and rerun server setup; completed steps are idempotent"
+            )),
+            "{lines:#?}"
+        );
+
+        // A failure that is not stale makes no recovery and, as before,
+        // reports apt's error alone.
+        let sim = Sim::default().failing(&apt_install(&base_packages()), "E: disk full");
+        let (results, _, lines) =
+            run_sim_captured(&sim, &SimHost::default(), SimRstudio::default(), &selected);
+        let step_one = results[1].error.as_deref().expect("step 1 fails");
+        assert!(step_one.contains("E: disk full"), "{step_one}");
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("hint: fix the apt error above")),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_refresh_for_a_stale_fallback_fails_with_the_hint() {
+        let sim = Sim::default()
+            .failing(&apt_install(&merged_packages()), "E: held packages")
+            .stale_until_refresh(&apt_install(&base_packages()), 1)
+            .failing_after(REFRESH_LINE, 1, "E: mirror down");
+        let (results, _, lines) = run_sim_captured(
+            &sim,
+            &SimHost::default(),
+            SimRstudio::default(),
+            &prelude_steps(),
+        );
+
+        assert_eq!(
+            sim.apt_calls()[..4],
+            [
+                REFRESH_LINE.to_string(),
+                apt_install(&merged_packages()),
+                apt_install(&base_packages()),
+                REFRESH_LINE.to_string(),
+            ]
+        );
+        assert_eq!(
+            sim.apt_calls()
+                .iter()
+                .filter(|call| **call == apt_install(&base_packages()))
+                .count(),
+            1,
+            "{:#?}",
+            sim.apt_calls()
+        );
+        let step_one = results[0].error.as_deref().expect("step 1 fails");
+        assert!(step_one.contains("E: mirror down"), "{step_one}");
+        assert!(step_one.contains("404  Not Found"), "{step_one}");
+        assert!(
+            lines.iter().any(|line| line.contains(
+                "hint: fix the apt error above and rerun server setup; completed steps are idempotent"
+            )),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn a_retry_that_fails_otherwise_falls_back_on_the_refreshed_lists() {
+        // Stale at first; once refreshed, the merged install fails for
+        // another reason.
+        let sim = Sim::default()
+            .stale_until_refresh(&apt_install(&merged_packages()), 1)
+            .failing(&apt_install(&merged_packages()), "E: held packages");
+        let (results, _) = run_sim(
+            &sim,
+            &SimHost::default(),
+            SimRstudio::default(),
+            &prelude_steps(),
+        );
+
+        assert!(failures(&results).is_empty(), "{:?}", failures(&results));
+        assert_eq!(
+            prelude_apt_calls(&sim, &base_packages()),
+            [
+                REFRESH_LINE.to_string(),
+                apt_install(&merged_packages()),
+                REFRESH_LINE.to_string(),
+                apt_install(&merged_packages()),
+                apt_install(&base_packages()),
+            ]
         );
     }
 

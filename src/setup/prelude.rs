@@ -659,7 +659,10 @@ E: Unable to fetch some archives, maybe run apt-get update or try with --fix-mis
             "`apt-get` failed: E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/c/curl/curl_8.5.0-2ubuntu10.6_amd64.deb  404  Not Found"
         ));
         assert!(lists_out_of_date(
-            "`apt-get` failed: E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?"
+            "`apt-get` failed: E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/c/curl/curl_8.5.0-2ubuntu10.6_amd64.deb  Hash Sum mismatch
+   Hashes of expected file:
+    - SHA256:2b5d0f9c4e8a1f7b3c6d9e0a4b8c2f1e7d3a9b5c0e6f4a8d2b7c1e9f3a5d0b6c
+E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?"
         ));
     }
 
@@ -669,7 +672,14 @@ E: Unable to fetch some archives, maybe run apt-get update or try with --fix-mis
             "`apt-get` failed: E: Unable to locate package foo",
             "`apt-get` failed: E: Sub-process /usr/bin/dpkg returned an error code (1)",
             "`apt-get` failed: dpkg: error processing package docker-ce (--configure):\n installed docker-ce package post-installation script subprocess returned error exit status 1",
-            "`apt-get` failed: E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/noble/InRelease  Could not resolve 'archive.ubuntu.com'",
+            "`apt-get` failed: E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/c/curl/curl_8.5.0-2ubuntu10.6_amd64.deb  Temporary failure resolving 'archive.ubuntu.com'
+E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?",
+            "`apt-get` failed: E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/c/curl/curl_8.5.0-2ubuntu10.6_amd64.deb  Could not connect to archive.ubuntu.com:80 (185.125.190.36), connection timed out
+E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?",
+            "`apt-get` failed: E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/c/curl/curl_8.5.0-2ubuntu10.6_amd64.deb  503  Service Unavailable [IP: 185.125.190.36 80]
+E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?",
+            "`apt-get` failed: E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/l/libx404/libx404_1.404-1_amd64.deb  503  Service Unavailable [IP: 185.125.190.36 80]
+E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?",
             "`apt-get` failed: E: You don't have enough free space in /var/cache/apt/archives/.",
         ] {
             assert!(!lists_out_of_date(error), "{error}");
