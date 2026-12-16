@@ -81,7 +81,12 @@ FIRST_RUN_BUDGET = 150
 IDENTITY_WARNINGS = ("user.name is not set", "user.email is not set")
 VACCINATE_MARKER = "# >>> hpds vaccinate >>>"
 R_PROFILE = "/etc/R/Rprofile.site"
+# The repository line hpds writes to R_PROFILE.
 R_REPOSITORY = "https://packagemanager.posit.co/cran/__linux__/noble/latest"
+# The Posit Package Manager CRAN binaries for noble under either of Posit's
+# hosts: R's repos option may name p3m.dev, which rig 0.12 and later set
+# for the R installations they add.
+R_REPOSITORIES = (R_REPOSITORY, "https://p3m.dev/cran/__linux__/noble/latest")
 VENV_CHECK = "/tmp/hpds-venv-check"
 PIP_INDEX = "packagemanager.posit.co/pypi/latest/simple"
 RSTUDIO_PREFS = "/etc/rstudio/rstudio-prefs.json"
@@ -669,15 +674,21 @@ class Checks:
         name: str,
         script: str,
         *,
-        expect: str | None = None,
+        expect: str | tuple[str, ...] | None = None,
         required: bool = True,
     ) -> Output:
-        """Run `script` as the login user; it passes on exit 0 (and `expect` in its output)."""
+        """Run `script` as the login user; it passes on exit 0 (and `expect` in its output).
+
+        A tuple `expect` passes when the output contains any one of its strings.
+        """
         output = self.container.shell(script)
-        ok = output.code == 0 and (expect is None or expect in output.text)
+        accepted = (expect,) if isinstance(expect, str) else expect
+        found = accepted is None or any(text in output.text for text in accepted)
+        ok = output.code == 0 and found
         detail = f"$ {script}\nexit {output.code}\n{output.text}"
-        if expect is not None and expect not in output.text:
-            detail += f"\nexpected output to contain {expect!r}"
+        if not found:
+            wanted = repr(expect) if isinstance(expect, str) else f"one of {expect!r}"
+            detail += f"\nexpected output to contain {wanted}"
         self.record(name, ok, detail, required=required)
         return output
 
@@ -821,7 +832,7 @@ def check_r_repositories(checks: Checks) -> None:
     checks.command(
         "r: repos option uses Posit Package Manager",
         'Rscript -e \'cat(getOption("repos"), sep = "\\n")\'',
-        expect=R_REPOSITORY,
+        expect=R_REPOSITORIES,
     )
 
 
