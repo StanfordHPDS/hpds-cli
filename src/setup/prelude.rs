@@ -6,9 +6,10 @@
 //! package lists once while, on threads of their own, it downloads and
 //! verifies their package files; then it runs one `apt-get install` of
 //! everything. An install that fails because the lists went out of date
-//! in the meantime refreshes them and is retried, once per run. Anything it cannot prepare is left out with a warning, and
-//! the owning step installs it later through its own path, where a
-//! failure is reported as that step's error.
+//! in the meantime refreshes them and is retried, once per run. Anything
+//! it cannot prepare is left out with a warning, and the owning step
+//! installs it later through its own path, where a failure is reported as
+//! that step's error.
 
 use std::thread::{Scope, ScopedJoinHandle};
 
@@ -229,8 +230,11 @@ pub(super) fn describe(all: &[Step]) -> Vec<String> {
 /// refreshes them only when it registers an apt repository. An install
 /// that fails because the lists are out of date refreshes them and is
 /// retried, once per run. Fails only when the package lists cannot be
-/// refreshed even without this run's repositories, or when the install of
-/// the distribution packages alone fails.
+/// refreshed even without this run's repositories; when an install finds
+/// the lists out of date and refreshing them fails, in which case this
+/// run's repositories stay registered and the install of the distribution
+/// packages alone is not tried; or when the install of the distribution
+/// packages alone fails.
 pub(super) fn run(
     selected: &[Step],
     deps: &SetupDeps,
@@ -297,7 +301,20 @@ pub(super) fn run(
         Err(InstallFailure::Install(err)) => err,
     };
     if merged == plan.base || plan.base.is_empty() {
-        return Err(first);
+        // After a recovery from out-of-date lists the failure is one the
+        // user must look into, so it carries the same advice as a failed
+        // fallback; the new error replaces the step's own hint, which would
+        // otherwise win. Without a recovery, apt's error is reported as it
+        // always has been.
+        let recovered = !may_refresh;
+        return if recovered {
+            Err(anyhow!(
+                "{first:#}; the install was retried after refreshing the out-of-date package lists"
+            ))
+            .hint(RERUN_HINT)
+        } else {
+            Err(first)
+        };
     }
     ui::warn(&format!(
         "the combined apt install failed ({first:#}); retrying with the distribution packages only, and the other steps will install their own"
@@ -347,12 +364,16 @@ fn install_or_refresh(
     ui::warn(&format!(
         "the apt package lists are out of date ({failed:#}); refreshing them and retrying the install once"
     ));
-    // Unlike [`refresh`], a failure here keeps this run's apt sources: the
-    // lists were refreshed with them in place moments ago, and `packages`
-    // may name their packages.
+    // Unlike [`refresh`], a failure here keeps this run's apt sources and
+    // the caller skips the install of the distribution packages alone. The
+    // lists were refreshed with those sources in place moments ago and
+    // `packages` may name their packages, so removing them would not help
+    // the retry; and the distribution-only install would read the same
+    // stale lists. The trade-off is that the run stops at this step with
+    // the sources still registered, for the owning steps to use or retry.
     if let Err(err) = deps
         .install
-        .run_apt_step("refreshing apt package lists", &["update"])
+        .run_apt_step("refreshing the out-of-date apt package lists", &["update"])
     {
         let refresh_failed: anyhow::Result<()> = Err(anyhow!(
             "{err:#}; the install had failed because the package lists were out of date: {failed:#}"
@@ -367,14 +388,20 @@ fn install_or_refresh(
         .map_err(InstallFailure::Install)
 }
 
-/// Whether `error`, the display text of a failed apt command, shows that
-/// apt's package lists are out of date: they name package versions the
-/// archive has since removed, so the download fails with a 404.
+/// Whether `error`, the display text of a failed apt command, has a
+/// `Failed to fetch` line that carries a 404 status or a `Hash Sum
+/// mismatch`. The first means the package lists name a package version
+/// the archive has since removed; the second, that they disagree with the
+/// file the mirror serves now. A refresh of the lists can cure both. Other
+/// download failures, such as DNS errors, timeouts, and 5xx responses,
+/// return false: apt follows them with the same `Unable to fetch some
+/// archives` line, but a refresh does not cure them.
 fn lists_out_of_date(error: &str) -> bool {
-    error.contains("Unable to fetch some archives")
-        || error
-            .lines()
-            .any(|line| line.contains("Failed to fetch") && line.contains("404"))
+    error.lines().any(|line| {
+        line.contains("Failed to fetch")
+            && (line.split_whitespace().any(|word| word == "404")
+                || line.contains("Hash Sum mismatch"))
+    })
 }
 
 /// Register the repositories in `plan` whose packages still need

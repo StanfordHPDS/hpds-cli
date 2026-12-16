@@ -56,8 +56,9 @@ SETUP_LOG = f"{HOME}/hpds-setup.log"
 LOG_HEADER = "=== hpds setup --profile server ==="
 SETUP_COMMAND = ["hpds", "setup", "--profile", "server", "--yes"]
 PLAN_COMMAND = ["hpds", "setup", "--plan", "--profile", "server"]
-# The line the log holds before each `apt-get update`; a retry after a
-# failed refresh announces itself differently.
+# The line the log holds before each `apt-get update`; the recovery
+# refreshes (a retry after a failed refresh, and the refresh of package
+# lists an install found out of date) announce themselves differently.
 REFRESH_ANNOUNCEMENT = "refreshing apt package lists (needs sudo)"
 # A fresh machine refreshes the package lists twice: once in the system
 # updates step, and once more after the system libraries step adds the
