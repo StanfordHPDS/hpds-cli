@@ -17,6 +17,7 @@ hpds setup --profile server runs these 16 steps:
        if the refresh fails: remove the apt sources this run added and refresh again (their steps then install their own packages)
        sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=600 install -y build-essential ca-certificates curl gnupg libcurl4-openssl-dev libfontconfig1-dev libfreetype6-dev libfribidi-dev libgit2-dev libharfbuzz-dev libjpeg-dev libpng-dev libssl-dev libtiff5-dev libxml2-dev unixodbc-dev zlib1g-dev python3 python3-pip python3-venv docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin r-rig <verified rstudio-server package> <verified code-server package>
        if that install fails: sudo env DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get -o DPkg::Lock::Timeout=600 install -y build-essential ca-certificates curl gnupg libcurl4-openssl-dev libfontconfig1-dev libfreetype6-dev libfribidi-dev libgit2-dev libharfbuzz-dev libjpeg-dev libpng-dev libssl-dev libtiff5-dev libxml2-dev unixodbc-dev zlib1g-dev python3 python3-pip python3-venv (the other steps then install their own packages)
+       if an install fails because the package lists are out of date: refresh them, then retry that install once (at most one such refresh per run)
   3. Docker Engine
        if Docker Engine is still missing, install it from download.docker.com/linux/ubuntu (docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin); add <user> to the docker group
   4. stable Rust

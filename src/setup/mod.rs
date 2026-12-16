@@ -1860,6 +1860,13 @@ mod tests {
     const RSTUDIO_RESET: &str = "sudo systemctl reset-failed rstudio-server";
     const RSTUDIO_RESTART: &str = "sudo systemctl restart rstudio-server";
 
+    /// What apt prints when its package lists name package versions the
+    /// archive no longer holds, as recorded on a fresh Ubuntu 24.04 server.
+    const STALE_LISTS: &str = "E: Failed to fetch http://security.ubuntu.com/ubuntu/pool/main/p/python3.12/libpython3.12-dev_3.12.3-1ubuntu0.19_amd64.deb  404  Not Found [IP: 91.189.91.82 80]
+E: Failed to fetch http://security.ubuntu.com/ubuntu/pool/main/p/python3.12/python3.12-dev_3.12.3-1ubuntu0.19_amd64.deb  404  Not Found [IP: 91.189.91.82 80]
+E: Failed to fetch http://security.ubuntu.com/ubuntu/pool/universe/p/python3.12/python3.12-venv_3.12.3-1ubuntu0.19_amd64.deb  404  Not Found [IP: 91.189.91.82 80]
+E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?";
+
     /// A fresh Ubuntu server, simulated through the runner seam: the user
     /// tools the dev profile manages probe as installed, every command
     /// succeeds unless marked failing, and the server packages (Docker,
@@ -1870,6 +1877,12 @@ mod tests {
         calls: Mutex<Vec<String>>,
         installed: Mutex<HashSet<&'static str>>,
         failing: Vec<(String, &'static str)>,
+        /// Commands that fail with [`STALE_LISTS`], each until
+        /// `apt-get update` has run more than the given number of times.
+        stale: Vec<(String, usize)>,
+        /// Commands that succeed the given number of times, then fail
+        /// with the given stderr.
+        failing_after: Vec<(String, usize, &'static str)>,
         /// Third-party apt sources (`docker`, `rig`) that make
         /// `apt-get update` fail while they are registered.
         broken_sources: Vec<&'static str>,
@@ -1937,6 +1950,21 @@ mod tests {
         /// `command` fails with `stderr` and installs nothing.
         fn failing(mut self, command: &str, stderr: &'static str) -> Self {
             self.failing.push((command.to_string(), stderr));
+            self
+        }
+
+        /// `command` fails with [`STALE_LISTS`], as when the archive
+        /// superseded a package after the lists were read, until
+        /// `apt-get update` has run more than `refreshes` times.
+        fn stale_until_refresh(mut self, command: &str, refreshes: usize) -> Self {
+            self.stale.push((command.to_string(), refreshes));
+            self
+        }
+
+        /// `command` succeeds `times` times, then fails with `stderr`.
+        fn failing_after(mut self, command: &str, times: usize, stderr: &'static str) -> Self {
+            self.failing_after
+                .push((command.to_string(), times, stderr));
             self
         }
 
@@ -2035,6 +2063,30 @@ mod tests {
                 });
             }
             self.track_sources(&command);
+            if let Some((_, refreshes)) = self.stale.iter().find(|(c, _)| *c == command) {
+                let update = install::apt_get_command_line(&["update"]);
+                let done = self.calls().iter().filter(|c| **c == update).count();
+                if done <= *refreshes {
+                    return Ok(CommandOutput {
+                        success: false,
+                        stdout: String::new(),
+                        stderr: STALE_LISTS.to_string(),
+                    });
+                }
+            }
+            if let Some((_, times, stderr)) =
+                self.failing_after.iter().find(|(c, _, _)| *c == command)
+            {
+                // This call is already recorded.
+                let made = self.calls().iter().filter(|c| **c == command).count();
+                if made > *times {
+                    return Ok(CommandOutput {
+                        success: false,
+                        stdout: String::new(),
+                        stderr: stderr.to_string(),
+                    });
+                }
+            }
             if let Some((_, stderr)) = self.failing.iter().find(|(c, _)| *c == command) {
                 return Ok(CommandOutput {
                     success: false,
@@ -2815,6 +2867,343 @@ mod tests {
         let step_one = results[0].error.as_deref().expect("step 1 fails");
         assert!(step_one.contains("E: disk full"), "{step_one}");
         assert!(step_one.contains("E: held packages"), "{step_one}");
+    }
+
+    /// The prelude's apt calls: everything up to and including its last
+    /// install of `packages`, the last install it can make.
+    fn prelude_apt_calls(sim: &Sim, last: &[&str]) -> Vec<String> {
+        let apt = sim.apt_calls();
+        let last = apt_install(last);
+        let end = apt
+            .iter()
+            .rposition(|call| *call == last)
+            .unwrap_or_else(|| panic!("no {last}: {apt:#?}"));
+        apt[..=end].to_vec()
+    }
+
+    #[test]
+    fn stale_lists_on_the_merged_install_are_refreshed_and_the_install_retried() {
+        let sim = Sim::default().stale_until_refresh(&apt_install(&merged_packages()), 1);
+        let (results, _, lines) = run_sim_captured(
+            &sim,
+            &SimHost::default(),
+            SimRstudio::default(),
+            &prelude_steps(),
+        );
+
+        assert!(failures(&results).is_empty(), "{:?}", failures(&results));
+        assert_eq!(
+            sim.apt_calls(),
+            [
+                REFRESH_LINE.to_string(),
+                apt_install(&merged_packages()),
+                REFRESH_LINE.to_string(),
+                apt_install(&merged_packages()),
+            ],
+            "the retry installs everything, so no step installs its own"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("package lists are out of date")
+                    && line.contains("retrying")),
+            "{lines:#?}"
+        );
+        // The server-setup harness counts the first announcement; the
+        // recovery refresh announces itself differently.
+        only_line(&lines, "refreshing apt package lists");
+        only_line(&lines, "refreshing the out-of-date apt package lists");
+    }
+
+    #[test]
+    fn stale_lists_after_system_updates_refreshed_them_are_refreshed_again() {
+        // System updates refreshed the lists, the archive superseded a
+        // package before step 1 installed it, and the prelude, adding no
+        // apt source, made no refresh of its own.
+        let python = "Python + PPM pip configuration";
+        let sim = Sim::default().stale_until_refresh(&apt_install(&base_packages()), 1);
+        let (results, _) = run_sim(
+            &sim,
+            &SimHost::default(),
+            SimRstudio::default(),
+            &server_steps_titled(&[SYSTEM_UPDATES, SYSTEM_LIBRARIES, python]),
+        );
+
+        assert!(failures(&results).is_empty(), "{:?}", failures(&results));
+        assert_eq!(
+            sim.apt_calls(),
+            [
+                REFRESH_LINE.to_string(),
+                UPGRADE_LINE.to_string(),
+                apt_install(&base_packages()),
+                REFRESH_LINE.to_string(),
+                apt_install(&base_packages()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failure_that_is_not_stale_falls_back_without_a_refresh() {
+        let sim = Sim::default().failing(
+            &apt_install(&merged_packages()),
+            "E: Unable to locate package foo",
+        );
+        let (results, _) = run_sim(
+            &sim,
+            &SimHost::default(),
+            SimRstudio::default(),
+            &prelude_steps(),
+        );
+
+        assert!(failures(&results).is_empty(), "{:?}", failures(&results));
+        assert_eq!(
+            prelude_apt_calls(&sim, &base_packages()),
+            [
+                REFRESH_LINE.to_string(),
+                apt_install(&merged_packages()),
+                apt_install(&base_packages()),
+            ]
+        );
+    }
+
+    #[test]
+    fn lists_still_stale_after_the_refresh_fall_back_and_fail_with_the_hint() {
+        let sim = Sim::default()
+            .failing(&apt_install(&merged_packages()), STALE_LISTS)
+            .failing(&apt_install(&base_packages()), STALE_LISTS);
+        let (results, _, lines) = run_sim_captured(
+            &sim,
+            &SimHost::default(),
+            SimRstudio::default(),
+            &prelude_steps(),
+        );
+
+        assert_eq!(
+            prelude_apt_calls(&sim, &base_packages()),
+            [
+                REFRESH_LINE.to_string(),
+                apt_install(&merged_packages()),
+                REFRESH_LINE.to_string(),
+                apt_install(&merged_packages()),
+                apt_install(&base_packages()),
+            ],
+            "one refresh for stale lists, then the fallback with no second one"
+        );
+        let step_one = results[0].error.as_deref().expect("step 1 fails");
+        assert!(step_one.contains("404  Not Found"), "{step_one}");
+        assert!(
+            lines.iter().any(|line| line.contains(
+                "hint: fix the apt error above and rerun server setup; completed steps are idempotent"
+            )),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn stale_lists_on_the_fallback_install_are_refreshed_and_the_fallback_retried() {
+        let sim = Sim::default()
+            .failing(&apt_install(&merged_packages()), "E: held packages")
+            .stale_until_refresh(&apt_install(&base_packages()), 1);
+        let (results, _) = run_sim(
+            &sim,
+            &SimHost::default(),
+            SimRstudio::default(),
+            &prelude_steps(),
+        );
+
+        assert!(failures(&results).is_empty(), "{:?}", failures(&results));
+        assert_eq!(
+            prelude_apt_calls(&sim, &base_packages()),
+            [
+                REFRESH_LINE.to_string(),
+                apt_install(&merged_packages()),
+                apt_install(&base_packages()),
+                REFRESH_LINE.to_string(),
+                apt_install(&base_packages()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_refresh_for_stale_lists_fails_without_installing_from_them() {
+        let sim = Sim::default()
+            .stale_until_refresh(&apt_install(&merged_packages()), 1)
+            .failing_after(REFRESH_LINE, 1, "E: mirror down");
+        let (results, _, lines) = run_sim_captured(
+            &sim,
+            &SimHost::default(),
+            SimRstudio::default(),
+            &prelude_steps(),
+        );
+
+        let apt = sim.apt_calls();
+        assert_eq!(
+            apt[..3],
+            [
+                REFRESH_LINE.to_string(),
+                apt_install(&merged_packages()),
+                REFRESH_LINE.to_string(),
+            ],
+            "{apt:#?}"
+        );
+        assert!(
+            !apt.contains(&apt_install(&base_packages())),
+            "the fallback would meet the same stale lists: {apt:#?}"
+        );
+        let step_one = results[0].error.as_deref().expect("step 1 fails");
+        assert!(step_one.contains("E: mirror down"), "{step_one}");
+        assert!(step_one.contains("404  Not Found"), "{step_one}");
+        assert!(
+            lines.iter().any(|line| line.contains(
+                "hint: fix the apt error above and rerun server setup; completed steps are idempotent"
+            )),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn a_base_install_still_stale_after_the_refresh_fails_with_the_hint() {
+        // Everything third-party is installed, so the prelude installs the
+        // distribution packages alone and has no fallback.
+        let python = "Python + PPM pip configuration";
+        let selected = server_steps_titled(&[SYSTEM_UPDATES, SYSTEM_LIBRARIES, python]);
+        let sim = Sim::default().failing(&apt_install(&base_packages()), STALE_LISTS);
+        let (results, _, lines) =
+            run_sim_captured(&sim, &SimHost::default(), SimRstudio::default(), &selected);
+
+        assert_eq!(
+            sim.apt_calls()[..5],
+            [
+                REFRESH_LINE.to_string(),
+                UPGRADE_LINE.to_string(),
+                apt_install(&base_packages()),
+                REFRESH_LINE.to_string(),
+                apt_install(&base_packages()),
+            ]
+        );
+        let step_one = results[1].error.as_deref().expect("step 1 fails");
+        assert!(step_one.contains("404  Not Found"), "{step_one}");
+        assert!(
+            lines.iter().any(|line| line.contains(
+                "hint: fix the apt error above and rerun server setup; completed steps are idempotent"
+            )),
+            "{lines:#?}"
+        );
+
+        // A failure that is not stale makes no recovery and, as before,
+        // reports apt's error alone.
+        let sim = Sim::default().failing(&apt_install(&base_packages()), "E: disk full");
+        let (results, _, lines) =
+            run_sim_captured(&sim, &SimHost::default(), SimRstudio::default(), &selected);
+        let step_one = results[1].error.as_deref().expect("step 1 fails");
+        assert!(step_one.contains("E: disk full"), "{step_one}");
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("hint: fix the apt error above")),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_refresh_for_a_stale_fallback_fails_with_the_hint() {
+        let sim = Sim::default()
+            .failing(&apt_install(&merged_packages()), "E: held packages")
+            .stale_until_refresh(&apt_install(&base_packages()), 1)
+            .failing_after(REFRESH_LINE, 1, "E: mirror down");
+        let (results, _, lines) = run_sim_captured(
+            &sim,
+            &SimHost::default(),
+            SimRstudio::default(),
+            &prelude_steps(),
+        );
+
+        assert_eq!(
+            sim.apt_calls()[..4],
+            [
+                REFRESH_LINE.to_string(),
+                apt_install(&merged_packages()),
+                apt_install(&base_packages()),
+                REFRESH_LINE.to_string(),
+            ]
+        );
+        assert_eq!(
+            sim.apt_calls()
+                .iter()
+                .filter(|call| **call == apt_install(&base_packages()))
+                .count(),
+            1,
+            "{:#?}",
+            sim.apt_calls()
+        );
+        let step_one = results[0].error.as_deref().expect("step 1 fails");
+        assert!(step_one.contains("E: mirror down"), "{step_one}");
+        assert!(step_one.contains("404  Not Found"), "{step_one}");
+        assert!(
+            lines.iter().any(|line| line.contains(
+                "hint: fix the apt error above and rerun server setup; completed steps are idempotent"
+            )),
+            "{lines:#?}"
+        );
+    }
+
+    #[test]
+    fn a_retry_that_fails_otherwise_falls_back_on_the_refreshed_lists() {
+        // Stale at first; once refreshed, the merged install fails for
+        // another reason.
+        let sim = Sim::default()
+            .stale_until_refresh(&apt_install(&merged_packages()), 1)
+            .failing(&apt_install(&merged_packages()), "E: held packages");
+        let (results, _) = run_sim(
+            &sim,
+            &SimHost::default(),
+            SimRstudio::default(),
+            &prelude_steps(),
+        );
+
+        assert!(failures(&results).is_empty(), "{:?}", failures(&results));
+        assert_eq!(
+            prelude_apt_calls(&sim, &base_packages()),
+            [
+                REFRESH_LINE.to_string(),
+                apt_install(&merged_packages()),
+                REFRESH_LINE.to_string(),
+                apt_install(&merged_packages()),
+                apt_install(&base_packages()),
+            ]
+        );
+    }
+
+    #[test]
+    fn successful_installs_make_no_refresh_for_stale_lists() {
+        let sim = Sim::default();
+        run_sim(
+            &sim,
+            &SimHost::default(),
+            SimRstudio::default(),
+            &prelude_steps(),
+        );
+        assert_eq!(
+            sim.apt_calls(),
+            [REFRESH_LINE.to_string(), apt_install(&merged_packages())]
+        );
+
+        let sim = Sim::default();
+        let python = "Python + PPM pip configuration";
+        run_sim(
+            &sim,
+            &SimHost::default(),
+            SimRstudio::default(),
+            &server_steps_titled(&[SYSTEM_UPDATES, SYSTEM_LIBRARIES, python]),
+        );
+        assert_eq!(
+            sim.apt_calls(),
+            [
+                REFRESH_LINE.to_string(),
+                UPGRADE_LINE.to_string(),
+                apt_install(&base_packages()),
+            ]
+        );
     }
 
     #[test]

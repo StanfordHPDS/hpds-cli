@@ -56,8 +56,9 @@ SETUP_LOG = f"{HOME}/hpds-setup.log"
 LOG_HEADER = "=== hpds setup --profile server ==="
 SETUP_COMMAND = ["hpds", "setup", "--profile", "server", "--yes"]
 PLAN_COMMAND = ["hpds", "setup", "--plan", "--profile", "server"]
-# The line the log holds before each `apt-get update`; a retry after a
-# failed refresh announces itself differently.
+# The line the log holds before each `apt-get update`; the recovery
+# refreshes (a retry after a failed refresh, and the refresh of package
+# lists an install found out of date) announce themselves differently.
 REFRESH_ANNOUNCEMENT = "refreshing apt package lists (needs sudo)"
 # A fresh machine refreshes the package lists twice: once in the system
 # updates step, and once more after the system libraries step adds the
@@ -80,7 +81,12 @@ FIRST_RUN_BUDGET = 150
 IDENTITY_WARNINGS = ("user.name is not set", "user.email is not set")
 VACCINATE_MARKER = "# >>> hpds vaccinate >>>"
 R_PROFILE = "/etc/R/Rprofile.site"
+# The repository line hpds writes to R_PROFILE.
 R_REPOSITORY = "https://packagemanager.posit.co/cran/__linux__/noble/latest"
+# The Posit Package Manager CRAN binaries for noble under either of Posit's
+# hosts: R's repos option may name p3m.dev, which rig 0.12 and later set
+# for the R installations they add.
+R_REPOSITORIES = (R_REPOSITORY, "https://p3m.dev/cran/__linux__/noble/latest")
 VENV_CHECK = "/tmp/hpds-venv-check"
 PIP_INDEX = "packagemanager.posit.co/pypi/latest/simple"
 RSTUDIO_PREFS = "/etc/rstudio/rstudio-prefs.json"
@@ -668,15 +674,21 @@ class Checks:
         name: str,
         script: str,
         *,
-        expect: str | None = None,
+        expect: str | tuple[str, ...] | None = None,
         required: bool = True,
     ) -> Output:
-        """Run `script` as the login user; it passes on exit 0 (and `expect` in its output)."""
+        """Run `script` as the login user; it passes on exit 0 (and `expect` in its output).
+
+        A tuple `expect` passes when the output contains any one of its strings.
+        """
         output = self.container.shell(script)
-        ok = output.code == 0 and (expect is None or expect in output.text)
+        accepted = (expect,) if isinstance(expect, str) else expect
+        found = accepted is None or any(text in output.text for text in accepted)
+        ok = output.code == 0 and found
         detail = f"$ {script}\nexit {output.code}\n{output.text}"
-        if expect is not None and expect not in output.text:
-            detail += f"\nexpected output to contain {expect!r}"
+        if not found:
+            wanted = repr(expect) if isinstance(expect, str) else f"one of {expect!r}"
+            detail += f"\nexpected output to contain {wanted}"
         self.record(name, ok, detail, required=required)
         return output
 
@@ -815,6 +827,15 @@ class Checks:
         )
 
 
+def check_r_repositories(checks: Checks) -> None:
+    """Check that R's repos option names the Posit Package Manager binaries."""
+    checks.command(
+        "r: repos option uses Posit Package Manager",
+        'Rscript -e \'cat(getOption("repos"), sep = "\\n")\'',
+        expect=R_REPOSITORIES,
+    )
+
+
 def smoke_checks(checks: Checks, first_run: SetupRun) -> None:
     c = checks.container
 
@@ -851,11 +872,7 @@ def smoke_checks(checks: Checks, first_run: SetupRun) -> None:
         count == 1,
         f"{R_PROFILE} mentions {R_REPOSITORY} {count} time(s):\n{profile.text}",
     )
-    checks.command(
-        "r: repos option uses Posit Package Manager",
-        'Rscript -e \'cat(getOption("repos"), sep = "\\n")\'',
-        expect=R_REPOSITORY,
-    )
+    check_r_repositories(checks)
 
     # Python and pip.
     checks.command("python: python3", "python3 --version")

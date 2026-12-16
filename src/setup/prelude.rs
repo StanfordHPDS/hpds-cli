@@ -5,9 +5,11 @@
 //! third-party repositories the selected steps need and refreshes the
 //! package lists once while, on threads of their own, it downloads and
 //! verifies their package files; then it runs one `apt-get install` of
-//! everything. Anything it cannot prepare is left out with a warning, and
-//! the owning step installs it later through its own path, where a
-//! failure is reported as that step's error.
+//! everything. An install that fails because the lists went out of date
+//! in the meantime refreshes them and is retried, once per run. Anything
+//! it cannot prepare is left out with a warning, and the owning step
+//! installs it later through its own path, where a failure is reported as
+//! that step's error.
 
 use std::thread::{Scope, ScopedJoinHandle};
 
@@ -158,6 +160,10 @@ fn push_unique<'a>(list: &mut Vec<&'a str>, items: &[&'a str]) {
     }
 }
 
+/// The hint on a prelude failure the user must fix by hand.
+const RERUN_HINT: &str =
+    "fix the apt error above and rerun server setup; completed steps are idempotent";
+
 /// The `apt-get install -y <packages>` arguments.
 fn install_args<'a>(packages: &[&'a str]) -> Vec<&'a str> {
     let mut args = vec!["install", "-y"];
@@ -211,16 +217,24 @@ pub(super) fn describe(all: &[Step]) -> Vec<String> {
             install::apt_get_command_line(&install_args(&plan.base))
         ));
     }
+    lines.push(
+        "if an install fails because the package lists are out of date: refresh them, then retry that install once (at most one such refresh per run)"
+            .to_string(),
+    );
     lines
 }
 
 /// Run the prelude for `selected`, returning the titles of the steps
 /// whose [`AptShare::Packages`] it installed. `lists_fresh` says the
 /// package lists were already refreshed in this run; the prelude then
-/// refreshes them only when it registers an apt repository. Fails only
-/// when the package lists cannot be refreshed even without this run's
-/// repositories, or when the install of the distribution packages alone
-/// fails.
+/// refreshes them only when it registers an apt repository. An install
+/// that fails because the lists are out of date refreshes them and is
+/// retried, once per run. Fails only when the package lists cannot be
+/// refreshed even without this run's repositories; when an install finds
+/// the lists out of date and refreshing them fails, in which case this
+/// run's repositories stay registered and the install of the distribution
+/// packages alone is not tried; or when the install of the distribution
+/// packages alone fails.
 pub(super) fn run(
     selected: &[Step],
     deps: &SetupDeps,
@@ -275,29 +289,116 @@ pub(super) fn run(
     if merged.is_empty() {
         return Ok(base_titles);
     }
-    let first = match deps.install.run_apt_step(
+    let mut may_refresh = true;
+    let first = match install_or_refresh(
+        deps,
         "installing the system libraries and the selected steps' packages",
-        &install_args(&merged),
+        &merged,
+        &mut may_refresh,
     ) {
-        Ok(_) => return Ok(base_titles),
-        Err(err) => err,
+        Ok(()) => return Ok(base_titles),
+        Err(InstallFailure::Refresh(err)) => return Err(err),
+        Err(InstallFailure::Install(err)) => err,
     };
     if merged == plan.base || plan.base.is_empty() {
-        return Err(first);
+        // After a recovery from out-of-date lists the failure is one the
+        // user must look into, so it carries the same advice as a failed
+        // fallback; the new error replaces the step's own hint, which would
+        // otherwise win. Without a recovery, apt's error is returned
+        // unchanged.
+        let recovered = !may_refresh;
+        return if recovered {
+            Err(anyhow!(
+                "{first:#}; the install was retried after refreshing the out-of-date package lists"
+            ))
+            .hint(RERUN_HINT)
+        } else {
+            Err(first)
+        };
     }
     ui::warn(&format!(
         "the combined apt install failed ({first:#}); retrying with the distribution packages only, and the other steps will install their own"
     ));
-    match deps.install.run_apt_step(
+    match install_or_refresh(
+        deps,
         "installing the distribution packages",
-        &install_args(&plan.base),
+        &plan.base,
+        &mut may_refresh,
     ) {
-        Ok(_) => Ok(base_titles),
-        Err(second) => Err(anyhow!(
+        Ok(()) => Ok(base_titles),
+        Err(InstallFailure::Refresh(err)) => Err(err),
+        Err(InstallFailure::Install(second)) => Err(anyhow!(
             "{second:#}; the combined install had failed first: {first:#}"
         ))
-        .hint("fix the apt error above and rerun server setup; completed steps are idempotent"),
+        .hint(RERUN_HINT),
     }
+}
+
+/// Why [`install_or_refresh`] failed.
+enum InstallFailure {
+    /// The install failed, and was retried when the package lists were
+    /// out of date.
+    Install(anyhow::Error),
+    /// The install found the package lists out of date, and refreshing
+    /// them failed. Another install would meet the same lists.
+    Refresh(anyhow::Error),
+}
+
+/// Install `packages`, announced as `what`. When the install fails
+/// because the package lists are out of date and `may_refresh` is still
+/// set, clear it, refresh the lists, and retry the install once.
+fn install_or_refresh(
+    deps: &SetupDeps,
+    what: &str,
+    packages: &[&str],
+    may_refresh: &mut bool,
+) -> Result<(), InstallFailure> {
+    let failed = match deps.install.run_apt_step(what, &install_args(packages)) {
+        Ok(_) => return Ok(()),
+        Err(err) => err,
+    };
+    if !*may_refresh || !lists_out_of_date(&format!("{failed:#}")) {
+        return Err(InstallFailure::Install(failed));
+    }
+    *may_refresh = false;
+    ui::warn(&format!(
+        "the apt package lists are out of date ({failed:#}); refreshing them and retrying the install once"
+    ));
+    // Unlike [`refresh`], a failure here keeps this run's apt sources and
+    // the caller skips the install of the distribution packages alone. The
+    // lists were refreshed with those sources in place moments ago and
+    // `packages` may name their packages, so removing them would not help
+    // the retry; and the distribution-only install would read the same
+    // stale lists. The trade-off is that the run stops at this step with
+    // the sources still registered, for the owning steps to use or retry.
+    if let Err(err) = deps
+        .install
+        .run_apt_step("refreshing the out-of-date apt package lists", &["update"])
+    {
+        let refresh_failed: anyhow::Result<()> = Err(anyhow!(
+            "{err:#}; the install had failed because the package lists were out of date: {failed:#}"
+        ));
+        return refresh_failed
+            .hint(RERUN_HINT)
+            .map_err(InstallFailure::Refresh);
+    }
+    deps.install
+        .run_apt_step(what, &install_args(packages))
+        .map(|_| ())
+        .map_err(InstallFailure::Install)
+}
+
+/// Whether `error`, the display text of a failed apt command, has a
+/// `Failed to fetch` line that carries a 404 status: the package lists
+/// name a package version the archive has since removed, which a refresh
+/// of the lists cures. Other download failures, such as DNS errors,
+/// timeouts, and 5xx responses, return false: apt follows them with the
+/// same `Unable to fetch some archives` line, but a refresh does not cure
+/// them.
+fn lists_out_of_date(error: &str) -> bool {
+    error.lines().any(|line| {
+        line.contains("Failed to fetch") && line.split_whitespace().any(|word| word == "404")
+    })
 }
 
 /// Register the repositories in `plan` whose packages still need
@@ -485,7 +586,7 @@ fn refresh(deps: &SetupDeps, registered: &mut Vec<Registered>) -> anyhow::Result
         .run_apt_step("refreshing apt package lists again", &["update"])
         .map(|_| ())
         .map_err(|second| anyhow!("{second:#}; the first refresh had failed too: {first:#}"))
-        .hint("fix the apt error above and rerun server setup; completed steps are idempotent")
+        .hint(RERUN_HINT)
 }
 
 /// Whether the packages from `repo` still need installing.
@@ -565,6 +666,42 @@ mod tests {
             ),
             "{lines:#?}"
         );
+    }
+
+    /// The error `apt-get install` raised on a fresh Ubuntu 24.04 server
+    /// whose package lists named security updates the archive had since
+    /// superseded.
+    const STALE_INSTALL: &str = "`apt-get` failed: E: Failed to fetch http://security.ubuntu.com/ubuntu/pool/main/p/python3.12/libpython3.12-dev_3.12.3-1ubuntu0.19_amd64.deb  404  Not Found [IP: 91.189.91.82 80]
+E: Failed to fetch http://security.ubuntu.com/ubuntu/pool/main/p/python3.12/python3.12-dev_3.12.3-1ubuntu0.19_amd64.deb  404  Not Found [IP: 91.189.91.82 80]
+E: Failed to fetch http://security.ubuntu.com/ubuntu/pool/universe/p/python3.12/python3.12-venv_3.12.3-1ubuntu0.19_amd64.deb  404  Not Found [IP: 91.189.91.82 80]
+E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?";
+
+    #[test]
+    fn stale_package_lists_are_recognized_in_apt_errors() {
+        assert!(lists_out_of_date(STALE_INSTALL));
+        assert!(lists_out_of_date(
+            "`apt-get` failed: E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/c/curl/curl_8.5.0-2ubuntu10.6_amd64.deb  404  Not Found"
+        ));
+    }
+
+    #[test]
+    fn other_apt_errors_are_not_taken_for_stale_package_lists() {
+        for error in [
+            "`apt-get` failed: E: Unable to locate package foo",
+            "`apt-get` failed: E: Sub-process /usr/bin/dpkg returned an error code (1)",
+            "`apt-get` failed: dpkg: error processing package docker-ce (--configure):\n installed docker-ce package post-installation script subprocess returned error exit status 1",
+            "`apt-get` failed: E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/c/curl/curl_8.5.0-2ubuntu10.6_amd64.deb  Temporary failure resolving 'archive.ubuntu.com'
+E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?",
+            "`apt-get` failed: E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/c/curl/curl_8.5.0-2ubuntu10.6_amd64.deb  Could not connect to archive.ubuntu.com:80 (185.125.190.36), connection timed out
+E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?",
+            "`apt-get` failed: E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/c/curl/curl_8.5.0-2ubuntu10.6_amd64.deb  503  Service Unavailable [IP: 185.125.190.36 80]
+E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?",
+            "`apt-get` failed: E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/l/libx404/libx404_1.404-1_amd64.deb  503  Service Unavailable [IP: 185.125.190.36 80]
+E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?",
+            "`apt-get` failed: E: You don't have enough free space in /var/cache/apt/archives/.",
+        ] {
+            assert!(!lists_out_of_date(error), "{error}");
+        }
     }
 
     #[test]
