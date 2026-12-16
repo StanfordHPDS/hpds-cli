@@ -5,7 +5,8 @@
 //! third-party repositories the selected steps need and refreshes the
 //! package lists once while, on threads of their own, it downloads and
 //! verifies their package files; then it runs one `apt-get install` of
-//! everything. Anything it cannot prepare is left out with a warning, and
+//! everything. An install that fails because the lists went out of date
+//! in the meantime refreshes them and is retried, once per run. Anything it cannot prepare is left out with a warning, and
 //! the owning step installs it later through its own path, where a
 //! failure is reported as that step's error.
 
@@ -158,6 +159,10 @@ fn push_unique<'a>(list: &mut Vec<&'a str>, items: &[&'a str]) {
     }
 }
 
+/// The hint on a prelude failure the user must fix by hand.
+const RERUN_HINT: &str =
+    "fix the apt error above and rerun server setup; completed steps are idempotent";
+
 /// The `apt-get install -y <packages>` arguments.
 fn install_args<'a>(packages: &[&'a str]) -> Vec<&'a str> {
     let mut args = vec!["install", "-y"];
@@ -211,16 +216,21 @@ pub(super) fn describe(all: &[Step]) -> Vec<String> {
             install::apt_get_command_line(&install_args(&plan.base))
         ));
     }
+    lines.push(
+        "if an install fails because the package lists are out of date: refresh them, then retry that install once (at most one such refresh per run)"
+            .to_string(),
+    );
     lines
 }
 
 /// Run the prelude for `selected`, returning the titles of the steps
 /// whose [`AptShare::Packages`] it installed. `lists_fresh` says the
 /// package lists were already refreshed in this run; the prelude then
-/// refreshes them only when it registers an apt repository. Fails only
-/// when the package lists cannot be refreshed even without this run's
-/// repositories, or when the install of the distribution packages alone
-/// fails.
+/// refreshes them only when it registers an apt repository. An install
+/// that fails because the lists are out of date refreshes them and is
+/// retried, once per run. Fails only when the package lists cannot be
+/// refreshed even without this run's repositories, or when the install of
+/// the distribution packages alone fails.
 pub(super) fn run(
     selected: &[Step],
     deps: &SetupDeps,
@@ -275,12 +285,16 @@ pub(super) fn run(
     if merged.is_empty() {
         return Ok(base_titles);
     }
-    let first = match deps.install.run_apt_step(
+    let mut may_refresh = true;
+    let first = match install_or_refresh(
+        deps,
         "installing the system libraries and the selected steps' packages",
-        &install_args(&merged),
+        &merged,
+        &mut may_refresh,
     ) {
-        Ok(_) => return Ok(base_titles),
-        Err(err) => err,
+        Ok(()) => return Ok(base_titles),
+        Err(InstallFailure::Refresh(err)) => return Err(err),
+        Err(InstallFailure::Install(err)) => err,
     };
     if merged == plan.base || plan.base.is_empty() {
         return Err(first);
@@ -288,23 +302,79 @@ pub(super) fn run(
     ui::warn(&format!(
         "the combined apt install failed ({first:#}); retrying with the distribution packages only, and the other steps will install their own"
     ));
-    match deps.install.run_apt_step(
+    match install_or_refresh(
+        deps,
         "installing the distribution packages",
-        &install_args(&plan.base),
+        &plan.base,
+        &mut may_refresh,
     ) {
-        Ok(_) => Ok(base_titles),
-        Err(second) => Err(anyhow!(
+        Ok(()) => Ok(base_titles),
+        Err(InstallFailure::Refresh(err)) => Err(err),
+        Err(InstallFailure::Install(second)) => Err(anyhow!(
             "{second:#}; the combined install had failed first: {first:#}"
         ))
-        .hint("fix the apt error above and rerun server setup; completed steps are idempotent"),
+        .hint(RERUN_HINT),
     }
 }
 
-/// Whether `error`, an apt failure's display text, shows that apt's
-/// package lists are out of date.
+/// Why [`install_or_refresh`] failed.
+enum InstallFailure {
+    /// The install failed, and was retried when the package lists were
+    /// out of date.
+    Install(anyhow::Error),
+    /// The install found the package lists out of date, and refreshing
+    /// them failed. Another install would meet the same lists.
+    Refresh(anyhow::Error),
+}
+
+/// Install `packages`, announced as `what`. When the install fails
+/// because the package lists are out of date and `may_refresh` is still
+/// set, clear it, refresh the lists, and retry the install once.
+fn install_or_refresh(
+    deps: &SetupDeps,
+    what: &str,
+    packages: &[&str],
+    may_refresh: &mut bool,
+) -> Result<(), InstallFailure> {
+    let failed = match deps.install.run_apt_step(what, &install_args(packages)) {
+        Ok(_) => return Ok(()),
+        Err(err) => err,
+    };
+    if !*may_refresh || !lists_out_of_date(&format!("{failed:#}")) {
+        return Err(InstallFailure::Install(failed));
+    }
+    *may_refresh = false;
+    ui::warn(&format!(
+        "the apt package lists are out of date ({failed:#}); refreshing them and retrying the install once"
+    ));
+    // Unlike [`refresh`], a failure here keeps this run's apt sources: the
+    // lists were refreshed with them in place moments ago, and `packages`
+    // may name their packages.
+    if let Err(err) = deps
+        .install
+        .run_apt_step("refreshing apt package lists", &["update"])
+    {
+        let refresh_failed: anyhow::Result<()> = Err(anyhow!(
+            "{err:#}; the install had failed because the package lists were out of date: {failed:#}"
+        ));
+        return refresh_failed
+            .hint(RERUN_HINT)
+            .map_err(InstallFailure::Refresh);
+    }
+    deps.install
+        .run_apt_step(what, &install_args(packages))
+        .map(|_| ())
+        .map_err(InstallFailure::Install)
+}
+
+/// Whether `error`, the display text of a failed apt command, shows that
+/// apt's package lists are out of date: they name package versions the
+/// archive has since removed, so the download fails with a 404.
 fn lists_out_of_date(error: &str) -> bool {
-    let _ = error;
-    false
+    error.contains("Unable to fetch some archives")
+        || error
+            .lines()
+            .any(|line| line.contains("Failed to fetch") && line.contains("404"))
 }
 
 /// Register the repositories in `plan` whose packages still need
@@ -492,7 +562,7 @@ fn refresh(deps: &SetupDeps, registered: &mut Vec<Registered>) -> anyhow::Result
         .run_apt_step("refreshing apt package lists again", &["update"])
         .map(|_| ())
         .map_err(|second| anyhow!("{second:#}; the first refresh had failed too: {first:#}"))
-        .hint("fix the apt error above and rerun server setup; completed steps are idempotent")
+        .hint(RERUN_HINT)
 }
 
 /// Whether the packages from `repo` still need installing.
