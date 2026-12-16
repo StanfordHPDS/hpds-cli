@@ -300,6 +300,13 @@ pub(super) fn run(
     }
 }
 
+/// Whether `error`, an apt failure's display text, shows that apt's
+/// package lists are out of date.
+fn lists_out_of_date(error: &str) -> bool {
+    let _ = error;
+    false
+}
+
 /// Register the repositories in `plan` whose packages still need
 /// installing. One that cannot be registered is left out with a warning.
 fn register_missing(plan: &PreludePlan, deps: &SetupDeps) -> Vec<Registered> {
@@ -565,6 +572,38 @@ mod tests {
             ),
             "{lines:#?}"
         );
+    }
+
+    /// The error `apt-get install` raised on a fresh Ubuntu 24.04 server
+    /// whose package lists named security updates the archive had since
+    /// superseded.
+    const STALE_INSTALL: &str = "`apt-get` failed: E: Failed to fetch http://security.ubuntu.com/ubuntu/pool/main/p/python3.12/libpython3.12-dev_3.12.3-1ubuntu0.19_amd64.deb  404  Not Found [IP: 91.189.91.82 80]
+E: Failed to fetch http://security.ubuntu.com/ubuntu/pool/main/p/python3.12/python3.12-dev_3.12.3-1ubuntu0.19_amd64.deb  404  Not Found [IP: 91.189.91.82 80]
+E: Failed to fetch http://security.ubuntu.com/ubuntu/pool/universe/p/python3.12/python3.12-venv_3.12.3-1ubuntu0.19_amd64.deb  404  Not Found [IP: 91.189.91.82 80]
+E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?";
+
+    #[test]
+    fn stale_package_lists_are_recognized_in_apt_errors() {
+        assert!(lists_out_of_date(STALE_INSTALL));
+        assert!(lists_out_of_date(
+            "`apt-get` failed: E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/c/curl/curl_8.5.0-2ubuntu10.6_amd64.deb  404  Not Found"
+        ));
+        assert!(lists_out_of_date(
+            "`apt-get` failed: E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?"
+        ));
+    }
+
+    #[test]
+    fn other_apt_errors_are_not_taken_for_stale_package_lists() {
+        for error in [
+            "`apt-get` failed: E: Unable to locate package foo",
+            "`apt-get` failed: E: Sub-process /usr/bin/dpkg returned an error code (1)",
+            "`apt-get` failed: dpkg: error processing package docker-ce (--configure):\n installed docker-ce package post-installation script subprocess returned error exit status 1",
+            "`apt-get` failed: E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/noble/InRelease  Could not resolve 'archive.ubuntu.com'",
+            "`apt-get` failed: E: You don't have enough free space in /var/cache/apt/archives/.",
+        ] {
+            assert!(!lists_out_of_date(error), "{error}");
+        }
     }
 
     #[test]
