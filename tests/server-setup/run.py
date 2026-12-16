@@ -816,6 +816,15 @@ class Checks:
         )
 
 
+def check_r_repositories(checks: Checks) -> None:
+    """Check that R's repos option names the Posit Package Manager binaries."""
+    checks.command(
+        "r: repos option uses Posit Package Manager",
+        'Rscript -e \'cat(getOption("repos"), sep = "\\n")\'',
+        expect=R_REPOSITORY,
+    )
+
+
 def smoke_checks(checks: Checks, first_run: SetupRun) -> None:
     c = checks.container
 
@@ -852,11 +861,7 @@ def smoke_checks(checks: Checks, first_run: SetupRun) -> None:
         count == 1,
         f"{R_PROFILE} mentions {R_REPOSITORY} {count} time(s):\n{profile.text}",
     )
-    checks.command(
-        "r: repos option uses Posit Package Manager",
-        'Rscript -e \'cat(getOption("repos"), sep = "\\n")\'',
-        expect=R_REPOSITORY,
-    )
+    check_r_repositories(checks)
 
     # Python and pip.
     checks.command("python: python3", "python3 --version")

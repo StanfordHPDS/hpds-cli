@@ -864,6 +864,54 @@ class CodeServerConfigTests(unittest.TestCase):
         )
 
 
+class FakeShell:
+    """A container whose login shell prints `text` and exits with `code`."""
+
+    def __init__(self, text: str, code: int = 0) -> None:
+        self.output = RUN.Output(code, text)
+        self.scripts: list[str] = []
+
+    def shell(self, script: str) -> object:
+        self.scripts.append(script)
+        return self.output
+
+
+class RRepositoryCheckTests(unittest.TestCase):
+    NAME = "r: repos option uses Posit Package Manager"
+    CRAN = "https://cloud.r-project.org"
+
+    def status(self, text: str, code: int = 0) -> str:
+        checks = RUN.Checks(container=FakeShell(text, code))
+        with contextlib.redirect_stdout(io.StringIO()):
+            RUN.check_r_repositories(checks)
+        [result] = checks.results
+        self.assertEqual(result.name, self.NAME)
+        return result.status
+
+    def test_the_p3m_dev_host_passes(self) -> None:
+        # rig 0.12 configures new R installations with Posit's newer host.
+        text = f"https://p3m.dev/cran/__linux__/noble/latest\n{self.CRAN}\n"
+        self.assertEqual(self.status(text), "PASS")
+
+    def test_the_packagemanager_host_passes(self) -> None:
+        text = f"https://packagemanager.posit.co/cran/__linux__/noble/latest\n{self.CRAN}\n"
+        self.assertEqual(self.status(text), "PASS")
+
+    def test_cran_alone_fails(self) -> None:
+        self.assertEqual(self.status(f"{self.CRAN}\n"), "FAIL")
+
+    def test_source_packages_or_another_release_fail(self) -> None:
+        for text in [
+            "https://p3m.dev/cran/latest\n",
+            "https://packagemanager.posit.co/cran/__linux__/jammy/latest\n",
+        ]:
+            self.assertEqual(self.status(text), "FAIL", text)
+
+    def test_a_failed_rscript_fails(self) -> None:
+        text = "https://p3m.dev/cran/__linux__/noble/latest\n"
+        self.assertEqual(self.status(text, code=1), "FAIL")
+
+
 class SmallPredicateTests(unittest.TestCase):
     def test_http_ok_accepts_success_and_redirects(self) -> None:
         self.assertTrue(RUN.http_ok("200"))
