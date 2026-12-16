@@ -304,8 +304,8 @@ pub(super) fn run(
         // After a recovery from out-of-date lists the failure is one the
         // user must look into, so it carries the same advice as a failed
         // fallback; the new error replaces the step's own hint, which would
-        // otherwise win. Without a recovery, apt's error is reported as it
-        // always has been.
+        // otherwise win. Without a recovery, apt's error is returned
+        // unchanged.
         let recovered = !may_refresh;
         return if recovered {
             Err(anyhow!(
@@ -389,18 +389,15 @@ fn install_or_refresh(
 }
 
 /// Whether `error`, the display text of a failed apt command, has a
-/// `Failed to fetch` line that carries a 404 status or a `Hash Sum
-/// mismatch`. The first means the package lists name a package version
-/// the archive has since removed; the second, that they disagree with the
-/// file the mirror serves now. A refresh of the lists can cure both. Other
-/// download failures, such as DNS errors, timeouts, and 5xx responses,
-/// return false: apt follows them with the same `Unable to fetch some
-/// archives` line, but a refresh does not cure them.
+/// `Failed to fetch` line that carries a 404 status: the package lists
+/// name a package version the archive has since removed, which a refresh
+/// of the lists cures. Other download failures, such as DNS errors,
+/// timeouts, and 5xx responses, return false: apt follows them with the
+/// same `Unable to fetch some archives` line, but a refresh does not cure
+/// them.
 fn lists_out_of_date(error: &str) -> bool {
     error.lines().any(|line| {
-        line.contains("Failed to fetch")
-            && (line.split_whitespace().any(|word| word == "404")
-                || line.contains("Hash Sum mismatch"))
+        line.contains("Failed to fetch") && line.split_whitespace().any(|word| word == "404")
     })
 }
 
@@ -684,12 +681,6 @@ E: Unable to fetch some archives, maybe run apt-get update or try with --fix-mis
         assert!(lists_out_of_date(STALE_INSTALL));
         assert!(lists_out_of_date(
             "`apt-get` failed: E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/c/curl/curl_8.5.0-2ubuntu10.6_amd64.deb  404  Not Found"
-        ));
-        assert!(lists_out_of_date(
-            "`apt-get` failed: E: Failed to fetch http://archive.ubuntu.com/ubuntu/pool/main/c/curl/curl_8.5.0-2ubuntu10.6_amd64.deb  Hash Sum mismatch
-   Hashes of expected file:
-    - SHA256:2b5d0f9c4e8a1f7b3c6d9e0a4b8c2f1e7d3a9b5c0e6f4a8d2b7c1e9f3a5d0b6c
-E: Unable to fetch some archives, maybe run apt-get update or try with --fix-missing?"
         ));
     }
 
