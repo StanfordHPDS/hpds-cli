@@ -10,6 +10,7 @@ use anyhow::Context;
 use crate::install::{CommandOutput, shell_word};
 use crate::ui::HintExt;
 
+use super::create::ssh_complaint;
 use super::gcloud::{INSTALL_URL, LOGIN_HINT, complaint_lines};
 use super::registry::SavedInstance;
 
@@ -210,25 +211,42 @@ pub(crate) const LOG_COMMAND: &str = "grep -E '^(hpds setup --profile |\\[[0-9]+
 /// `gcloud compute ssh` for `entry` running [`LOG_COMMAND`], with
 /// `--quiet` so gcloud asks nothing.
 pub(crate) fn log_args(entry: &SavedInstance) -> Vec<String> {
-    let _ = entry;
-    todo!()
+    let mut args = command(&["compute", "ssh"], entry);
+    args.push("--quiet".into());
+    args.push("--command".into());
+    args.push(LOG_COMMAND.into());
+    args
 }
 
 /// The error for `hpds gcp update` when the ssh probe it runs before the
 /// update script failed, quoting what ssh said on `stderr`. `brought_up`
 /// says whether hpds just started or resumed the instance.
 pub(crate) fn probe_failure(nickname: &str, brought_up: bool, stderr: &str) -> anyhow::Error {
-    let _ = (nickname, brought_up, stderr);
-    anyhow::anyhow!("not yet")
+    let nick = shell_word(nickname);
+    let headline =
+        format!("could not connect to `{nickname}` over ssh, so the update did not start");
+    let detail = ssh_complaint(stderr);
+    let err = if detail.is_empty() {
+        anyhow::anyhow!(headline)
+    } else {
+        anyhow::anyhow!(detail.join("\n")).context(headline)
+    };
+    let hint = ssh_retry_hint(255, brought_up, Action::Update, nickname).unwrap_or_else(|| {
+        format!(
+            "check the connection with `hpds gcp ssh {nick}`, then rerun `hpds gcp update {nick}`"
+        )
+    });
+    Err::<(), _>(err).hint(hint).unwrap_err()
 }
 
-/// `gcloud compute ssh` for `entry` running only `true`, to learn whether
-/// the instance accepts ssh connections yet. `--quiet` keeps gcloud from
-/// asking anything (it creates a missing ssh key without a passphrase).
-/// When gcloud runs OpenSSH (`openssh`, everywhere but Windows), ssh gives
-/// up on a connection after 10 seconds. On Windows gcloud runs PuTTY's
-/// plink, which has no `-o` option, and gcloud passes `--ssh-flag` values
-/// through unchanged, so the flag is left out there.
+/// `gcloud compute ssh` for `entry` running [`BOOT_ID_COMMAND`], to learn
+/// whether the instance accepts ssh connections yet and which boot it is
+/// on. `--quiet` keeps gcloud from asking anything (it creates a missing
+/// ssh key without a passphrase). When gcloud runs OpenSSH (`openssh`,
+/// everywhere but Windows), ssh gives up on a connection after 10 seconds.
+/// On Windows gcloud runs PuTTY's plink, which has no `-o` option, and
+/// gcloud passes `--ssh-flag` values through unchanged, so the flag is left
+/// out there.
 pub(crate) fn probe_args(entry: &SavedInstance, openssh: bool) -> Vec<String> {
     let mut args = command(&["compute", "ssh"], entry);
     args.push("--quiet".into());
@@ -236,7 +254,7 @@ pub(crate) fn probe_args(entry: &SavedInstance, openssh: bool) -> Vec<String> {
         args.push("--ssh-flag=-oConnectTimeout=10".into());
     }
     args.push("--command".into());
-    args.push("true".into());
+    args.push(BOOT_ID_COMMAND.into());
     args
 }
 

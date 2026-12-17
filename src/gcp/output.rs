@@ -383,6 +383,11 @@ impl RemoteRender {
         }
     }
 
+    /// Whether the run's closing tally arrived.
+    pub(crate) fn tallied(&self) -> bool {
+        self.tallied
+    }
+
     /// Whether a step failed, or the tally counted a failure.
     pub(crate) fn failed(&self) -> bool {
         self.failed

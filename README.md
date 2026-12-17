@@ -311,7 +311,7 @@ Each question has a flag: `--project`, `--instance`, `--zone`, `--machine-type`,
 `--yes` uses the defaults for anything not given and creates the instance without asking, and `--plan` prints the summary and the full `gcloud compute instances create` command without creating anything; `--verbose` shows that command before running it.
 Outside an interactive terminal, `--project`, `--instance`, and `--yes` (or `--plan`) are required.
 The setup script takes several minutes, and its full log is `~/hpds-setup.log` on the instance.
-When the system updates need it, the script reboots the instance at the end; connect with `hpds gcp ssh` a minute or two later.
+When the system updates need it, the script reboots the instance at the end; hpds then waits for the instance to come back, reads the end of the log there to say whether every step succeeded, and tells you how to connect once the instance is ready.
 gcloud's own output is shown only when something fails, quoted in the error; `--quiet` hides the phases and the steps that succeeded but still shows failures and the instance's next steps.
 If the setup does not finish, or one of its steps fails, the instance is still saved and hpds exits with an error: look at the log, then finish the setup with `hpds gcp update`.
 
@@ -372,7 +372,8 @@ $ hpds gcp ssh
 ```
 
 `hpds gcp update` updates the lab software on a saved instance: it runs the lab's update script there over ssh as a numbered phase, showing the script's steps as they finish.
-The full log is `~/hpds-setup.log` on the instance, and the instance's next steps say whether a reboot is pending.
+The full log is `~/hpds-setup.log` on the instance.
+When the update reboots the instance to finish the system updates, hpds waits for it to come back and reads the log to say whether every step succeeded.
 As with `ssh`, a stopped instance is offered a start first, and the nickname can be left out to pick one:
 
 ```console

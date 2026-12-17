@@ -15,16 +15,20 @@ use super::remote::{LabScript, SETUP_LOG, steps_failed};
 /// ([`super::remote::BOOT_ID_COMMAND`]), when it is one: a UUID such as
 /// `0f5c3a1e-7d2b-4c8e-9a6f-1b2c3d4e5f60`, trimmed.
 pub(crate) fn parse_boot_id(stdout: &str) -> Option<String> {
-    let _ = stdout;
-    todo!()
+    let id = stdout.trim();
+    let groups: Vec<&str> = id.split('-').collect();
+    let shaped = groups.iter().map(|group| group.len()).eq([8, 4, 4, 4, 12]);
+    let hex = groups
+        .iter()
+        .all(|group| group.chars().all(|c| c.is_ascii_hexdigit()));
+    (shaped && hex).then(|| id.to_string())
 }
 
 /// Whether the probe's `stdout` shows a boot other than `old`: a readable
 /// boot id that differs. The old id means the old system is still shutting
 /// down.
 pub(crate) fn is_new_boot(old: &str, stdout: &str) -> bool {
-    let _ = (old, stdout);
-    todo!()
+    parse_boot_id(stdout).is_some_and(|new| new != old)
 }
 
 /// What the setup log on the instance says about its last run.
@@ -50,9 +54,35 @@ pub(crate) enum LogVerdict {
 /// count, since the log is appended across runs. `None` when no run starts
 /// in `log`, such as an empty or unrelated log.
 pub(crate) fn log_verdict(log: &str) -> Option<LogVerdict> {
-    let _ = (log, classify(""));
-    let _: Option<RemoteLine<'_>> = None;
-    todo!()
+    let lines: Vec<&str> = log
+        .lines()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .collect();
+    let start = lines
+        .iter()
+        .rposition(|line| matches!(classify(line), RemoteLine::Header { .. }))?;
+    let mut failed: Vec<String> = Vec::new();
+    let mut tally = None;
+    for line in lines.iter().skip(start + 1) {
+        match classify(line) {
+            RemoteLine::Step { title, ok: false } => {
+                if !failed.iter().any(|known| known == title) {
+                    failed.push(title.to_string());
+                }
+            }
+            RemoteLine::Tally { succeeded, total } => tally = Some((succeeded, total)),
+            _ => {}
+        }
+    }
+    Some(match tally {
+        None => LogVerdict::Unfinished,
+        Some((succeeded, total)) if succeeded >= total => LogVerdict::Succeeded,
+        Some((succeeded, total)) => LogVerdict::Failed {
+            succeeded,
+            total,
+            failed,
+        },
+    })
 }
 
 /// How a lab script run ended, all things considered.
@@ -76,8 +106,28 @@ pub(crate) fn decide(
     stream_finished: bool,
     log: Option<LogVerdict>,
 ) -> Verdict {
-    let _ = (stream_failed, stream_finished, log);
-    todo!()
+    match log {
+        Some(LogVerdict::Failed { failed, .. }) => Verdict::Failed(failed),
+        _ if stream_failed => Verdict::Failed(Vec::new()),
+        Some(LogVerdict::Succeeded) => Verdict::Succeeded,
+        Some(LogVerdict::Unfinished) => Verdict::Unconfirmed,
+        None if stream_finished => Verdict::Succeeded,
+        None => Verdict::Unconfirmed,
+    }
+}
+
+/// `check the log (connect with ...)` and what to do next for a run of
+/// `script` on the instance saved as `nickname`.
+fn log_and_next(script: LabScript, nickname: &str) -> (String, String) {
+    let nick = shell_word(nickname);
+    let next = match script {
+        LabScript::Update => format!("rerun `hpds gcp update {nick}`"),
+        LabScript::Setup => format!("finish the setup with `hpds gcp update {nick}`"),
+    };
+    (
+        format!("check {SETUP_LOG} on the instance (connect with `hpds gcp ssh {nick}`)"),
+        next,
+    )
 }
 
 /// The error for a run of `script` on `nickname` that ended with
@@ -88,10 +138,41 @@ pub(crate) fn verdict_error(
     nickname: &str,
     verdict: &Verdict,
 ) -> Option<anyhow::Error> {
-    let _ = (script, nickname, verdict, english_list(&[]), steps_failed);
-    let _ = (SETUP_LOG, shell_word(""));
-    let _: anyhow::Result<()> = Ok::<(), anyhow::Error>(()).hint("");
-    todo!()
+    let noun = script.noun();
+    let (check_log, next) = log_and_next(script, nickname);
+    let (message, hint) = match verdict {
+        Verdict::Succeeded => return None,
+        Verdict::Failed(failed) if failed.is_empty() => {
+            return Some(steps_failed(script, nickname, false));
+        }
+        Verdict::Failed(failed) => {
+            let titles: Vec<&str> = failed.iter().map(String::as_str).collect();
+            let steps = if titles.len() == 1 {
+                "1 step failed"
+            } else {
+                &format!("{} steps failed", titles.len())
+            };
+            (
+                format!(
+                    "the {noun} of `{nickname}` did not finish: {steps} on the instance: {}",
+                    english_list(&titles)
+                ),
+                format!("{check_log}, then {next}"),
+            )
+        }
+        Verdict::Unconfirmed => (
+            format!(
+                "could not confirm that the {noun} of `{nickname}` finished: neither its output \
+                 nor its log on the instance shows how its steps ended"
+            ),
+            format!("{check_log}, and if the {noun} did not finish, {next}"),
+        ),
+    };
+    Some(
+        Err::<(), _>(anyhow::anyhow!(message))
+            .hint(hint)
+            .unwrap_err(),
+    )
 }
 
 /// The error for `nickname`, whose `script` run announced a reboot, when
@@ -101,8 +182,16 @@ pub(crate) fn reboot_timeout_error(
     nickname: &str,
     attempts: u32,
 ) -> anyhow::Error {
-    let _ = (script, nickname, attempts);
-    todo!()
+    let (check_log, next) = log_and_next(script, nickname);
+    let tries = if attempts == 1 { "try" } else { "tries" };
+    Err::<(), _>(anyhow::anyhow!(
+        "`{nickname}` did not come back from its reboot after {attempts} {tries}"
+    ))
+    .hint(format!(
+        "give it a few more minutes, {check_log}, then {next} if the {} did not finish",
+        script.noun()
+    ))
+    .unwrap_err()
 }
 
 #[cfg(test)]

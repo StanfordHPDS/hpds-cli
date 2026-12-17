@@ -483,24 +483,7 @@ pub(crate) fn setup_outcome(
     reboot_announced: bool,
     nickname: &str,
 ) -> anyhow::Result<SetupEnd> {
-    match (code, reboot_announced) {
-        (Some(0), false) => Ok(SetupEnd::Finished),
-        (Some(0), true) => Ok(SetupEnd::FinishedRebooting),
-        (Some(255), true) => Ok(SetupEnd::Rebooting),
-        (Some(code), true) => {
-            let nick = shell_word(nickname);
-            Err(anyhow::anyhow!(
-                "the setup of `{nickname}` did not finish: `gcloud compute ssh` exited with \
-                 status {code}, and the setup script is rebooting the instance"
-            ))
-            .hint(format!(
-                "wait a minute or two for it to come back, check {SETUP_LOG} on the instance \
-                 (connect with `hpds gcp ssh {nick}`), then finish the setup with \
-                 `hpds gcp update {nick}`"
-            ))
-        }
-        (code, _) => Err(script_failure(LabScript::Setup, code, false, nickname)),
-    }
+    script_outcome(LabScript::Setup, code, reboot_announced, false, nickname)
 }
 
 /// How the run of `script` on `nickname` ended (see [`setup_outcome`],
@@ -513,8 +496,28 @@ pub(crate) fn script_outcome(
     brought_up: bool,
     nickname: &str,
 ) -> anyhow::Result<SetupEnd> {
-    let _ = (script, brought_up);
-    setup_outcome(code, reboot_announced, nickname)
+    match (code, reboot_announced) {
+        (Some(0), false) => Ok(SetupEnd::Finished),
+        (Some(0), true) => Ok(SetupEnd::FinishedRebooting),
+        (Some(255), true) => Ok(SetupEnd::Rebooting),
+        (Some(code), true) => {
+            let nick = shell_word(nickname);
+            let noun = script.noun();
+            let next = match script {
+                LabScript::Update => format!("rerun `hpds gcp update {nick}`"),
+                LabScript::Setup => format!("finish the setup with `hpds gcp update {nick}`"),
+            };
+            Err(anyhow::anyhow!(
+                "the {noun} of `{nickname}` did not finish: `gcloud compute ssh` exited with \
+                 status {code}, and the {noun} script is rebooting the instance"
+            ))
+            .hint(format!(
+                "wait a minute or two for it to come back, check {SETUP_LOG} on the instance \
+                 (connect with `hpds gcp ssh {nick}`), then {next}"
+            ))
+        }
+        (code, _) => Err(script_failure(script, code, brought_up, nickname)),
+    }
 }
 
 /// `items` as an English list: `a`, `a and b`, or `a, b, and c`.

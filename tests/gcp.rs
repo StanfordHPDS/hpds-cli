@@ -2774,7 +2774,9 @@ fn the_log_says_the_setup_succeeded_when_the_reboot_cut_the_output() {
         .env("GCLOUD_LOG", "hpds-setup-log-succeeded.txt")
         .assert()
         .success()
-        .stdout(predicate::str::contains("[4/4] reboot ✓"))
+        .stdout(predicate::str::contains(
+            "[3/4] lab setup ✓\n[4/4] reboot ✓\n",
+        ))
         .stdout(predicate::str::contains("✓ `gamma` is ready"));
 }
 
@@ -2791,6 +2793,14 @@ fn the_log_names_the_failed_steps_when_the_reboot_cut_the_output() {
     assert!(!output.status.success());
     let (stdout, stderr) = texts(&output);
     assert!(!stdout.contains("is ready"), "stdout was:\n{stdout}");
+    assert!(
+        !stdout.contains("lab setup ✓"),
+        "the log says the setup failed; stdout was:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("[3/4] lab setup ✗\n[4/4] reboot ✓\n"),
+        "stdout was:\n{stdout}"
+    );
     assert!(
         stderr.contains(
             "the setup of `gamma` did not finish: 2 steps failed on the instance: git defaults and Quarto"
