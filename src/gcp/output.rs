@@ -738,6 +738,34 @@ mod tests {
     }
 
     #[test]
+    fn error_detail_under_a_failed_step_is_not_dimmed() {
+        let mut render = RemoteRender::new("installing hpds", true);
+        let lines: Vec<Shown> = [
+            "[1/2] git defaults ✗",
+            "        user.name is not set",
+            "        user.email is not set",
+            "[2/2] Quarto ✓",
+            "        not error detail",
+            "Updating hpds... failed",
+            "  curl: (22) The requested URL returned error: 404",
+        ]
+        .iter()
+        .flat_map(|line| render.line(line))
+        .collect();
+        let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert_eq!(texts[1], "        user.name is not set");
+        assert_eq!(texts[2], "        user.email is not set");
+        assert_eq!(
+            texts[4],
+            paint(PASSTHROUGH_STYLE, "        not error detail", true)
+        );
+        assert_eq!(
+            texts[6],
+            "  curl: (22) The requested URL returned error: 404"
+        );
+    }
+
+    #[test]
     fn colors_style_marks_tallies_and_passthrough() {
         let mut render = RemoteRender::new("installing hpds", true);
         let lines: Vec<Shown> = [
@@ -883,6 +911,63 @@ mod tests {
         assert_eq!(
             filter.feed(b"ERROR: (gcloud.compute.start-iap-tunnel) Error while connecting.\n"),
             ["ERROR: (gcloud.compute.start-iap-tunnel) Error while connecting."]
+        );
+    }
+
+    #[test]
+    fn indented_warnings_from_the_lab_script_survive_the_stderr_filter() {
+        let mut filter = StderrFilter::default();
+        assert_eq!(
+            filter.feed(
+                b"Last lines of output:\n  WARNING: apt does not have a stable CLI interface.\n\
+                  \x20 Warning: Permanently added the R repository key\n"
+            ),
+            [
+                "Last lines of output:",
+                "  WARNING: apt does not have a stable CLI interface.",
+                "  Warning: Permanently added the R repository key",
+            ]
+        );
+    }
+
+    const IAP_NOTICE: &str =
+        include_str!("../../tests/fixtures/tool-output/gcloud/compute-ssh-iap-notice.stderr");
+    const IAP_FAILED: &str =
+        include_str!("../../tests/fixtures/tool-output/gcloud/compute-ssh-iap-failed.stderr");
+
+    #[test]
+    fn the_iap_tunnel_notice_is_chatter() {
+        let mut filter = StderrFilter::default();
+        assert!(
+            filter.feed(IAP_NOTICE.as_bytes()).is_empty(),
+            "the notice must be dropped"
+        );
+        assert_eq!(filter.finish(), None);
+    }
+
+    #[test]
+    fn a_failed_iap_tunnel_keeps_its_error_without_the_notice() {
+        let mut filter = StderrFilter::default();
+        let kept = filter.feed(IAP_FAILED.as_bytes());
+        assert!(
+            kept.iter()
+                .any(|line| line.contains("Error while connecting [4033")),
+            "kept: {kept:?}"
+        );
+        assert!(
+            !kept
+                .iter()
+                .any(|line| line.contains("NumPy") || line.contains("increasing_the_tcp")),
+            "kept: {kept:?}"
+        );
+    }
+
+    #[test]
+    fn similar_lines_that_are_not_the_iap_notice_survive() {
+        let mut filter = StderrFilter::default();
+        assert_eq!(
+            filter.feed(b"please see the log\nTo increase the disk, resize it\n"),
+            ["please see the log", "To increase the disk, resize it"]
         );
     }
 

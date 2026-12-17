@@ -273,6 +273,14 @@ pub(crate) fn script_failure(
         .unwrap_err()
 }
 
+/// The error for a run of `script` on `nickname` whose remote output
+/// reported a failed step, which the output already showed; `rebooting`
+/// says whether the script is rebooting the instance.
+pub(crate) fn steps_failed(script: LabScript, nickname: &str, rebooting: bool) -> anyhow::Error {
+    let _ = (script, nickname, rebooting);
+    anyhow::anyhow!("not yet")
+}
+
 /// What gcloud says about a saved instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InstanceStatus {
@@ -720,6 +728,7 @@ mod tests {
                     "us-west1-b".into(),
                     "--project".into(),
                     "example-lab-analysis".into(),
+                    "--quiet".into(),
                     "--command".into(),
                     script_command(script),
                 ]
@@ -1120,6 +1129,56 @@ mod tests {
         let hint = power_failure_hint(Power::Resume, "alpha", Some(Action::Ssh));
         assert!(hint.contains("`hpds gcp ssh alpha`"), "hint was: {hint}");
         assert!(!hint.contains("hpds gcp resume"), "hint was: {hint}");
+    }
+
+    #[test]
+    fn power_failure_hints_do_not_point_at_a_message_above() {
+        for power in [Power::Start, Power::Stop, Power::Resume] {
+            for offered_by in [
+                None,
+                Some(Action::Start),
+                Some(Action::Ssh),
+                Some(Action::Update),
+            ] {
+                let hint = power_failure_hint(power, "alpha", offered_by);
+                assert!(!hint.contains("message above"), "hint was: {hint}");
+                assert!(hint.contains("gcloud reports"), "hint was: {hint}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_setup_with_failed_steps_that_reboots_says_to_wait_and_finish_with_update() {
+        let out = render_error(&steps_failed(LabScript::Setup, "gamma", true), false);
+        assert!(
+            out.contains("the setup of `gamma` did not finish"),
+            "out was: {out}"
+        );
+        assert!(out.contains("failed"), "out was: {out}");
+        assert!(out.contains("wait a minute or two"), "out was: {out}");
+        assert!(out.contains("~/hpds-setup.log"), "out was: {out}");
+        assert!(out.contains("hpds gcp ssh gamma"), "out was: {out}");
+        assert!(
+            out.contains("finish the setup with `hpds gcp update gamma`"),
+            "out was: {out}"
+        );
+    }
+
+    #[test]
+    fn failed_steps_without_a_reboot_point_at_the_log_and_update() {
+        let out = render_error(&steps_failed(LabScript::Setup, "gamma", false), false);
+        assert!(out.contains("did not finish"), "out was: {out}");
+        assert!(!out.contains("wait a minute"), "out was: {out}");
+        assert!(out.contains("hpds gcp update gamma"), "out was: {out}");
+        let out = render_error(&steps_failed(LabScript::Update, "alpha", false), false);
+        assert!(
+            out.contains("the update of `alpha` did not finish"),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains("rerun `hpds gcp update alpha`"),
+            "out was: {out}"
+        );
     }
 
     #[test]

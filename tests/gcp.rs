@@ -18,7 +18,8 @@
 //! with `GCLOUD_CREATE_EXIT`, printing gcloud's recorded create output when
 //! it succeeds and a warning and an error when it fails. The ssh probe (`compute ssh ... --command
 //! true`) fails with 255 and the recorded output of a refused connection
-//! for its first `GCLOUD_PROBE_FAILS` runs. Any other `compute ssh` prints
+//! for its first `GCLOUD_PROBE_FAILS` runs; once it succeeds, the shim
+//! deletes itself when `GCLOUD_VANISH_AFTER_PROBE` is set. Any other `compute ssh` prints
 //! `GCLOUD_SSH_OUTPUT` on stdout and `GCLOUD_SSH_STDERR` on stderr and
 //! exits with `GCLOUD_SSH_EXIT`, or is killed by SIGTERM when
 //! `GCLOUD_SSH_SIGNAL` is set.
@@ -97,6 +98,9 @@ case "$1 $2" in
         if [ "$probes" -le "${GCLOUD_PROBE_FAILS:-0}" ]; then
           cat "$GCLOUD_FIXTURES/compute-ssh-refused.stderr" >&2
           exit 255
+        fi
+        if [ -n "$GCLOUD_VANISH_AFTER_PROBE" ]; then
+          rm -f "$0"
         fi
         exit 0
         ;;
@@ -1258,7 +1262,7 @@ fn ssh_ended_by_a_signal_is_an_error_saying_so() {
 }
 
 const UPDATE_SSH: &str = "gcloud compute ssh alpha-workbench --zone us-west1-b --project example-lab-analysis \
-     --command bash -o pipefail -c 'curl -fsSL \
+     --quiet --command bash -o pipefail -c 'curl -fsSL \
      https://github.com/StanfordHPDS/gcp_setup_script/releases/latest/download/update.sh | bash'";
 
 #[test]
@@ -1540,7 +1544,7 @@ const GAMMA_PROBE: &str = "gcloud compute ssh gamma-box --zone us-east1-b --proj
      --quiet --ssh-flag=-oConnectTimeout=10 --command true";
 
 const GAMMA_SETUP: &str = "gcloud compute ssh gamma-box --zone us-east1-b --project example-lab-analysis \
-     --command bash -o pipefail -c 'curl -fsSL \
+     --quiet --command bash -o pipefail -c 'curl -fsSL \
      https://github.com/StanfordHPDS/gcp_setup_script/releases/latest/download/setup.sh | bash'";
 
 /// `hpds gcp setup` with every value given, creating `gamma-box` and saving
@@ -2312,8 +2316,20 @@ fn setup_re_renders_the_remote_steps_under_the_lab_setup_phase() {
         .env("GCLOUD_SSH_EXIT", "255")
         .output()
         .unwrap();
-    assert!(output.status.success());
-    let (stdout, _) = texts(&output);
+    assert!(!output.status.success(), "a failed step must fail the run");
+    let (stdout, stderr) = texts(&output);
+    assert!(!stdout.contains("✓ set up"), "stdout was:\n{stdout}");
+    assert!(!stdout.contains("next steps:"), "stdout was:\n{stdout}");
+    for expected in [
+        "error: the setup of `gamma` did not finish",
+        "wait a minute or two",
+        "finish the setup with `hpds gcp update gamma`",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "{expected:?}; stderr was:\n{stderr}"
+        );
+    }
     for expected in [
         "Downloading the lab setup helpers\n",
         "  ✓ Updating the package lists\n",
@@ -2426,8 +2442,12 @@ fn setup_with_quiet_hides_phases_and_successes_but_keeps_failures() {
         .env("GCLOUD_SSH_EXIT", "255")
         .output()
         .unwrap();
-    assert!(output.status.success());
+    assert!(!output.status.success());
     let (stdout, stderr) = texts(&output);
+    assert!(
+        stderr.contains("hpds gcp update gamma"),
+        "stderr was:\n{stderr}"
+    );
     for hidden in [
         "[1/4] create instance",
         "[2/4] wait for ssh",
@@ -2519,4 +2539,92 @@ fn update_with_quiet_hides_its_phase_line() {
         .stdout(predicate::str::contains("lab update").not())
         .stdout(predicate::str::contains("✓").not())
         .stdout(predicate::str::contains("  on the instance:"));
+}
+
+#[test]
+fn a_setup_with_a_failed_step_and_no_reboot_is_an_error() {
+    let env = setup();
+    let output = setup_gamma(&env)
+        .env(
+            "GCLOUD_SSH_OUTPUT",
+            "hpds setup --profile server: 1 step. No log file.\n[1/1] Quarto ✗\n0 of 1 step succeeded.",
+        )
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (stdout, stderr) = texts(&output);
+    assert!(
+        stdout.contains("[3/4] lab setup ✗\n"),
+        "stdout was:\n{stdout}"
+    );
+    assert!(!stdout.contains("✓ set up"), "stdout was:\n{stdout}");
+    assert!(
+        stderr.contains("error: the setup of `gamma` did not finish"),
+        "stderr was:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("hpds gcp update gamma"),
+        "stderr was:\n{stderr}"
+    );
+    assert_eq!(saved(&env, "gamma"), gamma_entry());
+}
+
+#[test]
+fn an_update_with_a_failed_step_is_an_error() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    let output = hpds(&env)
+        .env(
+            "GCLOUD_SSH_OUTPUT",
+            "Updating hpds... done\nhpds setup --profile server: 2 steps.\n[1/2] Quarto ✓\n[2/2] R (rig) ✗\n1 of 2 steps succeeded.",
+        )
+        .args(["gcp", "update", "alpha"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (stdout, stderr) = texts(&output);
+    assert!(
+        stdout.contains("[1/1] lab update ✗\n"),
+        "stdout was:\n{stdout}"
+    );
+    assert!(!stdout.contains("✓ updated"), "stdout was:\n{stdout}");
+    assert!(
+        stderr.contains("error: the update of `alpha` did not finish"),
+        "stderr was:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("rerun `hpds gcp update alpha`"),
+        "stderr was:\n{stderr}"
+    );
+}
+
+#[test]
+fn setup_runs_the_lab_script_without_letting_gcloud_prompt() {
+    let env = setup();
+    setup_gamma(&env).assert().success();
+    assert!(ran(&env, GAMMA_SETUP), "log was: {:?}", gcloud_log(&env));
+}
+
+#[test]
+fn a_lab_script_that_cannot_start_closes_its_phase_with_a_cross() {
+    let env = setup();
+    let output = setup_gamma(&env)
+        .env("GCLOUD_VANISH_AFTER_PROBE", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (stdout, stderr) = texts(&output);
+    assert!(
+        stdout.contains("[2/4] wait for ssh ✓\n"),
+        "stdout was:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("[3/4] lab setup ✗\n"),
+        "stdout was:\n{stdout}"
+    );
+    assert!(!stdout.contains("[4/4]"), "stdout was:\n{stdout}");
+    assert!(
+        stderr.contains("could not run `gcloud compute ssh"),
+        "stderr was:\n{stderr}"
+    );
 }

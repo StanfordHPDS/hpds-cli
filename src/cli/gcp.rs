@@ -689,6 +689,31 @@ impl Phases {
     }
 }
 
+/// The spinner beside a lab script's phase. It starts only once the
+/// remote output begins, so it never draws over a prompt ssh shows first,
+/// such as a passphrase prompt for the ssh key.
+struct LabSpinner {
+    label: String,
+    show: bool,
+    spinner: Option<ui::Spinner>,
+}
+
+impl LabSpinner {
+    /// A spinner for the phase labeled `label`, drawn only when `show`.
+    fn new(label: String, show: bool) -> Self {
+        LabSpinner {
+            label,
+            show,
+            spinner: None,
+        }
+    }
+
+    /// Show `progress` beside the label, starting the spinner if needed.
+    fn update(&mut self, progress: &str) {
+        let _ = (progress, &self.label, self.show, &self.spinner);
+    }
+}
+
 /// Show one re-rendered line of the remote output: an essential line
 /// always, any other line unless `--quiet`.
 fn show_remote(shown: Shown) {
@@ -1450,6 +1475,61 @@ mod tests {
             )
         );
         assert!(!hint.contains("retry"), "hint was: {hint}");
+    }
+
+    #[test]
+    fn the_lab_spinner_waits_for_the_remote_output() {
+        let mut spinner = LabSpinner::new("[3/4] lab setup".into(), true);
+        assert_eq!(ui::active_spinner_message(), None);
+        spinner.update("installing hpds");
+        assert_eq!(
+            ui::active_spinner_message().as_deref(),
+            Some("[3/4] lab setup: installing hpds")
+        );
+        spinner.update("1 of 4 steps done");
+        assert_eq!(
+            ui::active_spinner_message().as_deref(),
+            Some("[3/4] lab setup: 1 of 4 steps done")
+        );
+        drop(spinner);
+        assert_eq!(ui::active_spinner_message(), None);
+    }
+
+    #[test]
+    fn a_hidden_lab_spinner_never_starts() {
+        let mut spinner = LabSpinner::new("[1/1] lab update".into(), false);
+        spinner.update("updating hpds");
+        assert_eq!(ui::active_spinner_message(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_captured_power_change_that_fails_quotes_gcloud() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gcloud");
+        crate::tools::test_support::write_executable_shim(
+            &path,
+            "#!/bin/sh\necho 'Starting instance(s) alpha-workbench...' >&2\n\
+             echo 'ERROR: (gcloud.compute.instances.start) Could not fetch resource:' >&2\n\
+             echo ' - The zone does not have enough resources available.' >&2\nexit 1\n",
+        );
+        let runner = SystemRunner;
+        let gcloud = Gcloud::new(path.to_string_lossy().into_owned(), &runner);
+        let entry = SavedInstance {
+            project: "example-lab-analysis".into(),
+            zone: "us-west1-b".into(),
+            instance: "alpha-workbench".into(),
+        };
+        let err = change_power_captured(&gcloud, Power::Start, "alpha", &entry, Action::Update)
+            .unwrap_err();
+        let out = ui::render_error(&err, false);
+        assert_eq!(
+            out,
+            "error: could not start `alpha`: `gcloud compute instances start` exited with status 1\n\
+             caused by: Could not fetch resource:\n\
+             - The zone does not have enough resources available.\n\
+             hint: fix what gcloud reports, then retry with `hpds gcp start alpha`"
+        );
     }
 
     #[test]
