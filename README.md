@@ -351,7 +351,7 @@ $ hpds gcp list --format json
 Before checking any status, `hpds gcp list` checks the gcloud login like the other commands, so an expired login is one error rather than a table of unavailable rows.
 `UNAVAILABLE` means gcloud could not say, for example because the request came from outside the Stanford network; the table still lists every saved entry, and the reason follows it with what to do next, said once when every unavailable instance failed for the same reason.
 
-`hpds gcp start` and `hpds gcp stop` start and stop a saved instance, showing gcloud's own progress.
+`hpds gcp start` and `hpds gcp stop` start and stop a saved instance, with a spinner while gcloud works; when gcloud fails, hpds quotes its complaint and says what to do.
 `hpds gcp start` also resumes a suspended instance, and leaves one that is already running as it is.
 `hpds gcp stop --all` stops every saved instance, carries on past any that fail, and exits non-zero if one did:
 

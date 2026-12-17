@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::install::{CommandOutput, shell_word};
 use crate::ui::{HintExt, paint};
 
-use super::gcloud::{complaint_lines, quoted, quoted_failure};
+use super::gcloud::{Complaint, complaint_lines, quoted_as, quoted_failure};
 use super::registry::SavedInstance;
 use super::remote::{LabScript, SETUP_LOG, script_failure};
 
@@ -710,7 +710,8 @@ pub(crate) fn ssh_timeout_error(
     let detail = last
         .map(|output| ssh_complaint(&output.stderr))
         .unwrap_or_default();
-    let err = quoted(headline, &detail);
+    let complaint = last.and_then(|output| Complaint::of(&[&output.stderr]));
+    let err = quoted_as(headline, &detail, complaint);
     Err::<(), _>(err)
         .hint(format!(
             "give it a minute, then run the lab setup with `hpds gcp update {nick}`, or connect \

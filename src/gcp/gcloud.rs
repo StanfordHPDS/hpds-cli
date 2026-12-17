@@ -145,7 +145,8 @@ fn first_complaint(stderr: &str) -> Option<String> {
 /// Up to `max` non-empty, trimmed lines of gcloud's stderr, starting at its
 /// first `ERROR:` line (or, without one, its first non-empty line). The
 /// first line loses the `ERROR: (gcloud.command)` prefix, and every line
-/// the identifier of a VPC Service Controls refusal.
+/// the identifier of a VPC Service Controls refusal; a line left empty
+/// does not count toward `max`.
 pub(crate) fn complaint_lines(stderr: &str, max: usize) -> Vec<String> {
     let lines: Vec<&str> = stderr
         .lines()
@@ -157,7 +158,10 @@ pub(crate) fn complaint_lines(stderr: &str, max: usize) -> Vec<String> {
         .position(|line| line.starts_with("ERROR:"))
         .unwrap_or(0);
     let mut out: Vec<String> = Vec::new();
-    for (index, line) in lines.iter().skip(start).take(max).enumerate() {
+    for (index, line) in lines.iter().skip(start).enumerate() {
+        if out.len() >= max {
+            break;
+        }
         let line = if index == 0 {
             let line = line.strip_prefix("ERROR:").map_or(*line, str::trim_start);
             line.strip_prefix("(gcloud")
@@ -168,7 +172,7 @@ pub(crate) fn complaint_lines(stderr: &str, max: usize) -> Vec<String> {
         };
         let line = without_vpc_sc_identifier(line);
         if !line.is_empty() {
-            out.push(line.to_string());
+            out.push(line);
         }
     }
     out
@@ -179,11 +183,25 @@ pub(crate) fn complaint_lines(stderr: &str, max: usize) -> Vec<String> {
 const VPC_SC_IDENTIFIER: &str = "vpcservicecontrolsuniqueidentifier";
 
 /// `line` without the identifier gcloud appends to a VPC Service Controls
-/// refusal, which says nothing to a reader.
-fn without_vpc_sc_identifier(line: &str) -> &str {
-    match line.to_lowercase().find(VPC_SC_IDENTIFIER) {
-        Some(at) => line.get(..at).unwrap_or(line).trim_end(),
-        None => line,
+/// refusal, which says nothing to a reader: the label, its token, and the
+/// space around them go, and whatever follows stays.
+fn without_vpc_sc_identifier(line: &str) -> String {
+    // ASCII lowercasing keeps every byte offset of `line`.
+    let Some(at) = line.to_ascii_lowercase().find(VPC_SC_IDENTIFIER) else {
+        return line.to_string();
+    };
+    let before = line.get(..at).unwrap_or_default().trim_end();
+    let after = line.get(at + VPC_SC_IDENTIFIER.len()..).unwrap_or_default();
+    let token = after.strip_prefix(':').unwrap_or(after).trim_start();
+    let rest = token
+        .find(char::is_whitespace)
+        .and_then(|end| token.get(end..))
+        .unwrap_or_default()
+        .trim_start();
+    match (before.is_empty(), rest.is_empty()) {
+        (true, _) => rest.to_string(),
+        (false, true) => before.to_string(),
+        (false, false) => format!("{before} {rest}"),
     }
 }
 
@@ -201,7 +219,7 @@ impl Complaint {
         lines
             .iter()
             .any(|line| {
-                let line = line.as_ref().to_lowercase();
+                let line = line.as_ref().to_ascii_lowercase();
                 line.contains("prohibited by organization's policy")
                     || line.contains(VPC_SC_IDENTIFIER)
             })
@@ -506,15 +524,23 @@ fn forward(
 /// first lines of gcloud's complaint on `stderr` (see [`complaint_lines`]),
 /// when it made one.
 pub(crate) fn quoted_failure(headline: String, stderr: &str) -> anyhow::Error {
-    quoted(headline, &complaint_lines(stderr, 3))
+    quoted_as(
+        headline,
+        &complaint_lines(stderr, 3),
+        Complaint::of(&[stderr]),
+    )
 }
 
 /// The error for a gcloud command that failed: `headline`, caused by
-/// gcloud's complaint `detail`, when it made one. A complaint hpds
-/// recognizes (see [`Complaint`]) adds what it means as the last cause,
-/// with a hint that wins over any the caller attaches.
-pub(crate) fn quoted(headline: String, detail: &[String]) -> anyhow::Error {
-    let meaning = Complaint::of(detail).map(|complaint| {
+/// gcloud's complaint `detail`, when it made one. A `complaint` hpds
+/// recognized, classified from gcloud's whole output, adds what it means as
+/// the last cause, with a hint that wins over any the caller attaches.
+pub(crate) fn quoted_as(
+    headline: String,
+    detail: &[String],
+    complaint: Option<Complaint>,
+) -> anyhow::Error {
+    let meaning = complaint.map(|complaint| {
         Err::<(), _>(anyhow::anyhow!(complaint.meaning()))
             .hint(complaint.hint())
             .unwrap_err()

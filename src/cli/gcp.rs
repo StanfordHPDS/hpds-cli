@@ -84,14 +84,16 @@ pub enum GcpCommand {
     ///
     /// Runs `gcloud compute instances start` for a saved nickname, or
     /// `gcloud compute instances resume` when the instance is suspended,
-    /// showing gcloud's own progress. An instance that is already running
+    /// with a spinner while gcloud works; a failure quotes gcloud and says
+    /// what to do. An instance that is already running
     /// is left as it is. Without a nickname, pick one of the saved
     /// instances.
     Start(StartArgs),
     /// Stop a saved GCP VM instance
     ///
-    /// Runs `gcloud compute instances stop` for a saved nickname, showing
-    /// gcloud's own progress. Without a nickname, pick one of the saved
+    /// Runs `gcloud compute instances stop` for a saved nickname, with a
+    /// spinner while gcloud works; a failure quotes gcloud and says what to
+    /// do. Without a nickname, pick one of the saved
     /// instances. --all stops every saved instance, carries on past
     /// failures, and exits non-zero if any could not be stopped.
     Stop(StopArgs),
@@ -254,10 +256,11 @@ const MAX_CONCURRENT_DESCRIBES: usize = 8;
 
 /// `hpds gcp list`: every saved instance with the status gcloud reports.
 ///
-/// It runs no preflight: the saved entries are worth showing even when
-/// gcloud is missing or logged out, so each instance gcloud cannot describe
-/// is shown as UNAVAILABLE, and a note after the table quotes gcloud and
-/// says what to do (log in, install gcloud, or check the project).
+/// The gcloud preflight runs first, so a missing gcloud or a broken login
+/// is one error (or, interactively, an offer to log in) rather than a
+/// table of unavailable rows. Each instance gcloud still cannot describe
+/// is shown as UNAVAILABLE, and a note after the table says why and what
+/// to do.
 fn list(args: ListArgs) -> anyhow::Result<()> {
     let path = Registry::path()?;
     let saved = Registry::load(&path)?;
@@ -375,30 +378,53 @@ fn stop(args: StopArgs) -> anyhow::Result<()> {
     let runner = SystemRunner;
     let gcloud = Gcloud::from_env(&runner);
     preflight(&gcloud)?;
-    let mut failed = Vec::new();
+    let mut failed: Vec<(&str, anyhow::Error)> = Vec::new();
     for (nickname, entry) in saved.iter() {
-        ui::println(&format!("stopping `{nickname}` ({entry})"));
         if let Err(err) = change_power(&gcloud, Power::Stop, nickname, entry, None) {
-            ui::warn(&format!("{err:#}"));
-            failed.push(nickname);
+            failed.push((nickname, err));
         }
     }
     if failed.is_empty() {
         return Ok(());
     }
+    // Each failure is shown without its hint; the hints come once, below.
+    for (_, err) in &failed {
+        ui::warn(&without_hint(err));
+    }
+    let hints: Vec<Option<String>> = failed.iter().map(|(_, err)| ui::hint_of(err)).collect();
+    let shared = hints
+        .first()
+        .cloned()
+        .flatten()
+        .filter(|first| hints.iter().all(|hint| hint.as_ref() == Some(first)));
     let total = saved.nicknames().len();
-    let names: Vec<String> = failed.iter().map(|name| format!("`{name}`")).collect();
+    let names: Vec<String> = failed.iter().map(|(name, _)| format!("`{name}`")).collect();
     Err(anyhow::anyhow!(
         "could not stop {} of {total} saved instances: {}",
         failed.len(),
         names.join(", ")
     ))
-    .hint("see gcloud's messages above, then retry one with `hpds gcp stop <NICK>`")
+    .hint(shared.unwrap_or_else(|| {
+        "see the messages above, then retry one with `hpds gcp stop <NICK>`".to_string()
+    }))
 }
 
-/// Run `gcloud compute instances start|stop|resume` for `entry` attached
-/// to the terminal, so gcloud shows its own progress, and report the
-/// outcome. `offered_by` is the command that offered the change, if any.
+/// `err` as [`ui::render_error`] shows it, without the `error:` label and
+/// the hint, for a warning about one of several failures.
+fn without_hint(err: &anyhow::Error) -> String {
+    let rendered = ui::render_error(err, false);
+    let lines: Vec<&str> = rendered
+        .lines()
+        .filter(|line| !line.starts_with("hint:"))
+        .collect();
+    let text = lines.join("\n");
+    text.strip_prefix("error: ").unwrap_or(&text).to_string()
+}
+
+/// Run `gcloud compute instances start|stop|resume` for `entry` under a
+/// spinner and report the outcome; a failure quotes gcloud's complaint (see
+/// [`change_power_captured`]). `offered_by` is the command that offered the
+/// change, if any.
 fn change_power(
     gcloud: &Gcloud<'_>,
     power: Power,
@@ -406,19 +432,17 @@ fn change_power(
     entry: &SavedInstance,
     offered_by: Option<Action>,
 ) -> anyhow::Result<()> {
-    let args = remote::power_args(power, entry);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let status = gcloud.run_interactive(&args)?;
-    if status.success() {
-        ui::success(&format!("{} `{nickname}` ({entry})", power.past()));
-        return Ok(());
-    }
-    let verb = power.verb();
-    Err(anyhow::anyhow!(
-        "could not {verb} `{nickname}`: `gcloud compute instances {verb}` {}",
-        exit_how(&status)
-    ))
-    .hint(remote::power_failure_hint(power, nickname, offered_by))
+    let spinner = (!ui::is_quiet()).then(|| {
+        ui::spinner(format!(
+            "{} `{nickname}` ({entry}); gcloud can take a minute",
+            power.gerund()
+        ))
+    });
+    let changed = change_power_captured(gcloud, power, nickname, entry, offered_by);
+    drop(spinner);
+    changed?;
+    ui::success(&format!("{} `{nickname}` ({entry})", power.past()));
+    Ok(())
 }
 
 /// `exited with status N`, or `was interrupted` for a process ended by a
@@ -500,8 +524,8 @@ fn prepare(
 }
 
 /// Check that `entry` is running before `action` works on it, and bring it
-/// up with gcloud's own progress on the terminal when it needs to be (see
-/// [`prepare`]).
+/// up under a spinner when it needs to be (see [`prepare`] and
+/// [`change_power`]).
 fn bring_up(
     gcloud: &Gcloud<'_>,
     action: Action,
@@ -518,16 +542,16 @@ fn bring_up(
     }
 }
 
-/// Run `gcloud compute instances start|resume` for `entry` with its output
-/// captured, for a phase whose spinner would otherwise fight gcloud's
-/// progress; a failure quotes gcloud's complaint. `offered_by` is the
-/// command that offered the change.
+/// Run `gcloud compute instances start|stop|resume` for `entry` with its
+/// output captured, so a spinner never fights gcloud's progress; a failure
+/// quotes gcloud's complaint (see [`gcloud::quoted_failure`]). `offered_by`
+/// is the command that offered the change, if any.
 fn change_power_captured(
     gcloud: &Gcloud<'_>,
     power: Power,
     nickname: &str,
     entry: &SavedInstance,
-    offered_by: Action,
+    offered_by: Option<Action>,
 ) -> anyhow::Result<()> {
     let args = remote::power_args(power, entry);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -540,11 +564,8 @@ fn change_power_captured(
         "could not {verb} `{nickname}`: `gcloud compute instances {verb}` {}",
         exit_how(&status)
     );
-    Err(gcloud::quoted_failure(headline, &output.stderr)).hint(remote::power_failure_hint(
-        power,
-        nickname,
-        Some(offered_by),
-    ))
+    Err(gcloud::quoted_failure(headline, &output.stderr))
+        .hint(remote::power_failure_hint(power, nickname, offered_by))
 }
 
 /// `hpds gcp ssh`: connect to a saved instance, starting it first when it
@@ -616,7 +637,8 @@ fn update(args: UpdateArgs) -> anyhow::Result<()> {
     if let Some(power) = power {
         let title = format!("{} instance", power.verb());
         let spinner = phases.spinner(number, &title);
-        let started = change_power_captured(&gcloud, power, &nickname, &entry, Action::Update);
+        let started =
+            change_power_captured(&gcloud, power, &nickname, &entry, Some(Action::Update));
         drop(spinner);
         phases.done(number, &title, started.is_ok());
         started?;
@@ -1508,7 +1530,9 @@ fn wait_for_ssh(
             phases.done(2, WAIT_FOR_SSH, true);
             return Ok(verdict::parse_boot_id(&output.stdout));
         }
-        if !wait.keep_trying(attempts, started.elapsed()) {
+        // A refusal is not something waiting fixes.
+        let refused = gcloud::Complaint::of(&[&output.stderr]).is_some();
+        if refused || !wait.keep_trying(attempts, started.elapsed()) {
             break output;
         }
         if let Some(spinner) = &spinner {
@@ -1853,8 +1877,9 @@ mod tests {
             zone: "us-west1-b".into(),
             instance: "alpha-workbench".into(),
         };
-        let err = change_power_captured(&gcloud, Power::Start, "alpha", &entry, Action::Update)
-            .unwrap_err();
+        let err =
+            change_power_captured(&gcloud, Power::Start, "alpha", &entry, Some(Action::Update))
+                .unwrap_err();
         let out = ui::render_error(&err, false);
         assert_eq!(
             out,

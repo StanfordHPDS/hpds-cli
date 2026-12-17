@@ -48,6 +48,15 @@ impl Power {
         }
     }
 
+    /// The gerund, for spinners: `starting`, `stopping`, `resuming`.
+    pub(crate) fn gerund(self) -> &'static str {
+        match self {
+            Power::Start => "starting",
+            Power::Stop => "stopping",
+            Power::Resume => "resuming",
+        }
+    }
+
     /// The past tense, for success lines: `started`, `stopped`, `resumed`.
     pub(crate) fn past(self) -> &'static str {
         match self {
@@ -223,7 +232,7 @@ pub(crate) fn probe_failure(nickname: &str, brought_up: bool, stderr: &str) -> a
     let nick = shell_word(nickname);
     let headline =
         format!("could not connect to `{nickname}` over ssh, so the update did not start");
-    let err = gcloud::quoted(headline, &ssh_complaint(stderr));
+    let err = gcloud::quoted_as(headline, &ssh_complaint(stderr), Complaint::of(&[stderr]));
     let hint = ssh_retry_hint(255, brought_up, Action::Update, nickname).unwrap_or_else(|| {
         format!(
             "check the connection with `hpds gcp ssh {nick}`, then rerun `hpds gcp update {nick}`"
@@ -372,6 +381,9 @@ pub(crate) enum UnavailableCause {
     /// A gcloud executable was found but could not be started (for
     /// example, it is not executable).
     GcloudUnusable,
+    /// gcloud ran and its complaint is one hpds recognizes; the detail is
+    /// the complaint.
+    Recognized(Complaint),
 }
 
 impl Unavailable {
@@ -417,11 +429,11 @@ impl Unavailable {
     }
 
     /// The complaint gcloud made, when hpds recognizes it.
-    fn complaint(&self) -> Option<Complaint> {
-        if self.cause == UnavailableCause::Reported {
-            Complaint::of(&self.detail)
-        } else {
-            None
+    pub(crate) fn complaint(&self) -> Option<Complaint> {
+        match self.cause {
+            UnavailableCause::Recognized(complaint) => Some(complaint),
+            UnavailableCause::Reported => Complaint::of(&self.detail),
+            UnavailableCause::GcloudMissing | UnavailableCause::GcloudUnusable => None,
         }
     }
 
@@ -499,7 +511,11 @@ pub(crate) fn classify_describe(output: &CommandOutput) -> InstanceStatus {
     if detail.is_empty() {
         detail.push("gcloud failed without saying why".to_string());
     }
-    InstanceStatus::Unavailable(Unavailable::reported(detail))
+    let mut unavailable = Unavailable::reported(detail);
+    if let Some(complaint) = Complaint::of(&[&output.stderr]) {
+        unavailable.cause = UnavailableCause::Recognized(complaint);
+    }
+    InstanceStatus::Unavailable(unavailable)
 }
 
 /// What an [`Action`] does after checking the instance's status.
@@ -598,9 +614,10 @@ pub(crate) fn ready_step(
         .hint(format!(
             "forget it with `hpds gcp remove {nick}`, then save the right instance with `hpds gcp add`"
         )),
-        InstanceStatus::Unavailable(unavailable) => Err(gcloud::quoted(
+        InstanceStatus::Unavailable(unavailable) => Err(gcloud::quoted_as(
             format!("could not get the status of `{nickname}` ({entry})"),
             &unavailable.detail,
+            unavailable.complaint(),
         ))
         .hint(unavailable.hint(&entry.project)),
     }

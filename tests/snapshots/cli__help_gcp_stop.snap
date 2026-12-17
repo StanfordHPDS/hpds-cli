@@ -4,7 +4,7 @@ expression: "help_output(& [\"gcp\", \"stop\", \"--help\"])"
 ---
 Stop a saved GCP VM instance
 
-Runs `gcloud compute instances stop` for a saved nickname, showing gcloud's own progress. Without a nickname, pick one of the saved instances. --all stops every saved instance, carries on past failures, and exits non-zero if any could not be stopped.
+Runs `gcloud compute instances stop` for a saved nickname, with a spinner while gcloud works; a failure quotes gcloud and says what to do. Without a nickname, pick one of the saved instances. --all stops every saved instance, carries on past failures, and exits non-zero if any could not be stopped.
 
 Usage: hpds gcp stop [OPTIONS] [NICK]
 
