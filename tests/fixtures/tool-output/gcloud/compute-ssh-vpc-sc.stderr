@@ -1,0 +1,3 @@
+Updating project ssh metadata...done.
+ERROR: (gcloud.compute.ssh) Could not fetch resource:
+ - Request is prohibited by organization's policy. vpcServiceControlsUniqueIdentifier: Ex4mpleSynthet1cIdent1fierZxCvBnMaSdFgHjKlQwErTyUiOp9876543210ZyXwVuTsRqPoNmLkJiHg

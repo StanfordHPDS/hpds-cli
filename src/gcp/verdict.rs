@@ -94,6 +94,10 @@ pub(crate) enum Verdict {
     Failed(Vec<String>),
     /// Nothing says how the steps ended.
     Unconfirmed,
+    /// The output never showed the run starting, so the log's last
+    /// section may belong to an earlier run, and nothing else says how
+    /// the steps ended.
+    Unattributed,
 }
 
 /// The verdict of a run whose output showed a failure when
@@ -162,7 +166,7 @@ pub(crate) fn verdict_error(
                 format!("{check_log}, then {next}"),
             )
         }
-        Verdict::Unconfirmed => (
+        Verdict::Unconfirmed | Verdict::Unattributed => (
             format!(
                 "could not confirm that the {noun} of `{nickname}` finished: neither its output \
                  nor its log on the instance shows how its steps ended"
@@ -481,6 +485,28 @@ mod tests {
         );
         assert!(
             !out.contains("if the setup did not finish"),
+            "out was: {out}"
+        );
+    }
+
+    #[test]
+    fn an_unattributed_run_says_why_the_log_was_not_used() {
+        let out = render_error(
+            &verdict_error(LabScript::Update, "alpha", &Verdict::Unattributed).unwrap(),
+            false,
+        );
+        assert!(
+            out.contains("could not confirm that the update of `alpha` finished"),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains("its output never showed the update starting"),
+            "out was: {out}"
+        );
+        assert!(out.contains("which run"), "out was: {out}");
+        assert!(!out.contains("neither its output"), "out was: {out}");
+        assert!(
+            out.contains("rerun `hpds gcp update alpha`"),
             "out was: {out}"
         );
     }

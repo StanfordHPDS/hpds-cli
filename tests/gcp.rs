@@ -5,13 +5,14 @@
 //! as a second line of defense. The shim logs its argv to
 //! `$GCLOUD_SHIM_LOG` and answers from the synthetic fixtures under
 //! `tests/fixtures/tool-output/gcloud/`, driven by env vars
-//! (`GCLOUD_ACCOUNT`, `GCLOUD_TOKEN_EXIT`, `GCLOUD_PROJECTS`,
+//! (`GCLOUD_ACCOUNT`, `GCLOUD_TOKEN_EXIT` with the stderr fixture named by
+//! `GCLOUD_TOKEN_STDERR`, `GCLOUD_PROJECTS`,
 //! `GCLOUD_INSTANCES`, `GCLOUD_INSTANCES_EXIT`, and `GCLOUD_SIDE_ENTRY`,
 //! which the instance listing appends to the registry to stand in for a
 //! concurrent `hpds gcp add`). `instances describe` answers RUNNING unless
 //! `GCLOUD_STATUSES` holds an `instance=STATUS` line for the instance, where
-//! the status `NOT_FOUND` or `AUTH` makes it fail with the matching
-//! fixture. `instances start|stop|resume` fails for the instance named by
+//! the status `NOT_FOUND`, `AUTH`, or `VPC` makes it fail with the
+//! matching fixture. `instances start|stop|resume` fails for the instance named by
 //! `GCLOUD_POWER_FAIL`. `instances create` copies the registry as it stands
 //! to `$GCLOUD_SHIM_LOG.at-create`, then appends `GCLOUD_SIDE_ENTRY` to it
 //! (standing in for an `hpds gcp add` while the create ran), and exits
@@ -57,6 +58,10 @@ case "$1 $2 $3" in
         ;;
       AUTH)
         cat "$GCLOUD_FIXTURES/instances-describe-auth.stderr" >&2
+        exit 1
+        ;;
+      VPC)
+        cat "$GCLOUD_FIXTURES/instances-describe-vpc-sc.stderr" >&2
         exit 1
         ;;
       "")
@@ -149,7 +154,7 @@ case "$1 $2" in
       fi
       exit 0
     fi
-    cat "$GCLOUD_FIXTURES/auth-print-access-token-no-credentials.stderr" >&2
+    cat "$GCLOUD_FIXTURES/${GCLOUD_TOKEN_STDERR:-auth-print-access-token-no-credentials.stderr}" >&2
     exit "$GCLOUD_TOKEN_EXIT"
     ;;
   "projects list")
@@ -886,13 +891,95 @@ fn list_shows_each_saved_instance_with_its_status() {
         "gcloud compute instances describe alpha-workbench --zone us-west1-b \
          --project example-lab-analysis --format=value(status)"
     ));
-    // Listing works without a working login, so it skips the preflight.
+    assert!(
+        position(&env, "gcloud auth print-access-token --format=none")
+            < position(
+                &env,
+                "gcloud compute instances describe alpha-workbench --zone us-west1-b \
+                 --project example-lab-analysis --format=value(status)"
+            ),
+        "the login is checked first; log was: {:?}",
+        gcloud_log(&env)
+    );
+}
+
+/// What gcloud says when its login needs a reauthentication it cannot ask
+/// for outside a terminal.
+const REAUTH: &str = "auth-print-access-token-expired.stderr";
+
+#[test]
+fn list_checks_the_login_before_any_status() {
+    let env = setup();
+    write_registry(&env, FOUR_ENTRIES);
+    for format in ["text", "json"] {
+        let output = hpds(&env)
+            .env("GCLOUD_TOKEN_EXIT", "1")
+            .env("GCLOUD_TOKEN_STDERR", REAUTH)
+            .args(["gcp", "list", "--format", format])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{format}");
+        let (stdout, stderr) = texts(&output);
+        assert!(stdout.is_empty(), "{format}; stdout was:\n{stdout}");
+        assert!(
+            stderr.contains(
+                "error: gcloud's login for alice-example@example.org does not work: \
+                 There was a problem refreshing your current auth tokens: Reauthentication failed. \
+                 cannot prompt during non-interactive execution."
+            ),
+            "{format}; stderr was:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("hint: run `gcloud auth login`"),
+            "{format}; stderr was:\n{stderr}"
+        );
+        assert_eq!(
+            stderr.matches("error:").count(),
+            1,
+            "{format}; stderr was:\n{stderr}"
+        );
+    }
     assert!(
         !gcloud_log(&env)
             .iter()
-            .any(|line| line.starts_with("gcloud auth print-access-token")),
+            .any(|line| line.starts_with("gcloud compute instances describe")),
         "log was: {:?}",
         gcloud_log(&env)
+    );
+}
+
+#[test]
+fn list_explains_a_refusal_from_outside_the_stanford_network_once() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    let output = hpds(&env)
+        .env("GCLOUD_STATUSES", "alpha-workbench=VPC\nbeta-gpu-box=VPC")
+        .args(["gcp", "list"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "output was: {output:?}");
+    let (stdout, stderr) = texts(&output);
+    for name in ["alpha", "beta"] {
+        assert!(
+            line_with(&stdout, name).contains("UNAVAILABLE"),
+            "stdout was:\n{stdout}"
+        );
+    }
+    assert!(
+        stderr.contains(
+            "could not get the status of 2 saved instances, shown as UNAVAILABLE: \
+             the Nero projects accept requests only from the Stanford network"
+        ),
+        "stderr was:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("hint: connect to the Stanford Full Traffic VPN (or run hpds from a Nero VM), then retry"),
+        "stderr was:\n{stderr}"
+    );
+    assert!(!stderr.contains("gcloud said for"), "stderr was:\n{stderr}");
+    assert!(
+        !stderr.contains("vpcServiceControlsUniqueIdentifier"),
+        "stderr was:\n{stderr}"
     );
 }
 
@@ -1191,50 +1278,32 @@ fn add_with_a_dangling_registry_link_fails_before_calling_gcloud() {
 }
 
 #[test]
-fn list_without_gcloud_shows_every_row_unavailable_with_the_install_hint() {
+fn list_without_gcloud_fails_once_with_the_install_hint() {
     let env = setup();
     write_registry(&env, TWO_ENTRIES);
     let missing = env.config_dir.join("no-such-dir").join("gcloud");
-    let output = hpds(&env)
-        .env("HPDS_GCLOUD", &missing)
-        .args(["gcp", "list"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "output was: {output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
-    for name in ["alpha", "beta"] {
+    for format in ["text", "json"] {
+        let output = hpds(&env)
+            .env("HPDS_GCLOUD", &missing)
+            .args(["gcp", "list", "--format", format])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{format}");
+        let (stdout, stderr) = texts(&output);
+        assert!(stdout.is_empty(), "{format}; stdout was:\n{stdout}");
         assert!(
-            line_with(&stdout, name).contains("UNAVAILABLE"),
-            "stdout was: {stdout}"
+            stderr.contains("the Google Cloud CLI (`gcloud`) is not installed"),
+            "{format}; stderr was:\n{stderr}"
         );
-    }
-    assert!(stderr.contains("2 saved instances"), "stderr was: {stderr}");
-    assert!(
-        stderr.contains(
-            "hint: install the Google Cloud CLI from https://cloud.google.com/sdk/docs/install"
-        ),
-        "stderr was: {stderr}"
-    );
-
-    let output = hpds(&env)
-        .env("HPDS_GCLOUD", &missing)
-        .args(["gcp", "list", "--format", "json"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "output was: {output:?}");
-    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let rows = json["instances"].as_array().unwrap();
-    assert_eq!(rows.len(), 2);
-    for row in rows {
-        assert_eq!(row["status"], "UNAVAILABLE");
-        let error = row["error"].as_str().unwrap();
-        assert!(error.contains("could not run"), "error was: {error}");
+        assert!(
+            stderr.contains("hint: install it from https://cloud.google.com/sdk/docs/install"),
+            "{format}; stderr was:\n{stderr}"
+        );
     }
 }
 
 #[test]
-fn list_with_a_gcloud_that_cannot_run_hints_at_the_executable() {
+fn list_with_a_gcloud_that_cannot_run_fails_before_the_table() {
     let env = setup();
     write_registry(&env, TWO_ENTRIES);
     fs::create_dir_all(&env.config_dir).unwrap();
@@ -1245,15 +1314,13 @@ fn list_with_a_gcloud_that_cannot_run_hints_at_the_executable() {
         .args(["gcp", "list"])
         .output()
         .unwrap();
-    assert!(output.status.success(), "output was: {output:?}");
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!output.status.success(), "output was: {output:?}");
+    let (stdout, stderr) = texts(&output);
+    assert!(stdout.is_empty(), "stdout was:\n{stdout}");
     assert!(
-        line_with(&stdout, "alpha").contains("UNAVAILABLE"),
-        "stdout was: {stdout}"
+        stderr.contains("installed correctly"),
+        "stderr was:\n{stderr}"
     );
-    assert!(stderr.contains("gcloud --version"), "stderr was: {stderr}");
-    assert!(!stderr.contains("project and zone"), "stderr was: {stderr}");
 }
 
 #[test]
@@ -1490,6 +1557,35 @@ fn start_of_an_instance_that_no_longer_exists_points_at_remove() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("hpds gcp remove alpha"));
+    assert!(!ran_power_change(&env), "log was: {:?}", gcloud_log(&env));
+}
+
+#[test]
+fn start_explains_a_refusal_from_outside_the_stanford_network() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    let output = hpds(&env)
+        .env("GCLOUD_STATUSES", "alpha-workbench=VPC")
+        .args(["gcp", "start", "alpha"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (_, stderr) = texts(&output);
+    for expected in [
+        "could not get the status of `alpha`",
+        "- Request is prohibited by organization's policy.",
+        "caused by: the Nero projects accept requests only from the Stanford network",
+        "hint: connect to the Stanford Full Traffic VPN (or run hpds from a Nero VM), then retry",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "{expected}; stderr was:\n{stderr}"
+        );
+    }
+    assert!(
+        !stderr.contains("vpcServiceControlsUniqueIdentifier"),
+        "stderr was:\n{stderr}"
+    );
     assert!(!ran_power_change(&env), "log was: {:?}", gcloud_log(&env));
 }
 
@@ -2923,12 +3019,20 @@ fn update_probes_the_instance_before_running_the_script() {
     hpds(&env)
         .args(["gcp", "update", "alpha"])
         .assert()
-        .success();
+        .success()
+        .stdout(predicate::str::contains(
+            "[1/1] lab update: connecting to `alpha` over ssh\n",
+        ));
     assert!(
         position(&env, UPDATE_PROBE) < position(&env, UPDATE_SSH),
         "log was: {:?}",
         gcloud_log(&env)
     );
+    hpds(&env)
+        .args(["gcp", "update", "alpha", "--quiet"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("connecting to").not());
 }
 
 #[test]
@@ -3084,4 +3188,101 @@ fn an_update_that_reboots_waits_for_the_instance_and_reads_the_log() {
         stdout.contains("✓ updated `alpha`"),
         "stdout was:\n{stdout}"
     );
+}
+
+#[test]
+fn setup_cut_by_a_reboot_with_an_unreadable_boot_id_is_unconfirmed() {
+    let env = setup();
+    let output = setup_gamma(&env)
+        .env("GCLOUD_SSH_OUTPUT", CUT_BY_REBOOT)
+        .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", "garbage")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (stdout, stderr) = texts(&output);
+    assert!(
+        stdout.contains("[3/4] lab setup ✗\n[4/4] reboot ✓\n"),
+        "stdout was:\n{stdout}"
+    );
+    for gone in ["✓ set up", "is ready", "next steps:"] {
+        assert!(!stdout.contains(gone), "{gone}; stdout was:\n{stdout}");
+    }
+    for expected in [
+        "could not confirm that the setup of `gamma` finished",
+        "~/hpds-setup.log",
+        "finish the setup with `hpds gcp update gamma`",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "{expected}; stderr was:\n{stderr}"
+        );
+    }
+    assert!(!read_log(&env), "log was: {:?}", gcloud_log(&env));
+}
+
+#[test]
+fn setup_finished_before_a_reboot_with_an_unreadable_boot_id_succeeds() {
+    let env = setup();
+    setup_gamma(&env)
+        .env(
+            "GCLOUD_SSH_OUTPUT",
+            fixture("compute-ssh-update.stdout")
+                + "\nRebooting to finish the system updates. Reconnect in a minute or two.",
+        )
+        .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", "garbage")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[3/4] lab setup ✓"))
+        .stdout(predicate::str::contains("a minute or two before connecting"));
+}
+
+#[test]
+fn setup_whose_output_never_opened_cannot_take_the_log_as_its_verdict() {
+    let env = setup();
+    let output = setup_gamma(&env)
+        .env(
+            "GCLOUD_SSH_OUTPUT",
+            "Installing hpds... done\n\nRebooting to finish the system updates. Reconnect in a minute or two.",
+        )
+        .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", format!("{OLD_BOOT} {NEW_BOOT}"))
+        .env("GCLOUD_LOG", "hpds-setup-log-succeeded.txt")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (stdout, stderr) = texts(&output);
+    assert!(
+        stdout.contains("[3/4] lab setup ✗\n[4/4] reboot ✓\n"),
+        "stdout was:\n{stdout}"
+    );
+    assert!(!stdout.contains("is ready"), "stdout was:\n{stdout}");
+    assert!(
+        stderr.contains("its output never showed the setup starting"),
+        "stderr was:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("hpds gcp update gamma"),
+        "stderr was:\n{stderr}"
+    );
+}
+
+#[test]
+fn setup_whose_output_tallied_success_stands_over_a_log_without_a_tally() {
+    let env = setup();
+    setup_gamma(&env)
+        .env(
+            "GCLOUD_SSH_OUTPUT",
+            fixture("compute-ssh-update.stdout")
+                + "\nRebooting to finish the system updates. Reconnect in a minute or two.",
+        )
+        .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", format!("{OLD_BOOT} {NEW_BOOT}"))
+        .env("GCLOUD_LOG", "hpds-setup-log-unfinished.txt")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[4/4] reboot ✓"))
+        .stdout(predicate::str::contains("✓ `gamma` is ready"));
+    assert!(read_log(&env), "log was: {:?}", gcloud_log(&env));
 }

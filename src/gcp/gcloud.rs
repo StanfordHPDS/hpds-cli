@@ -172,6 +172,40 @@ pub(crate) fn complaint_lines(stderr: &str, max: usize) -> Vec<String> {
     out
 }
 
+/// A gcloud complaint hpds recognizes and explains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Complaint {
+    /// VPC Service Controls refused the request because it came from
+    /// outside the network the project accepts requests from.
+    OutsideNetwork,
+}
+
+impl Complaint {
+    /// The complaint `lines` make, when hpds recognizes it.
+    pub(crate) fn of<S: AsRef<str>>(lines: &[S]) -> Option<Complaint> {
+        let _ = lines;
+        None
+    }
+
+    /// What the complaint means, in one line.
+    pub(crate) fn meaning(self) -> &'static str {
+        match self {
+            Complaint::OutsideNetwork => {
+                "the Nero projects accept requests only from the Stanford network"
+            }
+        }
+    }
+
+    /// What to do about it.
+    pub(crate) fn hint(self) -> &'static str {
+        match self {
+            Complaint::OutsideNetwork => {
+                "connect to the Stanford Full Traffic VPN (or run hpds from a Nero VM), then retry"
+            }
+        }
+    }
+}
+
 /// The first non-empty line of `gcloud auth list --format=value(account)`.
 fn active_account(stdout: &str) -> Option<String> {
     stdout
@@ -439,7 +473,12 @@ fn forward(
 /// first lines of gcloud's complaint on `stderr` (see [`complaint_lines`]),
 /// when it made one.
 pub(crate) fn quoted_failure(headline: String, stderr: &str) -> anyhow::Error {
-    let detail = complaint_lines(stderr, 3);
+    quoted(headline, &complaint_lines(stderr, 3))
+}
+
+/// The error for a gcloud command that failed: `headline`, caused by
+/// gcloud's complaint `detail`, when it made one.
+pub(crate) fn quoted(headline: String, detail: &[String]) -> anyhow::Error {
     if detail.is_empty() {
         anyhow::anyhow!(headline)
     } else {
@@ -1185,6 +1224,70 @@ mod tests {
         let out = render_error(&gcloud(&runner).instances("nope").unwrap_err(), false);
         assert!(out.contains("project nope not found"), "out was: {out}");
         assert!(out.contains("hint:"), "out was: {out}");
+    }
+
+    const VPC_SC: &str =
+        include_str!("../../tests/fixtures/tool-output/gcloud/instances-describe-vpc-sc.stderr");
+
+    #[test]
+    fn the_complaint_drops_the_vpc_service_controls_identifier() {
+        assert_eq!(
+            complaint_lines(VPC_SC, 3),
+            [
+                "Could not fetch resource:",
+                "- Request is prohibited by organization's policy."
+            ]
+        );
+        let alone = "ERROR: (gcloud.compute.ssh) Request is prohibited by organization's policy.\n\
+            vpcServiceControlsUniqueIdentifier: Ex4mpleSynthet1c\n";
+        assert_eq!(
+            complaint_lines(alone, 3),
+            ["Request is prohibited by organization's policy."]
+        );
+    }
+
+    #[test]
+    fn a_vpc_service_controls_refusal_is_recognized() {
+        assert_eq!(
+            Complaint::of(&complaint_lines(VPC_SC, 3)),
+            Some(Complaint::OutsideNetwork)
+        );
+        assert_eq!(
+            Complaint::of(&["Could not fetch resource:", "- Quota exceeded."]),
+            None
+        );
+        assert_eq!(Complaint::of::<&str>(&[]), None);
+    }
+
+    #[test]
+    fn a_quoted_refusal_explains_the_stanford_network() {
+        let err = Err::<(), _>(quoted_failure("could not start `alpha`".into(), VPC_SC))
+            .hint("fix what gcloud reports, then retry with `hpds gcp start alpha`")
+            .unwrap_err();
+        let out = render_error(&err, false);
+        assert_eq!(
+            out,
+            "error: could not start `alpha`\n\
+             caused by: Could not fetch resource:\n\
+             - Request is prohibited by organization's policy.\n\
+             caused by: the Nero projects accept requests only from the Stanford network\n\
+             hint: connect to the Stanford Full Traffic VPN (or run hpds from a Nero VM), then retry"
+        );
+    }
+
+    #[test]
+    fn a_refused_instance_listing_explains_the_stanford_network() {
+        let runner = ScriptedRunner::default().answer(
+            "gcloud compute instances list --project nope --format=json",
+            vec![failed(VPC_SC)],
+        );
+        let out = render_error(&gcloud(&runner).instances("nope").unwrap_err(), false);
+        assert!(out.contains("Stanford network"), "out was: {out}");
+        assert!(out.contains("Stanford Full Traffic VPN"), "out was: {out}");
+        assert!(
+            !out.contains("vpcServiceControlsUniqueIdentifier"),
+            "out was: {out}"
+        );
     }
 
     #[test]

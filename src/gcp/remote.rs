@@ -1187,6 +1187,72 @@ mod tests {
         assert!(out.contains("gcloud auth login"), "out was: {out}");
     }
 
+    const VPC_SC: &str =
+        include_str!("../../tests/fixtures/tool-output/gcloud/instances-describe-vpc-sc.stderr");
+
+    #[test]
+    fn a_refused_status_check_explains_the_stanford_network() {
+        let output = CommandOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: VPC_SC.into(),
+        };
+        let status = classify_describe(&output);
+        let InstanceStatus::Unavailable(unavailable) = &status else {
+            panic!("expected unavailable, got {status:?}");
+        };
+        assert_eq!(
+            unavailable.detail,
+            [
+                "Could not fetch resource:",
+                "- Request is prohibited by organization's policy."
+            ]
+        );
+        let hint = unavailable.hint("example-lab-analysis");
+        assert!(hint.contains("Stanford network"), "hint was: {hint}");
+        assert!(
+            hint.contains("Stanford Full Traffic VPN"),
+            "hint was: {hint}"
+        );
+        let err = ready_step(Action::Start, "alpha", &alpha(), &status, true).unwrap_err();
+        let out = render_error(&err, false);
+        assert!(
+            out.contains(
+                "caused by: the Nero projects accept requests only from the Stanford network"
+            ),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains("hint: connect to the Stanford Full Traffic VPN"),
+            "out was: {out}"
+        );
+    }
+
+    #[test]
+    fn a_refused_update_probe_explains_the_stanford_network() {
+        let stderr =
+            include_str!("../../tests/fixtures/tool-output/gcloud/compute-ssh-vpc-sc.stderr");
+        let out = render_error(&probe_failure("alpha", false, stderr), false);
+        assert!(
+            out.contains("could not connect to `alpha` over ssh"),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains(
+                "caused by: the Nero projects accept requests only from the Stanford network"
+            ),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains("hint: connect to the Stanford Full Traffic VPN"),
+            "out was: {out}"
+        );
+        assert!(
+            !out.contains("vpcServiceControlsUniqueIdentifier"),
+            "out was: {out}"
+        );
+    }
+
     #[test]
     fn a_permission_error_on_an_instance_named_auth_is_not_a_login_problem() {
         let denied = Unavailable::reported(vec![

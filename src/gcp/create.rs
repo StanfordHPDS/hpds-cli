@@ -1393,4 +1393,31 @@ mod tests {
         let out = render_error(&ssh_timeout_error("gamma", 1, None), false);
         assert!(out.contains("hint:"), "out was: {out}");
     }
+
+    #[test]
+    fn an_ssh_timeout_after_refusals_explains_the_stanford_network() {
+        let last = CommandOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: include_str!(
+                "../../tests/fixtures/tool-output/gcloud/compute-ssh-vpc-sc.stderr"
+            )
+            .into(),
+        };
+        let out = render_error(&ssh_timeout_error("gamma", 30, Some(&last)), false);
+        assert!(
+            out.contains(
+                "caused by: the Nero projects accept requests only from the Stanford network"
+            ),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains("hint: connect to the Stanford Full Traffic VPN"),
+            "out was: {out}"
+        );
+        assert!(
+            !out.contains("vpcServiceControlsUniqueIdentifier"),
+            "out was: {out}"
+        );
+    }
 }

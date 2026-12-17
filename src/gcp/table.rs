@@ -339,6 +339,42 @@ gamma  gamma-box        NOT_CREATED  us-east1-b     lorem-ipsum-study";
     }
 
     #[test]
+    fn the_note_says_once_when_every_failure_has_the_same_cause() {
+        let refused = || {
+            InstanceStatus::Unavailable(Unavailable::reported(vec![
+                "Could not fetch resource:".into(),
+                "- Request is prohibited by organization's policy.".into(),
+            ]))
+        };
+        let rows = vec![
+            row("afc", "nero-example-a", "us-west1-b", "afc-box", refused()),
+            row(
+                "alpha",
+                "example-lab-analysis",
+                "us-west1-b",
+                "alpha-workbench",
+                InstanceStatus::Reported("RUNNING".into()),
+            ),
+            row("bmx", "nero-example-b", "us-west1-a", "bmx-box", refused()),
+            row("cdr", "nero-example-b", "us-west1-a", "cdr-box", refused()),
+        ];
+        let UnavailableNote { message, hint } = unavailable_note(&rows).unwrap();
+        assert!(
+            message.starts_with(
+                "could not get the status of 3 saved instances, shown as UNAVAILABLE: \
+                 the Nero projects accept requests only from the Stanford network"
+            ),
+            "note was: {message}"
+        );
+        assert!(!message.contains("gcloud said for"), "note was: {message}");
+        assert!(!message.contains("`afc`"), "note was: {message}");
+        assert!(
+            hint.starts_with("connect to the Stanford Full Traffic VPN"),
+            "hint was: {hint}"
+        );
+    }
+
+    #[test]
     fn the_note_counts_one_instance_in_the_singular() {
         let note = unavailable_note(&mixed()).unwrap().message;
         assert!(note.contains("1 saved instance,"), "note was: {note}");
