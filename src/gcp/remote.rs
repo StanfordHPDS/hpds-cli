@@ -5,12 +5,11 @@
 //! for each status, and the errors for a lab script run that failed.
 //! Everything here is pure; the command layer runs gcloud.
 
-use anyhow::Context;
-
 use crate::install::{CommandOutput, shell_word};
 use crate::ui::HintExt;
 
-use super::gcloud::{INSTALL_URL, LOGIN_HINT, complaint_lines};
+use super::create::ssh_complaint;
+use super::gcloud::{self, Complaint, INSTALL_URL, LOGIN_HINT, complaint_lines};
 use super::registry::SavedInstance;
 
 /// The local ports `hpds gcp ssh` forwards to the same ports on the
@@ -46,6 +45,15 @@ impl Power {
             Power::Start => "start",
             Power::Stop => "stop",
             Power::Resume => "resume",
+        }
+    }
+
+    /// The gerund, for spinners: `starting`, `stopping`, `resuming`.
+    pub(crate) fn gerund(self) -> &'static str {
+        match self {
+            Power::Start => "starting",
+            Power::Stop => "stopping",
+            Power::Resume => "resuming",
         }
     }
 
@@ -167,7 +175,7 @@ impl LabScript {
 
     /// What a run of the script is called in messages: `setup` or
     /// `update`.
-    fn noun(self) -> &'static str {
+    pub(crate) fn noun(self) -> &'static str {
         match self {
             LabScript::Setup => "setup",
             LabScript::Update => "update",
@@ -186,21 +194,61 @@ pub(crate) fn script_command(script: LabScript) -> String {
     )
 }
 
-/// `gcloud compute ssh` for `entry`, running [`script_command`].
+/// `gcloud compute ssh` for `entry`, running [`script_command`]. `--quiet`
+/// keeps gcloud from asking anything on a stderr hpds reads through a
+/// pipe; like the probe, it creates a missing ssh key without a
+/// passphrase.
 pub(crate) fn script_args(script: LabScript, entry: &SavedInstance) -> Vec<String> {
     let mut args = command(&["compute", "ssh"], entry);
+    args.push("--quiet".into());
     args.push("--command".into());
     args.push(script_command(script));
     args
 }
 
-/// `gcloud compute ssh` for `entry` running only `true`, to learn whether
-/// the instance accepts ssh connections yet. `--quiet` keeps gcloud from
-/// asking anything (it creates a missing ssh key without a passphrase).
-/// When gcloud runs OpenSSH (`openssh`, everywhere but Windows), ssh gives
-/// up on a connection after 10 seconds. On Windows gcloud runs PuTTY's
-/// plink, which has no `-o` option, and gcloud passes `--ssh-flag` values
-/// through unchanged, so the flag is left out there.
+/// The command the ssh probe runs: it prints the instance's boot id, which
+/// changes when the instance reboots.
+pub(crate) const BOOT_ID_COMMAND: &str = "cat /proc/sys/kernel/random/boot_id";
+
+/// The command that prints the lines of the setup log that tell how its
+/// runs went: each run's opening line, its step lines, and its tally, the
+/// last 400 of them. A missing log prints nothing.
+pub(crate) const LOG_COMMAND: &str = "grep -a -E '^(hpds setup --profile |\\[[0-9]+/[0-9]+\\] |All [0-9]+ step|[0-9]+ of [0-9]+ step)' ~/hpds-setup.log | tail -n 400";
+
+/// `gcloud compute ssh` for `entry` running [`LOG_COMMAND`], with
+/// `--quiet` so gcloud asks nothing.
+pub(crate) fn log_args(entry: &SavedInstance) -> Vec<String> {
+    let mut args = command(&["compute", "ssh"], entry);
+    args.push("--quiet".into());
+    args.push("--command".into());
+    args.push(LOG_COMMAND.into());
+    args
+}
+
+/// The error for `hpds gcp update` when the ssh probe it runs before the
+/// update script failed, quoting what ssh said on `stderr`. `brought_up`
+/// says whether hpds just started or resumed the instance.
+pub(crate) fn probe_failure(nickname: &str, brought_up: bool, stderr: &str) -> anyhow::Error {
+    let nick = shell_word(nickname);
+    let headline =
+        format!("could not connect to `{nickname}` over ssh, so the update did not start");
+    let err = gcloud::quoted_as(headline, &ssh_complaint(stderr), Complaint::of(&[stderr]));
+    let hint = ssh_retry_hint(255, brought_up, Action::Update, nickname).unwrap_or_else(|| {
+        format!(
+            "check the connection with `hpds gcp ssh {nick}`, then rerun `hpds gcp update {nick}`"
+        )
+    });
+    Err::<(), _>(err).hint(hint).unwrap_err()
+}
+
+/// `gcloud compute ssh` for `entry` running [`BOOT_ID_COMMAND`], to learn
+/// whether the instance accepts ssh connections yet and which boot it is
+/// on. `--quiet` keeps gcloud from asking anything (it creates a missing
+/// ssh key without a passphrase). When gcloud runs OpenSSH (`openssh`,
+/// everywhere but Windows), ssh gives up on a connection after 10 seconds.
+/// On Windows gcloud runs PuTTY's plink, which has no `-o` option, and
+/// gcloud passes `--ssh-flag` values through unchanged, so the flag is left
+/// out there.
 pub(crate) fn probe_args(entry: &SavedInstance, openssh: bool) -> Vec<String> {
     let mut args = command(&["compute", "ssh"], entry);
     args.push("--quiet".into());
@@ -208,7 +256,7 @@ pub(crate) fn probe_args(entry: &SavedInstance, openssh: bool) -> Vec<String> {
         args.push("--ssh-flag=-oConnectTimeout=10".into());
     }
     args.push("--command".into());
-    args.push("true".into());
+    args.push(BOOT_ID_COMMAND.into());
     args
 }
 
@@ -273,6 +321,35 @@ pub(crate) fn script_failure(
         .unwrap_err()
 }
 
+/// The error for a run of `script` on `nickname` whose remote output
+/// reported a failed step, which the output already showed; `rebooting`
+/// says whether the script is rebooting the instance.
+pub(crate) fn steps_failed(script: LabScript, nickname: &str, rebooting: bool) -> anyhow::Error {
+    let nick = shell_word(nickname);
+    let noun = script.noun();
+    let next = match script {
+        LabScript::Update => format!("rerun `hpds gcp update {nick}`"),
+        LabScript::Setup => format!("finish the setup with `hpds gcp update {nick}`"),
+    };
+    let check_log =
+        format!("check {SETUP_LOG} on the instance (connect with `hpds gcp ssh {nick}`)");
+    let hint = if rebooting {
+        format!("wait a minute or two for it to come back, {check_log}, then {next}")
+    } else {
+        format!("{check_log}, then {next}")
+    };
+    let rebooting = if rebooting {
+        ", and the script is rebooting the instance"
+    } else {
+        ""
+    };
+    Err::<(), _>(anyhow::anyhow!(
+        "the {noun} of `{nickname}` did not finish: a step failed on the instance (marked ✗ above){rebooting}"
+    ))
+    .hint(hint)
+    .unwrap_err()
+}
+
 /// What gcloud says about a saved instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InstanceStatus {
@@ -304,6 +381,9 @@ pub(crate) enum UnavailableCause {
     /// A gcloud executable was found but could not be started (for
     /// example, it is not executable).
     GcloudUnusable,
+    /// gcloud ran and its complaint is one hpds recognizes; the detail is
+    /// the complaint.
+    Recognized(Complaint),
 }
 
 impl Unavailable {
@@ -348,11 +428,39 @@ impl Unavailable {
         })
     }
 
+    /// The complaint gcloud made, when hpds recognizes it.
+    pub(crate) fn complaint(&self) -> Option<Complaint> {
+        match self.cause {
+            UnavailableCause::Recognized(complaint) => Some(complaint),
+            UnavailableCause::Reported => Complaint::of(&self.detail),
+            UnavailableCause::GcloudMissing | UnavailableCause::GcloudUnusable => None,
+        }
+    }
+
+    /// The cause this failure shares with others like it, for saying it
+    /// once about many instances: a one-line summary and what to do.
+    /// `None` when hpds does not recognize the cause.
+    pub(crate) fn shared_cause(&self, project: &str) -> Option<(&'static str, String)> {
+        let summary = match (self.cause, self.complaint()) {
+            (UnavailableCause::GcloudMissing, _) => {
+                "the Google Cloud CLI (`gcloud`) could not be found"
+            }
+            (UnavailableCause::GcloudUnusable, _) => "the gcloud executable could not be started",
+            (_, Some(complaint)) => return Some((complaint.meaning(), complaint.hint().into())),
+            _ if self.mentions_credentials() => "gcloud's login does not work",
+            _ => return None,
+        };
+        Some((summary, self.hint(project)))
+    }
+
     /// What to do next, for an instance in `project`: install gcloud, check
-    /// the gcloud executable, log in again when the complaint is about
-    /// credentials, or check the saved project and zone.
+    /// the gcloud executable, connect to the network a refusal names, log
+    /// in again when the complaint is about credentials, or check the saved
+    /// project and zone.
     pub(crate) fn hint(&self, project: &str) -> String {
-        if self.cause == UnavailableCause::GcloudMissing {
+        if let Some(complaint) = self.complaint() {
+            format!("{}: {}", complaint.meaning(), complaint.hint())
+        } else if self.cause == UnavailableCause::GcloudMissing {
             format!(
                 "install the Google Cloud CLI from {INSTALL_URL}, run `gcloud auth login`, then retry"
             )
@@ -403,7 +511,11 @@ pub(crate) fn classify_describe(output: &CommandOutput) -> InstanceStatus {
     if detail.is_empty() {
         detail.push("gcloud failed without saying why".to_string());
     }
-    InstanceStatus::Unavailable(Unavailable::reported(detail))
+    let mut unavailable = Unavailable::reported(detail);
+    if let Some(complaint) = Complaint::of(&[&output.stderr]) {
+        unavailable.cause = UnavailableCause::Recognized(complaint);
+    }
+    InstanceStatus::Unavailable(unavailable)
 }
 
 /// What an [`Action`] does after checking the instance's status.
@@ -502,11 +614,12 @@ pub(crate) fn ready_step(
         .hint(format!(
             "forget it with `hpds gcp remove {nick}`, then save the right instance with `hpds gcp add`"
         )),
-        InstanceStatus::Unavailable(unavailable) => {
-            Err(anyhow::anyhow!("{}", unavailable.detail.join("\n")))
-                .context(format!("could not get the status of `{nickname}` ({entry})"))
-                .hint(unavailable.hint(&entry.project))
-        }
+        InstanceStatus::Unavailable(unavailable) => Err(gcloud::quoted_as(
+            format!("could not get the status of `{nickname}` ({entry})"),
+            &unavailable.detail,
+            unavailable.complaint(),
+        ))
+        .hint(unavailable.hint(&entry.project)),
     }
 }
 
@@ -524,14 +637,14 @@ pub(crate) fn power_failure_hint(
         // offers it again, and `hpds gcp start` resumes a suspended
         // instance.
         (Power::Resume, Some(action @ (Action::Ssh | Action::Update))) => format!(
-            "see gcloud's message above, then retry with `hpds gcp {} {nick}`, which offers the resume again",
+            "fix what gcloud reports, then retry with `hpds gcp {} {nick}`, which offers the resume again",
             action.subcommand()
         ),
         (Power::Resume, Some(Action::Start) | None) => {
-            format!("see gcloud's message above, then retry with `hpds gcp start {nick}`")
+            format!("fix what gcloud reports, then retry with `hpds gcp start {nick}`")
         }
         (Power::Start | Power::Stop, _) => format!(
-            "see gcloud's message above, then retry with `hpds gcp {} {nick}`",
+            "fix what gcloud reports, then retry with `hpds gcp {} {nick}`",
             power.verb()
         ),
     }
@@ -720,6 +833,7 @@ mod tests {
                     "us-west1-b".into(),
                     "--project".into(),
                     "example-lab-analysis".into(),
+                    "--quiet".into(),
                     "--command".into(),
                     script_command(script),
                 ]
@@ -742,9 +856,81 @@ mod tests {
                 "--quiet",
                 "--ssh-flag=-oConnectTimeout=10",
                 "--command",
-                "true",
+                "cat /proc/sys/kernel/random/boot_id",
             ]
         );
+    }
+
+    #[test]
+    fn the_log_is_read_quietly_over_ssh() {
+        assert_eq!(
+            log_args(&alpha()),
+            [
+                "compute".to_string(),
+                "ssh".into(),
+                "alpha-workbench".into(),
+                "--zone".into(),
+                "us-west1-b".into(),
+                "--project".into(),
+                "example-lab-analysis".into(),
+                "--quiet".into(),
+                "--command".into(),
+                LOG_COMMAND.into(),
+            ]
+        );
+        assert!(LOG_COMMAND.contains(SETUP_LOG), "{LOG_COMMAND}");
+        assert!(LOG_COMMAND.ends_with("| tail -n 400"), "{LOG_COMMAND}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_read_keeps_matching_past_a_nul_byte() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("hpds-setup.log"),
+            "hpds setup --profile server: 1 steps. Full log: x\n\
+             garbage \0 from a tool\n\
+             [1/1] R (rig) \u{2713}\n\
+             All 1 steps succeeded.\n",
+        )
+        .unwrap();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(LOG_COMMAND)
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("[1/1] R (rig)"), "stdout was: {stdout:?}");
+        assert!(
+            stdout.contains("All 1 steps succeeded."),
+            "stdout was: {stdout:?}"
+        );
+    }
+
+    #[test]
+    fn an_update_that_cannot_connect_quotes_ssh_and_says_it_did_not_start() {
+        let stderr =
+            include_str!("../../tests/fixtures/tool-output/gcloud/compute-ssh-refused.stderr");
+        let out = render_error(&probe_failure("alpha", false, stderr), false);
+        assert!(
+            out.contains("could not connect to `alpha` over ssh, so the update did not start"),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains(
+                "caused by: ssh: connect to host 203.0.113.10 port 22: Connection refused"
+            ),
+            "out was: {out}"
+        );
+        assert!(out.contains("hpds gcp ssh alpha"), "out was: {out}");
+        assert!(
+            out.contains("rerun `hpds gcp update alpha`"),
+            "out was: {out}"
+        );
+        let out = render_error(&probe_failure("alpha", true, stderr), false);
+        assert!(out.contains("sshd"), "out was: {out}");
+        assert!(out.contains("hpds gcp update alpha"), "out was: {out}");
     }
 
     #[test]
@@ -761,7 +947,7 @@ mod tests {
                 "example-lab-analysis",
                 "--quiet",
                 "--command",
-                "true",
+                "cat /proc/sys/kernel/random/boot_id",
             ]
         );
     }
@@ -1039,6 +1225,96 @@ mod tests {
         assert!(out.contains("gcloud auth login"), "out was: {out}");
     }
 
+    const VPC_SC: &str =
+        include_str!("../../tests/fixtures/tool-output/gcloud/instances-describe-vpc-sc.stderr");
+
+    #[test]
+    fn a_refused_status_check_explains_the_stanford_network() {
+        let output = CommandOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: VPC_SC.into(),
+        };
+        let status = classify_describe(&output);
+        let InstanceStatus::Unavailable(unavailable) = &status else {
+            panic!("expected unavailable, got {status:?}");
+        };
+        assert_eq!(
+            unavailable.detail,
+            [
+                "Could not fetch resource:",
+                "- Request is prohibited by organization's policy."
+            ]
+        );
+        let hint = unavailable.hint("example-lab-analysis");
+        assert!(hint.contains("Stanford network"), "hint was: {hint}");
+        assert!(
+            hint.contains("Stanford Full Traffic VPN"),
+            "hint was: {hint}"
+        );
+        let err = ready_step(Action::Start, "alpha", &alpha(), &status, true).unwrap_err();
+        let out = render_error(&err, false);
+        assert!(
+            out.contains(
+                "caused by: the Nero projects accept requests only from the Stanford network"
+            ),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains("hint: connect to the Stanford Full Traffic VPN"),
+            "out was: {out}"
+        );
+    }
+
+    #[test]
+    fn a_status_refused_by_its_identifier_alone_explains_the_stanford_network() {
+        let output = CommandOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: "ERROR: (gcloud.compute.instances.describe) Could not fetch resource:\n\
+                 - Request violates VPC Service Controls. vpcServiceControlsUniqueIdentifier: Ex4mple\n"
+                .into(),
+        };
+        let status = classify_describe(&output);
+        let InstanceStatus::Unavailable(unavailable) = &status else {
+            panic!("expected unavailable, got {status:?}");
+        };
+        let hint = unavailable.hint("example-lab-analysis");
+        assert!(
+            hint.contains("Stanford Full Traffic VPN"),
+            "hint was: {hint}"
+        );
+        let err = ready_step(Action::Ssh, "alpha", &alpha(), &status, true).unwrap_err();
+        let out = render_error(&err, false);
+        assert!(out.contains("Stanford network"), "out was: {out}");
+        assert!(!out.contains("Ex4mple"), "out was: {out}");
+    }
+
+    #[test]
+    fn a_refused_update_probe_explains_the_stanford_network() {
+        let stderr =
+            include_str!("../../tests/fixtures/tool-output/gcloud/compute-ssh-vpc-sc.stderr");
+        let out = render_error(&probe_failure("alpha", false, stderr), false);
+        assert!(
+            out.contains("could not connect to `alpha` over ssh"),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains(
+                "caused by: the Nero projects accept requests only from the Stanford network"
+            ),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains("hint: connect to the Stanford Full Traffic VPN"),
+            "out was: {out}"
+        );
+        assert!(
+            !out.contains("vpcServiceControlsUniqueIdentifier"),
+            "out was: {out}"
+        );
+    }
+
     #[test]
     fn a_permission_error_on_an_instance_named_auth_is_not_a_login_problem() {
         let denied = Unavailable::reported(vec![
@@ -1120,6 +1396,56 @@ mod tests {
         let hint = power_failure_hint(Power::Resume, "alpha", Some(Action::Ssh));
         assert!(hint.contains("`hpds gcp ssh alpha`"), "hint was: {hint}");
         assert!(!hint.contains("hpds gcp resume"), "hint was: {hint}");
+    }
+
+    #[test]
+    fn power_failure_hints_do_not_point_at_a_message_above() {
+        for power in [Power::Start, Power::Stop, Power::Resume] {
+            for offered_by in [
+                None,
+                Some(Action::Start),
+                Some(Action::Ssh),
+                Some(Action::Update),
+            ] {
+                let hint = power_failure_hint(power, "alpha", offered_by);
+                assert!(!hint.contains("message above"), "hint was: {hint}");
+                assert!(hint.contains("gcloud reports"), "hint was: {hint}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_setup_with_failed_steps_that_reboots_says_to_wait_and_finish_with_update() {
+        let out = render_error(&steps_failed(LabScript::Setup, "gamma", true), false);
+        assert!(
+            out.contains("the setup of `gamma` did not finish"),
+            "out was: {out}"
+        );
+        assert!(out.contains("failed"), "out was: {out}");
+        assert!(out.contains("wait a minute or two"), "out was: {out}");
+        assert!(out.contains("~/hpds-setup.log"), "out was: {out}");
+        assert!(out.contains("hpds gcp ssh gamma"), "out was: {out}");
+        assert!(
+            out.contains("finish the setup with `hpds gcp update gamma`"),
+            "out was: {out}"
+        );
+    }
+
+    #[test]
+    fn failed_steps_without_a_reboot_point_at_the_log_and_update() {
+        let out = render_error(&steps_failed(LabScript::Setup, "gamma", false), false);
+        assert!(out.contains("did not finish"), "out was: {out}");
+        assert!(!out.contains("wait a minute"), "out was: {out}");
+        assert!(out.contains("hpds gcp update gamma"), "out was: {out}");
+        let out = render_error(&steps_failed(LabScript::Update, "alpha", false), false);
+        assert!(
+            out.contains("the update of `alpha` did not finish"),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains("rerun `hpds gcp update alpha`"),
+            "out was: {out}"
+        );
     }
 
     #[test]

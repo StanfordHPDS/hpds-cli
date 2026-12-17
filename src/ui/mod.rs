@@ -40,8 +40,8 @@ pub(crate) use progress::bar_is_live;
 pub use progress::progress_bar;
 pub use progress::{Spinner, spinner};
 pub use prompt::{
-    can_prompt, confirm, multiselect_all, multiselect_with_defaults, select, set_non_interactive,
-    text, text_no_default,
+    can_prompt, confirm, multiselect_all, multiselect_with_defaults, select, select_with_help,
+    set_non_interactive, text, text_with_help,
 };
 
 use std::io::IsTerminal;
@@ -221,18 +221,12 @@ pub fn data(msg: &str) {
     std::println!("{msg}");
 }
 
-/// Copy a child process's output to stdout as it arrives, unchanged, for
-/// a command hpds watches while the user reads along (see
-/// `Gcloud::run_watching`). Like the output of a child attached to the
-/// terminal it is neither suppressed by `--quiet` nor written to the log.
-/// A stdout that can no longer be written is ignored, so hpds still waits
-/// for the child and reports how it ended.
-pub fn passthrough(bytes: &[u8]) {
-    use std::io::Write as _;
-    let mut stdout = std::io::stdout().lock();
-    // Ignored on purpose; see above.
-    let _ = stdout.write_all(bytes);
-    let _ = stdout.flush();
+/// Pass on one line a child process wrote to stderr, unchanged, for a
+/// command hpds watches while the user reads along (see
+/// `Gcloud::run_watching`). Like the stderr of a child attached to the
+/// terminal it is not suppressed by `--quiet`.
+pub fn child_stderr(line: &str) {
+    emit(LineKind::Notice, line, line);
 }
 
 /// Print a green `✓`-prefixed success line to stdout. Suppressed on the
@@ -414,6 +408,18 @@ mod tests {
         let plain = entries[0].plain();
         assert_eq!(plain, "hint: rerun `hpds gcp ssh alpha` in a moment");
         assert!(!plain.contains(ESC), "plain was: {plain:?}");
+    }
+
+    #[test]
+    fn child_stderr_lines_go_to_stderr_unchanged() {
+        let ((), transcript) = capture(|| child_stderr("  E: Unable to locate package nope"));
+        assert_eq!(
+            transcript.lines(),
+            [(
+                Stream::Stderr,
+                "  E: Unable to locate package nope".to_string()
+            )]
+        );
     }
 
     #[test]

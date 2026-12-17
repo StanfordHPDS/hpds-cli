@@ -7,9 +7,9 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use crate::install::{CommandOutput, shell_word};
-use crate::ui::HintExt;
+use crate::ui::{HintExt, paint};
 
-use super::gcloud::complaint_lines;
+use super::gcloud::{Complaint, complaint_lines, quoted_as, quoted_failure};
 use super::registry::SavedInstance;
 use super::remote::{LabScript, SETUP_LOG, script_failure};
 
@@ -24,6 +24,153 @@ pub(crate) const DEFAULT_MACHINE_TYPE: &str = "n1-standard-8";
 /// another.
 pub(crate) const DEFAULT_DISK_SIZE_GB: u32 = 200;
 
+/// A machine type the setup questions offer by name, with its size.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MachineType {
+    /// The GCE machine type name.
+    pub name: &'static str,
+    /// How many virtual CPUs it has.
+    pub vcpus: u32,
+    /// How much memory it has, in GB.
+    pub memory_gb: u32,
+}
+
+/// The machine types `hpds gcp setup` offers, the default first.
+pub(crate) const KNOWN_MACHINE_TYPES: [MachineType; 4] = [
+    MachineType {
+        name: "n1-standard-8",
+        vcpus: 8,
+        memory_gb: 30,
+    },
+    MachineType {
+        name: "n2d-standard-16",
+        vcpus: 16,
+        memory_gb: 64,
+    },
+    MachineType {
+        name: "n2d-standard-32",
+        vcpus: 32,
+        memory_gb: 128,
+    },
+    MachineType {
+        name: "n2d-highmem-16",
+        vcpus: 16,
+        memory_gb: 128,
+    },
+];
+
+/// The size of `name` in plain words, when it is one of
+/// [`KNOWN_MACHINE_TYPES`].
+pub(crate) fn machine_description(name: &str) -> Option<String> {
+    KNOWN_MACHINE_TYPES
+        .iter()
+        .find(|known| known.name == name)
+        .map(MachineType::description)
+}
+
+impl MachineType {
+    /// Its size in plain words, such as `8 vCPUs, 30 GB memory`.
+    fn description(&self) -> String {
+        format!("{} vCPUs, {} GB memory", self.vcpus, self.memory_gb)
+    }
+}
+
+/// One entry of the machine type question.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MachineChoice {
+    /// One of [`KNOWN_MACHINE_TYPES`].
+    Known(&'static MachineType),
+    /// Type a machine type instead.
+    Other,
+}
+
+impl std::fmt::Display for MachineChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            MachineChoice::Known(known) => {
+                write!(f, "{}: {}", known.name, known.description())?;
+                if known.name == DEFAULT_MACHINE_TYPE {
+                    f.write_str(" (default)")?;
+                }
+                Ok(())
+            }
+            MachineChoice::Other => f.write_str("Other..."),
+        }
+    }
+}
+
+/// The entries of the machine type question, in order.
+pub(crate) fn machine_type_choices() -> Vec<MachineChoice> {
+    KNOWN_MACHINE_TYPES
+        .iter()
+        .map(MachineChoice::Known)
+        .chain(std::iter::once(MachineChoice::Other))
+        .collect()
+}
+
+/// The help line of the project question.
+pub(crate) const PROJECT_HELP: &str = "the Google Cloud project that owns and pays for the instance; type to filter, ↑↓ to move, Enter to choose";
+
+/// The help line of the instance name question.
+pub(crate) const INSTANCE_NAME_HELP: &str = "lowercase letters, digits, and hyphens; starts with a letter; does not end with a hyphen; at most 63 characters; for example <your-name>-<project>";
+
+/// The help line of the zone question.
+pub(crate) const ZONE_HELP: &str = "where the VM runs; us-west1-c (Oregon) is closest to Stanford";
+
+/// The help line of the machine type list.
+pub(crate) const MACHINE_TYPE_HELP: &str = "how many CPUs and how much memory the VM has; larger types cost more per hour, and n2d types are not offered in every zone; type to filter, ↑↓ to move, Enter to choose";
+
+/// The help line of the typed machine type question.
+pub(crate) const OTHER_MACHINE_TYPE_HELP: &str = "a GCE machine type such as e2-standard-4; list a zone's types with `gcloud compute machine-types list --zones <ZONE>`";
+
+/// The help line of the disk size question.
+pub(crate) const DISK_SIZE_HELP: &str = "storage for the boot disk, from 10 to 65536";
+
+/// The help line of the nickname question.
+pub(crate) const NICKNAME_HELP: &str =
+    "the short name you will use with `hpds gcp ssh <NICK>` and the other `hpds gcp` commands";
+
+/// The style of the label column of [`plan_summary`].
+pub(crate) const PLAN_LABEL_STYLE: anstyle::Style = anstyle::Style::new().bold();
+
+/// What `hpds gcp setup` is about to create, as a short aligned block.
+/// The machine line names the type, with its size when it is one of
+/// [`KNOWN_MACHINE_TYPES`]. With `use_color`, the labels are bold.
+pub(crate) fn plan_summary(new: &NewInstance, nickname: &str, use_color: bool) -> String {
+    let machine = match machine_description(&new.machine_type) {
+        Some(description) => format!("{} ({description})", new.machine_type),
+        None => new.machine_type.clone(),
+    };
+    let rows = [
+        ("project", new.project.clone()),
+        ("zone", new.zone.clone()),
+        ("machine", machine),
+        (
+            "disk",
+            format!("{} GB, {IMAGE_DESCRIPTION}", new.disk_size_gb),
+        ),
+        ("nickname", nickname.to_string()),
+    ];
+    let width = rows
+        .iter()
+        .map(|(label, _)| label.len())
+        .max()
+        .unwrap_or_default();
+    let mut lines = vec![format!("new instance {}", new.instance)];
+    lines.extend(rows.iter().map(|(label, value)| {
+        format!(
+            "  {}{}  {value}",
+            paint(PLAN_LABEL_STYLE, label, use_color),
+            " ".repeat(width.saturating_sub(label.len()))
+        )
+    }));
+    lines.push(format!(
+        "it is billed while it runs; stop it with `hpds gcp stop {}`",
+        shell_word(nickname)
+    ));
+    lines.join("\n")
+}
+
 /// The smallest boot disk GCE accepts for the Ubuntu image, in GB.
 const MIN_DISK_SIZE_GB: u32 = 10;
 
@@ -33,6 +180,9 @@ const MAX_DISK_SIZE_GB: u32 = 65_536;
 /// The image family of the boot disk: the current Ubuntu 24.04 LTS build,
 /// which the lab setup script expects.
 const IMAGE_FAMILY: &str = "ubuntu-2404-lts-amd64";
+
+/// [`IMAGE_FAMILY`] as people call it.
+const IMAGE_DESCRIPTION: &str = "Ubuntu 24.04 LTS";
 
 /// The project that publishes [`IMAGE_FAMILY`].
 const IMAGE_PROJECT: &str = "ubuntu-os-cloud";
@@ -333,28 +483,45 @@ pub(crate) fn setup_outcome(
     reboot_announced: bool,
     nickname: &str,
 ) -> anyhow::Result<SetupEnd> {
+    script_outcome(LabScript::Setup, code, reboot_announced, false, nickname)
+}
+
+/// How the run of `script` on `nickname` ended (see [`setup_outcome`],
+/// which this generalizes to `hpds gcp update`). `brought_up` says whether
+/// hpds just started or resumed the instance.
+pub(crate) fn script_outcome(
+    script: LabScript,
+    code: Option<i32>,
+    reboot_announced: bool,
+    brought_up: bool,
+    nickname: &str,
+) -> anyhow::Result<SetupEnd> {
     match (code, reboot_announced) {
         (Some(0), false) => Ok(SetupEnd::Finished),
         (Some(0), true) => Ok(SetupEnd::FinishedRebooting),
         (Some(255), true) => Ok(SetupEnd::Rebooting),
         (Some(code), true) => {
             let nick = shell_word(nickname);
+            let noun = script.noun();
+            let next = match script {
+                LabScript::Update => format!("rerun `hpds gcp update {nick}`"),
+                LabScript::Setup => format!("finish the setup with `hpds gcp update {nick}`"),
+            };
             Err(anyhow::anyhow!(
-                "the setup of `{nickname}` did not finish: `gcloud compute ssh` exited with \
-                 status {code}, and the setup script is rebooting the instance"
+                "the {noun} of `{nickname}` did not finish: `gcloud compute ssh` exited with \
+                 status {code}, and the {noun} script is rebooting the instance"
             ))
             .hint(format!(
                 "wait a minute or two for it to come back, check {SETUP_LOG} on the instance \
-                 (connect with `hpds gcp ssh {nick}`), then finish the setup with \
-                 `hpds gcp update {nick}`"
+                 (connect with `hpds gcp ssh {nick}`), then {next}"
             ))
         }
-        (code, _) => Err(script_failure(LabScript::Setup, code, false, nickname)),
+        (code, _) => Err(script_failure(script, code, brought_up, nickname)),
     }
 }
 
 /// `items` as an English list: `a`, `a and b`, or `a, b, and c`.
-fn english_list(items: &[&str]) -> String {
+pub(crate) fn english_list(items: &[&str]) -> String {
     match items {
         [] => String::new(),
         [one] => (*one).to_string(),
@@ -407,21 +574,22 @@ pub(crate) fn missing_answers(
 }
 
 /// The error for a `gcloud compute instances create` of `new` that exited
-/// with the failure `code`, or by a signal when `code` is `None`. Nothing
-/// is saved before the create succeeds; an interrupted create may still
-/// finish on GCP's side, so its hint says how to check and save it.
-pub(crate) fn create_failure(new: &NewInstance, code: Option<i32>) -> anyhow::Error {
+/// with the failure `code`, or by a signal when `code` is `None`, quoting
+/// gcloud's complaint from its captured `stderr`. Nothing is saved before
+/// the create succeeds; an interrupted create may still finish on GCP's
+/// side, so its hint says how to check and save it.
+pub(crate) fn create_failure(new: &NewInstance, code: Option<i32>, stderr: &str) -> anyhow::Error {
     let how = match code {
         Some(code) => format!("exited with status {code}"),
         None => "was interrupted".to_string(),
     };
-    let message = format!(
+    let headline = format!(
         "could not create `{}` in {}, project {}: `gcloud compute instances create` {how}",
         new.instance, new.zone, new.project
     );
     let hint = match code {
-        Some(_) => "see gcloud's message above; nothing was saved. Fix what it reports \
-             (for example, choose another --instance name or --zone), then rerun `hpds gcp setup`"
+        Some(_) => "nothing was saved. Fix what gcloud reports (for example, choose another \
+             --instance name or --zone), then rerun `hpds gcp setup`"
             .to_string(),
         None => {
             let project = shell_word(&new.project);
@@ -435,14 +603,14 @@ pub(crate) fn create_failure(new: &NewInstance, code: Option<i32>) -> anyhow::Er
             )
         }
     };
-    Err::<(), _>(anyhow::anyhow!(message))
+    Err::<(), _>(quoted_failure(headline, stderr))
         .hint(hint)
         .unwrap_err()
 }
 
 /// Whether `line` of a failed `gcloud compute ssh` is gcloud's own
 /// progress or a warning rather than what went wrong.
-fn is_gcloud_chatter(line: &str) -> bool {
+pub(crate) fn is_gcloud_chatter(line: &str) -> bool {
     const PREFIXES: [&str; 7] = [
         "Updating project ssh metadata",
         "Updating instance ssh metadata",
@@ -457,7 +625,7 @@ fn is_gcloud_chatter(line: &str) -> bool {
 
 /// Whether `line` is gcloud's closing report that ssh failed, which says
 /// only that ssh exited with an error.
-fn is_ssh_exit_report(line: &str) -> bool {
+pub(crate) fn is_ssh_exit_report(line: &str) -> bool {
     line.starts_with("ERROR: (gcloud.compute.ssh)") && line.contains("exited with return code")
 }
 
@@ -510,18 +678,18 @@ pub(crate) fn ssh_complaint(stderr: &str) -> Vec<String> {
     }
 }
 
-/// One line, printed before the create starts, saying how to check for and
-/// save the instance if the create is interrupted: Ctrl-C ends hpds along
-/// with gcloud, so hpds cannot say it afterwards, and GCP may finish the
-/// create anyway.
-pub(crate) fn interrupt_note(new: &NewInstance) -> String {
-    let project = shell_word(&new.project);
+/// One line, printed before the create starts, saying how to save the
+/// instance as `nickname` if the create is interrupted: Ctrl-C ends hpds
+/// along with gcloud, so hpds cannot say it afterwards, and GCP may finish
+/// the create anyway. `hpds gcp add` without `--zone` looks the instance up,
+/// so it also says whether the instance exists.
+pub(crate) fn interrupt_note(new: &NewInstance, nickname: &str) -> String {
     format!(
-        "if this is interrupted, check with `gcloud compute instances list --project {project}` \
-         whether the instance exists, and save it with `hpds gcp add --project {project} \
-         --instance {} --zone {}`",
+        "if this is interrupted, `hpds gcp add --project {} --instance {} --name {}` saves the \
+         instance once it exists",
+        shell_word(&new.project),
         shell_word(&new.instance),
-        shell_word(&new.zone)
+        shell_word(nickname)
     )
 }
 
@@ -542,11 +710,8 @@ pub(crate) fn ssh_timeout_error(
     let detail = last
         .map(|output| ssh_complaint(&output.stderr))
         .unwrap_or_default();
-    let err = if detail.is_empty() {
-        anyhow::anyhow!(headline)
-    } else {
-        anyhow::anyhow!(detail.join("\n")).context(headline)
-    };
+    let complaint = last.and_then(|output| Complaint::of(&[&output.stderr]));
+    let err = quoted_as(headline, &detail, complaint);
     Err::<(), _>(err)
         .hint(format!(
             "give it a minute, then run the lab setup with `hpds gcp update {nick}`, or connect \
@@ -866,6 +1031,39 @@ mod tests {
     }
 
     #[test]
+    fn an_update_that_reboots_is_expected_too() {
+        assert_eq!(
+            script_outcome(LabScript::Update, Some(0), false, false, "alpha").unwrap(),
+            SetupEnd::Finished
+        );
+        assert_eq!(
+            script_outcome(LabScript::Update, Some(255), true, false, "alpha").unwrap(),
+            SetupEnd::Rebooting
+        );
+    }
+
+    #[test]
+    fn failed_updates_name_the_update_and_rerun_it() {
+        let out = render_error(
+            &script_outcome(LabScript::Update, Some(1), true, false, "alpha").unwrap_err(),
+            false,
+        );
+        assert!(
+            out.contains("the update of `alpha` did not finish"),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains("rerun `hpds gcp update alpha`"),
+            "out was: {out}"
+        );
+        let out = render_error(
+            &script_outcome(LabScript::Update, Some(255), false, true, "alpha").unwrap_err(),
+            false,
+        );
+        assert!(out.contains("sshd"), "out was: {out}");
+    }
+
+    #[test]
     fn a_non_interactive_run_with_every_answer_has_nothing_missing() {
         assert!(missing_answers(true, true, true, false).is_none());
         assert!(missing_answers(true, true, false, true).is_none());
@@ -899,16 +1097,35 @@ mod tests {
 
     #[test]
     fn a_failed_create_saved_nothing_and_says_to_rerun_setup() {
-        let out = render_error(&create_failure(&gamma(), Some(1)), false);
+        let out = render_error(&create_failure(&gamma(), Some(1), QUOTA), false);
         assert!(out.contains("gamma-box"), "out was: {out}");
         assert!(out.contains("status 1"), "out was: {out}");
         assert!(out.contains("nothing was saved"), "out was: {out}");
         assert!(out.contains("hpds gcp setup"), "out was: {out}");
     }
 
+    const QUOTA: &str = "WARNING: You have selected a disk size of under [200GB].\n\
+        ERROR: (gcloud.compute.instances.create) Could not fetch resource:\n \
+        - Quota 'CPUS' exceeded.  Limit: 8.0 in region us-west1.\n";
+
+    #[test]
+    fn a_failed_create_quotes_gcloud_complaint() {
+        let out = render_error(&create_failure(&gamma(), Some(1), QUOTA), false);
+        assert!(
+            out.contains("caused by: Could not fetch resource:\n"),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains("- Quota 'CPUS' exceeded.  Limit: 8.0 in region us-west1."),
+            "out was: {out}"
+        );
+        assert!(!out.contains("WARNING"), "out was: {out}");
+        assert!(!out.contains("message above"), "out was: {out}");
+    }
+
     #[test]
     fn an_interrupted_create_says_how_to_check_and_save_it() {
-        let out = render_error(&create_failure(&gamma(), None), false);
+        let out = render_error(&create_failure(&gamma(), None, ""), false);
         assert!(out.contains("interrupted"), "out was: {out}");
         assert!(
             out.contains("gcloud compute instances list --project example-lab-analysis"),
@@ -956,21 +1173,175 @@ mod tests {
     }
 
     #[test]
-    fn the_create_announces_how_to_recover_from_an_interruption() {
-        let note = interrupt_note(&gamma());
+    fn the_create_announces_how_to_recover_from_an_interruption_in_one_line() {
+        let note = interrupt_note(&gamma(), "gamma");
+        assert_eq!(
+            note,
+            "if this is interrupted, `hpds gcp add --project example-lab-analysis \
+             --instance gamma-box --name gamma` saves the instance once it exists"
+        );
+    }
+
+    #[test]
+    fn the_interrupt_note_quotes_what_a_shell_would_split() {
+        let note = interrupt_note(&gamma(), "my box");
+        assert!(note.contains("--name 'my box'"), "note was: {note}");
+    }
+
+    fn demo(machine_type: &str) -> NewInstance {
+        NewInstance {
+            project: "demo-project".into(),
+            zone: "us-west1-c".into(),
+            instance: "alice-demo".into(),
+            machine_type: machine_type.into(),
+            disk_size_gb: 500,
+        }
+    }
+
+    #[test]
+    fn the_plan_summary_describes_a_known_machine_type() {
+        assert_eq!(
+            plan_summary(&demo("n2d-standard-32"), "demo", false),
+            "new instance alice-demo\n\
+             \x20 project   demo-project\n\
+             \x20 zone      us-west1-c\n\
+             \x20 machine   n2d-standard-32 (32 vCPUs, 128 GB memory)\n\
+             \x20 disk      500 GB, Ubuntu 24.04 LTS\n\
+             \x20 nickname  demo\n\
+             it is billed while it runs; stop it with `hpds gcp stop demo`"
+        );
+    }
+
+    #[test]
+    fn the_plan_summary_names_an_unknown_machine_type_alone() {
+        let summary = plan_summary(&demo("e2-standard-4"), "demo", false);
         assert!(
-            note.starts_with("if this is interrupted"),
-            "note was: {note}"
+            summary.contains("\n  machine   e2-standard-4\n"),
+            "summary was:\n{summary}"
+        );
+    }
+
+    /// `text` without its ANSI SGR sequences.
+    fn strip_ansi(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_plan_summary_styles_its_labels_only_with_color() {
+        let plain = plan_summary(&demo("n1-standard-8"), "demo", false);
+        assert!(!plain.contains('\x1b'), "summary was: {plain:?}");
+        let colored = plan_summary(&demo("n1-standard-8"), "demo", true);
+        assert!(
+            colored.contains(&crate::ui::paint(PLAN_LABEL_STYLE, "project", true)),
+            "summary was: {colored:?}"
+        );
+        assert_eq!(strip_ansi(&colored), plain);
+    }
+
+    #[test]
+    fn known_machine_types_are_described_in_plain_words() {
+        assert_eq!(
+            machine_description("n1-standard-8").as_deref(),
+            Some("8 vCPUs, 30 GB memory")
+        );
+        assert_eq!(
+            machine_description("n2d-highmem-16").as_deref(),
+            Some("16 vCPUs, 128 GB memory")
+        );
+        assert_eq!(machine_description("e2-standard-4"), None);
+    }
+
+    #[test]
+    fn the_machine_type_list_starts_with_the_default_and_ends_with_other() {
+        let choices = machine_type_choices();
+        let labels: Vec<String> = choices.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            labels,
+            [
+                "n1-standard-8: 8 vCPUs, 30 GB memory (default)",
+                "n2d-standard-16: 16 vCPUs, 64 GB memory",
+                "n2d-standard-32: 32 vCPUs, 128 GB memory",
+                "n2d-highmem-16: 16 vCPUs, 128 GB memory",
+                "Other...",
+            ]
         );
         assert!(
-            note.contains("gcloud compute instances list --project example-lab-analysis"),
-            "note was: {note}"
+            matches!(choices.first(), Some(MachineChoice::Known(first)) if first.name == DEFAULT_MACHINE_TYPE),
+            "choices were: {choices:?}"
+        );
+        assert_eq!(choices.last(), Some(&MachineChoice::Other));
+    }
+
+    #[test]
+    fn every_known_machine_type_is_a_valid_machine_type() {
+        for known in &KNOWN_MACHINE_TYPES {
+            assert_eq!(
+                validate_machine_type("--machine-type", known.name).unwrap(),
+                known.name
+            );
+        }
+    }
+
+    #[test]
+    fn every_setup_question_explains_itself() {
+        for help in [
+            PROJECT_HELP,
+            INSTANCE_NAME_HELP,
+            ZONE_HELP,
+            MACHINE_TYPE_HELP,
+            OTHER_MACHINE_TYPE_HELP,
+            DISK_SIZE_HELP,
+            NICKNAME_HELP,
+        ] {
+            assert!(!help.is_empty());
+            assert!(!help.contains('\n'), "help was: {help}");
+        }
+        for rule in [
+            "lowercase letters, digits, and hyphens",
+            "letter",
+            "63",
+            "does not end with a hyphen",
+        ] {
+            assert!(
+                INSTANCE_NAME_HELP.contains(rule),
+                "{rule}: {INSTANCE_NAME_HELP}"
+            );
+        }
+        assert!(INSTANCE_NAME_HELP.contains("<your-name>-<project>"));
+        assert!(
+            MACHINE_TYPE_HELP.contains("type to filter, ↑↓ to move, Enter to choose"),
+            "{MACHINE_TYPE_HELP}"
         );
         assert!(
-            note.contains(
-                "hpds gcp add --project example-lab-analysis --instance gamma-box --zone us-west1-c"
-            ),
-            "note was: {note}"
+            MACHINE_TYPE_HELP.contains("n2d types are not offered in every zone"),
+            "{MACHINE_TYPE_HELP}"
+        );
+        assert!(ZONE_HELP.contains(DEFAULT_ZONE), "{ZONE_HELP}");
+        assert!(ZONE_HELP.contains("Stanford"), "{ZONE_HELP}");
+        assert!(
+            DISK_SIZE_HELP.contains(&format!("{MIN_DISK_SIZE_GB} to {MAX_DISK_SIZE_GB}")),
+            "{DISK_SIZE_HELP}"
+        );
+        assert!(
+            NICKNAME_HELP.contains("hpds gcp ssh <NICK>"),
+            "{NICKNAME_HELP}"
+        );
+        assert!(
+            OTHER_MACHINE_TYPE_HELP.contains("gcloud compute machine-types list"),
+            "{OTHER_MACHINE_TYPE_HELP}"
         );
     }
 
@@ -1018,5 +1389,32 @@ mod tests {
         assert!(out.contains("hpds gcp ssh gamma"), "out was: {out}");
         let out = render_error(&ssh_timeout_error("gamma", 1, None), false);
         assert!(out.contains("hint:"), "out was: {out}");
+    }
+
+    #[test]
+    fn an_ssh_timeout_after_refusals_explains_the_stanford_network() {
+        let last = CommandOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: include_str!(
+                "../../tests/fixtures/tool-output/gcloud/compute-ssh-vpc-sc.stderr"
+            )
+            .into(),
+        };
+        let out = render_error(&ssh_timeout_error("gamma", 30, Some(&last)), false);
+        assert!(
+            out.contains(
+                "caused by: the Nero projects accept requests only from the Stanford network"
+            ),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains("hint: connect to the Stanford Full Traffic VPN"),
+            "out was: {out}"
+        );
+        assert!(
+            !out.contains("vpcServiceControlsUniqueIdentifier"),
+            "out was: {out}"
+        );
     }
 }

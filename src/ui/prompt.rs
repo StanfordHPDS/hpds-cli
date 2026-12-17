@@ -90,12 +90,19 @@ pub fn text(prompt: &str, default: &str) -> anyhow::Result<String> {
         .with_context(|| format!("could not read an answer to \"{prompt}\""))
 }
 
-/// Ask for a line of text with no default answer, for a value hpds cannot
-/// suggest; pressing enter answers with the empty string.
-pub fn text_no_default(prompt: &str) -> anyhow::Result<String> {
+/// Ask for a line of text with `help` shown below the prompt; `default`,
+/// when given, is offered and used when the user just hits enter, and
+/// otherwise pressing enter answers with the empty string.
+pub fn text_with_help(prompt: &str, default: Option<&str>, help: &str) -> anyhow::Result<String> {
     ensure_interactive(prompt)?;
-    with_prompt(|| inquire::Text::new(prompt).prompt())
-        .with_context(|| format!("could not read an answer to \"{prompt}\""))
+    with_prompt(|| {
+        let question = inquire::Text::new(prompt).with_help_message(help);
+        match default {
+            Some(default) => question.with_default(default).prompt(),
+            None => question.prompt(),
+        }
+    })
+    .with_context(|| format!("could not read an answer to \"{prompt}\""))
 }
 
 /// Ask a yes/no question. `default` is used as the highlighted answer.
@@ -110,6 +117,23 @@ pub fn select<T: Display>(prompt: &str, options: Vec<T>) -> anyhow::Result<T> {
     ensure_interactive(prompt)?;
     with_prompt(|| inquire::Select::new(prompt, options).prompt())
         .with_context(|| format!("could not read an answer to \"{prompt}\""))
+}
+
+/// Ask the user to pick exactly one of `options`, with `help` shown below
+/// the list in place of inquire's own key hints. The first option starts
+/// highlighted.
+pub fn select_with_help<T: Display>(
+    prompt: &str,
+    options: Vec<T>,
+    help: &str,
+) -> anyhow::Result<T> {
+    ensure_interactive(prompt)?;
+    with_prompt(|| {
+        inquire::Select::new(prompt, options)
+            .with_help_message(help)
+            .prompt()
+    })
+    .with_context(|| format!("could not read an answer to \"{prompt}\""))
 }
 
 /// Ask the user to pick any number of `options`, with the ones at
@@ -161,6 +185,18 @@ mod tests {
             !during.contains("[1/15] system libraries (apt)"),
             "the spinner must not draw over a prompt, drawn was: {during:?}"
         );
+    }
+
+    #[test]
+    fn prompts_with_help_refuse_while_capturing() {
+        let (result, _) =
+            crate::ui::capture(|| text_with_help("Zone", Some("us-west1-c"), "where it runs"));
+        let out = render_error(&result.unwrap_err(), false);
+        assert!(out.contains("Zone"), "out was: {out}");
+        let (result, _) =
+            crate::ui::capture(|| select_with_help("Machine type", vec!["a", "b"], "pick one"));
+        let out = render_error(&result.unwrap_err(), false);
+        assert!(out.contains("Machine type"), "out was: {out}");
     }
 
     #[test]

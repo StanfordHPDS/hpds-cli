@@ -212,7 +212,7 @@ pub fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Git(args) => git::run(args),
         Command::Repo(args) => repo::run(args, &global),
         Command::Inbox(args) => inbox::run(args),
-        Command::Gcp(args) => gcp::run(args),
+        Command::Gcp(args) => gcp::run(args, &global),
         Command::Audit(args) => audit::run(args, &global),
         Command::Config(args) => config::run(args, &global),
         Command::Completions(args) => completions::run(args),

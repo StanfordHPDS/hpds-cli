@@ -4,7 +4,7 @@ expression: "help_output(& [\"gcp\", \"update\", \"--help\"])"
 ---
 Update the lab software on a saved GCP VM instance
 
-Runs the lab's update script (`update.sh` from the StanfordHPDS/gcp_setup_script releases) on the instance through `gcloud compute ssh`, showing its output as it goes. The script's full log is ~/hpds-setup.log on the instance, and its next steps say whether a reboot is pending. A stopped instance is offered a start first, and a suspended one a resume. Without a nickname, pick one of the saved instances.
+Runs the lab's update script (`update.sh` from the StanfordHPDS/gcp_setup_script releases) on the instance through `gcloud compute ssh`, showing the script's steps as they finish. The script's full log is ~/hpds-setup.log on the instance. When the script reboots the instance to finish the system updates, hpds waits for it to come back and reads that log to say whether every step succeeded. A stopped instance is offered a start first, and a suspended one a resume. Without a nickname, pick one of the saved instances.
 
 Usage: hpds gcp update [OPTIONS] [NICK]
 

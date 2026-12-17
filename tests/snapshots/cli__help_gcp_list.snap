@@ -4,7 +4,7 @@ expression: "help_output(& [\"gcp\", \"list\", \"--help\"])"
 ---
 List saved GCP VM instances with their status
 
-Shows every saved nickname with its instance, zone, project, and the status gcloud reports (RUNNING, TERMINATED, ...). NOT_CREATED means the instance no longer exists; UNAVAILABLE means gcloud could not say, and the reason is printed after the table. Saved entries are listed even when gcloud is not logged in. --format json prints the same rows for scripts.
+Shows every saved nickname with its instance, zone, project, and the status gcloud reports (RUNNING, TERMINATED, ...). NOT_CREATED means the instance no longer exists; UNAVAILABLE means gcloud could not say, and the reason is printed after the table. The gcloud login is checked first: when it does not work, hpds offers to run `gcloud auth login`, or outside an interactive terminal stops with an error before listing anything. --format json prints the same rows for scripts.
 
 Usage: hpds gcp list [OPTIONS]
 

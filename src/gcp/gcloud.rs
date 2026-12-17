@@ -144,7 +144,9 @@ fn first_complaint(stderr: &str) -> Option<String> {
 
 /// Up to `max` non-empty, trimmed lines of gcloud's stderr, starting at its
 /// first `ERROR:` line (or, without one, its first non-empty line). The
-/// first line loses the `ERROR: (gcloud.command)` prefix.
+/// first line loses the `ERROR: (gcloud.command)` prefix, and every line
+/// the identifier of a VPC Service Controls refusal; a line left empty
+/// does not count toward `max`.
 pub(crate) fn complaint_lines(stderr: &str, max: usize) -> Vec<String> {
     let lines: Vec<&str> = stderr
         .lines()
@@ -156,7 +158,10 @@ pub(crate) fn complaint_lines(stderr: &str, max: usize) -> Vec<String> {
         .position(|line| line.starts_with("ERROR:"))
         .unwrap_or(0);
     let mut out: Vec<String> = Vec::new();
-    for (index, line) in lines.iter().skip(start).take(max).enumerate() {
+    for (index, line) in lines.iter().skip(start).enumerate() {
+        if out.len() >= max {
+            break;
+        }
         let line = if index == 0 {
             let line = line.strip_prefix("ERROR:").map_or(*line, str::trim_start);
             line.strip_prefix("(gcloud")
@@ -165,11 +170,79 @@ pub(crate) fn complaint_lines(stderr: &str, max: usize) -> Vec<String> {
         } else {
             line
         };
+        let line = without_vpc_sc_identifier(line);
         if !line.is_empty() {
-            out.push(line.to_string());
+            out.push(line);
         }
     }
     out
+}
+
+/// The label of the long identifier gcloud appends to a VPC Service
+/// Controls refusal, in lower case.
+const VPC_SC_IDENTIFIER: &str = "vpcservicecontrolsuniqueidentifier";
+
+/// `line` without the identifier gcloud appends to a VPC Service Controls
+/// refusal, which says nothing to a reader: the label, its token, and the
+/// space around them go, and whatever follows stays.
+fn without_vpc_sc_identifier(line: &str) -> String {
+    // ASCII lowercasing keeps every byte offset of `line`.
+    let Some(at) = line.to_ascii_lowercase().find(VPC_SC_IDENTIFIER) else {
+        return line.to_string();
+    };
+    let before = line.get(..at).unwrap_or_default().trim_end();
+    let after = line.get(at + VPC_SC_IDENTIFIER.len()..).unwrap_or_default();
+    let token = after.strip_prefix(':').unwrap_or(after).trim_start();
+    let rest = token
+        .find(char::is_whitespace)
+        .and_then(|end| token.get(end..))
+        .unwrap_or_default()
+        .trim_start();
+    match (before.is_empty(), rest.is_empty()) {
+        (true, _) => rest.to_string(),
+        (false, true) => before.to_string(),
+        (false, false) => format!("{before} {rest}"),
+    }
+}
+
+/// A gcloud complaint hpds recognizes and explains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Complaint {
+    /// VPC Service Controls refused the request because it came from
+    /// outside the network the project accepts requests from.
+    OutsideNetwork,
+}
+
+impl Complaint {
+    /// The complaint `lines` make, when hpds recognizes it.
+    pub(crate) fn of<S: AsRef<str>>(lines: &[S]) -> Option<Complaint> {
+        lines
+            .iter()
+            .any(|line| {
+                let line = line.as_ref().to_ascii_lowercase();
+                line.contains("prohibited by organization's policy")
+                    || line.contains(VPC_SC_IDENTIFIER)
+            })
+            .then_some(Complaint::OutsideNetwork)
+    }
+
+    /// What the complaint means, in one line.
+    pub(crate) fn meaning(self) -> &'static str {
+        match self {
+            Complaint::OutsideNetwork => {
+                "the Nero projects accept requests only from the Stanford network"
+            }
+        }
+    }
+
+    /// What to do about it.
+    pub(crate) fn hint(self) -> &'static str {
+        match self {
+            Complaint::OutsideNetwork => {
+                "connect to the Stanford Full Traffic VPN (or run hpds from a Nero VM), then retry"
+            }
+        }
+    }
 }
 
 /// The first non-empty line of `gcloud auth list --format=value(account)`.
@@ -229,39 +302,80 @@ impl<'a> Gcloud<'a> {
         command
     }
 
-    /// Run gcloud with `args`, handing its stdout to `on_output` as it
-    /// arrives; stdin and stderr stay attached to the terminal.
+    /// Run gcloud with `args` with its output captured and no input, for a
+    /// command whose output is shown only when it fails. Returns its exit
+    /// status, so a caller can tell an interruption from a failure, with
+    /// the output.
+    pub(crate) fn run_captured(
+        &self,
+        args: &[&str],
+    ) -> anyhow::Result<(std::process::ExitStatus, CommandOutput)> {
+        let output = self
+            .command(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .with_context(|| spawn_failure(args))
+            .hint(spawn_hint())?;
+        Ok((output.status, CommandOutput::from(&output)))
+    }
+
+    /// Run gcloud with `args`, handing its stdout and stderr to `on_output`
+    /// as they arrive; stdin stays attached to the terminal.
     ///
     /// For a command the user watches while hpds reads its output too:
-    /// `on_output` gets every chunk in order, as soon as gcloud writes it,
-    /// and is expected to show it. Returns gcloud's exit status. A failure
-    /// to read the output stops the reading but still waits for gcloud.
+    /// `on_output` gets every chunk of each pipe in order, as soon as gcloud
+    /// writes it, and is expected to show it. Each pipe is drained by its
+    /// own thread, so gcloud never blocks on a full pipe while the other
+    /// is read, and `on_output` runs on the calling thread. Returns gcloud's
+    /// exit status. A failure to read a pipe stops reading that pipe but
+    /// still waits for gcloud.
     pub(crate) fn run_watching(
         &self,
         args: &[&str],
-        mut on_output: impl FnMut(&[u8]),
+        mut on_output: impl FnMut(Pipe, &[u8]),
     ) -> anyhow::Result<std::process::ExitStatus> {
         let mut child = self
             .command(args)
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .with_context(|| spawn_failure(args))
             .hint(spawn_hint())?;
-        if let Some(mut stdout) = child.stdout.take() {
-            let mut buffer = [0u8; 8192];
-            loop {
-                match std::io::Read::read(&mut stdout, &mut buffer) {
-                    Ok(0) => break,
-                    Ok(read) => on_output(buffer.get(..read).unwrap_or_default()),
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
+        let mut pipes: Vec<(Pipe, Box<dyn std::io::Read + Send>)> = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            pipes.push((Pipe::Stdout, Box::new(stdout)));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            pipes.push((Pipe::Stderr, Box::new(stderr)));
+        }
+        let (sender, receiver) = std::sync::mpsc::channel::<(Pipe, Vec<u8>)>();
+        let started = std::thread::scope(|scope| -> std::io::Result<()> {
+            for (pipe, reader) in pipes {
+                let sender = sender.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("gcloud-output".into())
+                    .spawn_scoped(scope, move || forward(pipe, reader, &sender));
+                if let Err(err) = spawned {
+                    // Nobody would drain the remaining pipes, so gcloud
+                    // could block on one forever; stop it instead.
+                    let _ = child.kill();
+                    return Err(err);
                 }
             }
-        }
-        child
+            drop(sender);
+            for (pipe, chunk) in receiver.iter() {
+                on_output(pipe, &chunk);
+            }
+            Ok(())
+        });
+        let status = child
             .wait()
             .with_context(|| format!("could not wait for `gcloud {}`", args.join(" ")))
-            .hint("check whether the command finished on the instance, then retry")
+            .hint("check whether the command finished on the instance, then retry")?;
+        started
+            .with_context(|| format!("could not read the output of `gcloud {}`", args.join(" ")))
+            .hint("check whether the command finished on the instance, then retry")?;
+        Ok(status)
     }
 
     /// Probe gcloud's credentials: an active account must exist and be able
@@ -322,6 +436,12 @@ impl<'a> Gcloud<'a> {
     /// Every project the active account can see.
     pub(crate) fn projects(&self) -> anyhow::Result<Vec<Project>> {
         let output = self.run(&["projects", "list", "--format=json"])?;
+        if !output.success && Complaint::of(&[&output.stderr]).is_some() {
+            return Err(quoted_failure(
+                "`gcloud projects list` failed".to_string(),
+                &output.stderr,
+            ));
+        }
         if !output.success {
             return Err(command_failure("`gcloud projects list` failed", &output)).hint(
                 "check which projects your account can see with `gcloud projects list`, then retry",
@@ -342,6 +462,12 @@ impl<'a> Gcloud<'a> {
             "--format=json",
         ])?;
         if !output.success {
+            if Complaint::of(&[&output.stderr]).is_some() {
+                return Err(quoted_failure(
+                    format!("`gcloud compute instances list` failed for project `{project}`"),
+                    &output.stderr,
+                ));
+            }
             if listing::compute_api_disabled(&output.stderr) {
                 return Err(command_failure(
                     &format!(
@@ -359,6 +485,74 @@ impl<'a> Gcloud<'a> {
         }
         listing::parse_instances(&output.stdout)
             .hint("update the Google Cloud CLI with `gcloud components update`, then retry")
+    }
+}
+
+/// Which of a watched command's output pipes a chunk came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pipe {
+    /// Its standard output.
+    Stdout,
+    /// Its standard error.
+    Stderr,
+}
+
+/// Send everything `reader` yields, chunk by chunk and tagged with
+/// `pipe`, until it ends, fails, or nobody is listening.
+fn forward(
+    pipe: Pipe,
+    mut reader: impl std::io::Read,
+    sender: &std::sync::mpsc::Sender<(Pipe, Vec<u8>)>,
+) {
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                let chunk = buffer.get(..read).unwrap_or_default().to_vec();
+                if sender.send((pipe, chunk)).is_err() {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// The error for a gcloud command that failed: `headline`, caused by the
+/// first lines of gcloud's complaint on `stderr` (see [`complaint_lines`]),
+/// when it made one.
+pub(crate) fn quoted_failure(headline: String, stderr: &str) -> anyhow::Error {
+    quoted_as(
+        headline,
+        &complaint_lines(stderr, 3),
+        Complaint::of(&[stderr]),
+    )
+}
+
+/// The error for a gcloud command that failed: `headline`, caused by
+/// gcloud's complaint `detail`, when it made one. A `complaint` hpds
+/// recognized, classified from gcloud's whole output, adds what it means as
+/// the last cause, with a hint that wins over any the caller attaches.
+pub(crate) fn quoted_as(
+    headline: String,
+    detail: &[String],
+    complaint: Option<Complaint>,
+) -> anyhow::Error {
+    let meaning = complaint.map(|complaint| {
+        Err::<(), _>(anyhow::anyhow!(complaint.meaning()))
+            .hint(complaint.hint())
+            .unwrap_err()
+    });
+    let cause = match (meaning, detail.is_empty()) {
+        (meaning, true) => meaning,
+        (Some(meaning), false) => Some(meaning.context(detail.join("\n"))),
+        (None, false) => Some(anyhow::anyhow!(detail.join("\n"))),
+    };
+    match cause {
+        Some(cause) => cause.context(headline),
+        None => anyhow::anyhow!(headline),
     }
 }
 
@@ -933,24 +1127,97 @@ mod tests {
         assert!(status.success());
     }
 
+    /// What `run_watching` handed over, by pipe.
+    #[cfg(unix)]
+    fn watch(path: &std::path::Path) -> (std::process::ExitStatus, String, String) {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let status = Gcloud::new(program(path), &crate::install::SystemRunner)
+            .run_watching(&["compute", "ssh"], |pipe, chunk| match pipe {
+                Pipe::Stdout => stdout.extend_from_slice(chunk),
+                Pipe::Stderr => stderr.extend_from_slice(chunk),
+            })
+            .unwrap();
+        (
+            status,
+            String::from_utf8(stdout).unwrap(),
+            String::from_utf8(stderr).unwrap(),
+        )
+    }
+
     #[cfg(unix)]
     #[test]
-    fn run_watching_hands_over_stdout_and_keeps_the_exit_code() {
+    fn run_watching_hands_over_stdout_and_stderr_and_keeps_the_exit_code() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gcloud");
         crate::tools::test_support::write_executable_shim(
             &path,
-            "#!/bin/sh\nprintf 'step one... '\nprintf 'done\\n%s\\n' \"$*\"\nexit 7\n",
+            "#!/bin/sh\nprintf 'step one... '\necho 'Updating project ssh metadata...done.' >&2\n\
+             printf 'done\\n%s\\n' \"$*\"\necho 'E: boom' >&2\nexit 7\n",
         );
-        let mut seen = Vec::new();
-        let status = Gcloud::new(program(&path), &crate::install::SystemRunner)
-            .run_watching(&["compute", "ssh"], |chunk| seen.extend_from_slice(chunk))
-            .unwrap();
+        let (status, stdout, stderr) = watch(&path);
         assert_eq!(status.code(), Some(7));
-        assert_eq!(
-            String::from_utf8(seen).unwrap(),
-            "step one... done\ncompute ssh\n"
+        assert_eq!(stdout, "step one... done\ncompute ssh\n");
+        assert_eq!(stderr, "Updating project ssh metadata...done.\nE: boom\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_watching_drains_both_pipes_without_blocking_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gcloud");
+        // Far more than a pipe buffer on stderr before stdout says
+        // anything, then far more on stdout: a reader that waits on one
+        // pipe while the other fills would hang here.
+        crate::tools::test_support::write_executable_shim(
+            &path,
+            "#!/bin/sh\ni=0\nwhile [ $i -lt 4000 ]; do\n  echo 'stderr line of some length to fill the pipe' >&2\n  i=$((i + 1))\ndone\n\
+             i=0\nwhile [ $i -lt 4000 ]; do\n  echo 'stdout line of some length to fill the pipe'\n  i=$((i + 1))\ndone\nexit 0\n",
         );
+        let (status, stdout, stderr) = watch(&path);
+        assert!(status.success());
+        assert_eq!(stdout.lines().count(), 4000);
+        assert_eq!(stderr.lines().count(), 4000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_captured_keeps_the_output_and_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gcloud");
+        crate::tools::test_support::write_executable_shim(
+            &path,
+            "#!/bin/sh\nread answer || echo 'no input' >&2\necho 'Created [x].'\n\
+             echo 'ERROR: (gcloud.compute.instances.create) quota' >&2\nexit 2\n",
+        );
+        let (status, output) = Gcloud::new(program(&path), &crate::install::SystemRunner)
+            .run_captured(&["compute", "instances", "create"])
+            .unwrap();
+        assert_eq!(status.code(), Some(2));
+        assert!(!output.success);
+        assert_eq!(output.stdout, "Created [x].\n");
+        assert_eq!(
+            output.stderr,
+            "no input\nERROR: (gcloud.compute.instances.create) quota\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_captured_of_a_missing_program_is_an_error_with_a_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = Gcloud::new(
+            program(&dir.path().join("no-such-gcloud")),
+            &crate::install::SystemRunner,
+        )
+        .run_captured(&["compute", "instances", "create"])
+        .unwrap_err();
+        let out = render_error(&err, false);
+        assert!(
+            out.contains("gcloud compute instances create"),
+            "out was: {out}"
+        );
+        assert!(out.contains("hint:"), "out was: {out}");
     }
 
     #[cfg(unix)]
@@ -961,7 +1228,7 @@ mod tests {
             program(&dir.path().join("no-such-gcloud")),
             &crate::install::SystemRunner,
         )
-        .run_watching(&["compute", "ssh"], |_| {})
+        .run_watching(&["compute", "ssh"], |_, _| {})
         .unwrap_err();
         let out = render_error(&err, false);
         assert!(out.contains("gcloud compute ssh"), "out was: {out}");
@@ -1027,6 +1294,142 @@ mod tests {
         let out = render_error(&gcloud(&runner).instances("nope").unwrap_err(), false);
         assert!(out.contains("project nope not found"), "out was: {out}");
         assert!(out.contains("hint:"), "out was: {out}");
+    }
+
+    const VPC_SC: &str =
+        include_str!("../../tests/fixtures/tool-output/gcloud/instances-describe-vpc-sc.stderr");
+
+    #[test]
+    fn the_complaint_drops_the_vpc_service_controls_identifier() {
+        assert_eq!(
+            complaint_lines(VPC_SC, 3),
+            [
+                "Could not fetch resource:",
+                "- Request is prohibited by organization's policy."
+            ]
+        );
+        let alone = "ERROR: (gcloud.compute.ssh) Request is prohibited by organization's policy.\n\
+            vpcServiceControlsUniqueIdentifier: Ex4mpleSynthet1c\n";
+        assert_eq!(
+            complaint_lines(alone, 3),
+            ["Request is prohibited by organization's policy."]
+        );
+    }
+
+    #[test]
+    fn dropping_the_identifier_keeps_what_follows_it() {
+        let stderr =
+            include_str!("../../tests/fixtures/tool-output/gcloud/instances-stop-vpc-sc.stderr");
+        let lines = complaint_lines(stderr, 3);
+        assert_eq!(lines.len(), 2, "lines were: {lines:?}");
+        assert!(
+            lines[1].starts_with(
+                "- Request is prohibited by organization's policy. This command is authenticated as alice-example@example.org"
+            ),
+            "lines were: {lines:?}"
+        );
+        assert!(
+            lines[1].ends_with("specified by the [core/account] property."),
+            "lines were: {lines:?}"
+        );
+        assert_eq!(
+            complaint_lines(
+                "ERROR: \u{130} vpcServiceControlsUniqueIdentifier: Ex4mple tail\n",
+                3
+            ),
+            ["\u{130} tail"]
+        );
+    }
+
+    #[test]
+    fn a_line_holding_only_the_identifier_takes_no_slot() {
+        let stderr = "ERROR: (gcloud.compute.instances.describe) Could not fetch resource:\n\
+            vpcServiceControlsUniqueIdentifier: Ex4mple\n\
+             - second\n\
+             - third\n";
+        assert_eq!(
+            complaint_lines(stderr, 3),
+            ["Could not fetch resource:", "- second", "- third"]
+        );
+    }
+
+    #[test]
+    fn a_refusal_named_only_by_its_identifier_is_still_explained() {
+        let stderr = "ERROR: (gcloud.compute.instances.start) Could not fetch resource:\n\
+             - Request violates VPC Service Controls. vpcServiceControlsUniqueIdentifier: Ex4mple\n";
+        let out = render_error(
+            &quoted_failure("could not start `alpha`".into(), stderr),
+            false,
+        );
+        assert!(
+            out.contains(
+                "caused by: the Nero projects accept requests only from the Stanford network"
+            ),
+            "out was: {out}"
+        );
+        assert!(out.contains("Stanford Full Traffic VPN"), "out was: {out}");
+        assert!(!out.contains("Ex4mple"), "out was: {out}");
+    }
+
+    #[test]
+    fn a_refused_project_listing_explains_the_stanford_network() {
+        let runner = ScriptedRunner::default()
+            .answer("gcloud projects list --format=json", vec![failed(VPC_SC)]);
+        let out = render_error(&gcloud(&runner).projects().unwrap_err(), false);
+        assert!(
+            out.contains("`gcloud projects list` failed"),
+            "out was: {out}"
+        );
+        assert!(out.contains("Stanford network"), "out was: {out}");
+        assert!(out.contains("Stanford Full Traffic VPN"), "out was: {out}");
+        assert!(
+            !out.contains("vpcServiceControlsUniqueIdentifier"),
+            "out was: {out}"
+        );
+    }
+
+    #[test]
+    fn a_vpc_service_controls_refusal_is_recognized() {
+        assert_eq!(
+            Complaint::of(&complaint_lines(VPC_SC, 3)),
+            Some(Complaint::OutsideNetwork)
+        );
+        assert_eq!(
+            Complaint::of(&["Could not fetch resource:", "- Quota exceeded."]),
+            None
+        );
+        assert_eq!(Complaint::of::<&str>(&[]), None);
+    }
+
+    #[test]
+    fn a_quoted_refusal_explains_the_stanford_network() {
+        let err = Err::<(), _>(quoted_failure("could not start `alpha`".into(), VPC_SC))
+            .hint("fix what gcloud reports, then retry with `hpds gcp start alpha`")
+            .unwrap_err();
+        let out = render_error(&err, false);
+        assert_eq!(
+            out,
+            "error: could not start `alpha`\n\
+             caused by: Could not fetch resource:\n\
+             - Request is prohibited by organization's policy.\n\
+             caused by: the Nero projects accept requests only from the Stanford network\n\
+             hint: connect to the Stanford Full Traffic VPN (or run hpds from a Nero VM), then retry"
+        );
+    }
+
+    #[test]
+    fn a_refused_instance_listing_explains_the_stanford_network() {
+        let runner = ScriptedRunner::default().answer(
+            "gcloud compute instances list --project nope --format=json",
+            vec![failed(VPC_SC)],
+        );
+        let out = render_error(&gcloud(&runner).instances("nope").unwrap_err(), false);
+        assert!(out.contains("Stanford network"), "out was: {out}");
+        assert!(out.contains("Stanford Full Traffic VPN"), "out was: {out}");
+        assert!(
+            !out.contains("vpcServiceControlsUniqueIdentifier"),
+            "out was: {out}"
+        );
     }
 
     #[test]

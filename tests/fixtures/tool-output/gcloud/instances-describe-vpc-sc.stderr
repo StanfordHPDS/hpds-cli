@@ -1,0 +1,2 @@
+ERROR: (gcloud.compute.instances.describe) Could not fetch resource:
+ - Request is prohibited by organization's policy. vpcServiceControlsUniqueIdentifier: Ex4mpleSynthet1cIdent1fierQwErTyUiOpAsDfGhJkLzXcVbNm0123456789AbCdEfGhIjKlMnOpQr

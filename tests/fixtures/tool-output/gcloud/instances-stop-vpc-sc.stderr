@@ -1,0 +1,2 @@
+ERROR: (gcloud.compute.instances.stop) Could not fetch resource:
+ - Request is prohibited by organization's policy. vpcServiceControlsUniqueIdentifier: Ex4mpleSynthet1cIdent1fierPoIuYtReWqLkJhGfDsAmNbVcXz5647382910QwErTyUiOp This command is authenticated as alice-example@example.org using the credentials in /home/alice-example/.config/gcloud/legacy_credentials/alice-example@example.org/adc.json, specified by the [core/account] property.
