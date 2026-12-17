@@ -8,7 +8,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use anyhow::Context;
 use rayon::prelude::*;
 
-use crate::gcp::create::{self, NewInstance, RebootWatch, SetupEnd};
+use crate::gcp::create::{self, MachineChoice, NewInstance, RebootWatch, SetupEnd};
 use crate::gcp::gcloud::{self, Gcloud, GcloudState};
 use crate::gcp::listing::{self, InstanceChoice};
 use crate::gcp::registry::{self, Registry, ReplaceStep, SavedInstance};
@@ -16,6 +16,8 @@ use crate::gcp::remote::{self, Action, LabScript, Power, ReadyStep};
 use crate::gcp::table::{self, StatusRow};
 use crate::install::{SystemRunner, shell_word};
 use crate::ui::{self, HintExt};
+
+use super::GlobalArgs;
 
 #[derive(Debug, Args)]
 pub struct GcpArgs {
@@ -33,11 +35,13 @@ pub enum GcpCommand {
     /// otherwise), saves it under a nickname, waits until it accepts ssh
     /// connections, and runs the lab's setup script (`setup.sh` from the
     /// StanfordHPDS/gcp_setup_script releases) on it, showing the script's
-    /// output as it goes. It shows the create command and asks before
-    /// creating anything, since the instance is billed until it is stopped
-    /// or deleted. Flags answer the matching questions; --yes uses the
-    /// defaults for the rest and skips the confirmation, and --plan prints
-    /// the create command and exits without creating anything. Outside an
+    /// output as it goes. It shows a short summary of the new instance and
+    /// asks before creating anything, since the instance is billed until it
+    /// is stopped or deleted. Flags answer the matching questions; --yes
+    /// uses the defaults for the rest and skips the confirmation, --plan
+    /// prints the summary and the full `gcloud` create command and exits
+    /// without creating anything, and --verbose also shows the create
+    /// command before running it. Outside an
     /// interactive terminal, --project, --instance, and --yes (or --plan)
     /// are required. The instance is saved as soon as it exists, so a setup
     /// that does not finish can be finished with `hpds gcp update`. The
@@ -164,7 +168,7 @@ pub struct SetupArgs {
     #[arg(short = 'y', long)]
     pub yes: bool,
 
-    /// Print the create command and exit without creating anything
+    /// Print the summary and the create command and exit without creating anything
     #[arg(long)]
     pub plan: bool,
 }
@@ -225,9 +229,9 @@ pub struct UpdateArgs {
     pub nickname: Option<String>,
 }
 
-pub fn run(args: GcpArgs) -> anyhow::Result<()> {
+pub fn run(args: GcpArgs, global: &GlobalArgs) -> anyhow::Result<()> {
     match args.command {
-        GcpCommand::Setup(args) => setup(args),
+        GcpCommand::Setup(args) => setup(args, global.verbose),
         GcpCommand::Add(args) => add(args),
         GcpCommand::Remove(args) => remove(args),
         GcpCommand::List(args) => list(args),
@@ -561,13 +565,14 @@ fn update(args: UpdateArgs) -> anyhow::Result<()> {
 }
 
 /// `hpds gcp setup`: resolve the new instance's settings from flags and
-/// prompts, show the create command and confirm, create the instance, save
-/// it, wait for ssh, and run the lab setup script on it.
+/// prompts, show a summary of the instance and confirm, create the
+/// instance, save it, wait for ssh, and run the lab setup script on it.
+/// The full create command is shown with `--plan`, or with `verbose`.
 ///
 /// Nothing is saved until the instance exists. Once it does it is saved
 /// right away, so when a later step fails the error can point at `hpds gcp
 /// update` (which runs the same server setup) and `hpds gcp ssh`.
-fn setup(args: SetupArgs) -> anyhow::Result<()> {
+fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
     let path = Registry::path()?;
     // Fail on an unusable registry before any gcloud call; it is read
     // again before creating and before saving.
@@ -611,33 +616,40 @@ fn setup(args: SetupArgs) -> anyhow::Result<()> {
     if !args.plan || project_flag.is_none() {
         preflight(&gcloud)?;
     }
-    let project = match project_flag {
-        Some(project) => project,
-        None => pick_project(&gcloud)?,
-    };
-    let instance = match instance_flag {
-        Some(instance) => instance,
-        None => ask_until_valid("Instance name", None, |raw| {
-            create::validate_instance_name("the instance name", raw)
-        })?,
-    };
     // --yes takes the defaults; otherwise a session that can prompt asks,
     // offering them.
     let ask = can_prompt && !args.yes;
+    let suggested = ask
+        && (zone_flag.is_none()
+            || machine_type_flag.is_none()
+            || args.disk_size.is_none()
+            || name_flag.is_none());
+    if let Some(intro) = setup_intro(project_flag.is_none(), instance_flag.is_none(), suggested) {
+        ui::println(intro);
+    }
+    let project = match project_flag {
+        Some(project) => project,
+        None => pick_project(&gcloud, Some(create::PROJECT_HELP))?,
+    };
+    let instance = match instance_flag {
+        Some(instance) => instance,
+        None => ask_until_valid("Instance name", None, create::INSTANCE_NAME_HELP, |raw| {
+            create::validate_instance_name("the instance name", raw)
+        })?,
+    };
     let zone = match zone_flag {
         Some(zone) => zone,
-        None if ask => ask_until_valid("Zone", Some(create::DEFAULT_ZONE), |raw| {
-            create::validate_zone("the zone", raw)
-        })?,
+        None if ask => ask_until_valid(
+            "Zone",
+            Some(create::DEFAULT_ZONE),
+            create::ZONE_HELP,
+            |raw| create::validate_zone("the zone", raw),
+        )?,
         None => create::DEFAULT_ZONE.to_string(),
     };
     let machine_type = match machine_type_flag {
         Some(machine_type) => machine_type,
-        None if ask => {
-            ask_until_valid("Machine type", Some(create::DEFAULT_MACHINE_TYPE), |raw| {
-                create::validate_machine_type("the machine type", raw)
-            })?
-        }
+        None if ask => ask_machine_type()?,
         None => create::DEFAULT_MACHINE_TYPE.to_string(),
     };
     let disk_size_gb = match args.disk_size {
@@ -645,6 +657,7 @@ fn setup(args: SetupArgs) -> anyhow::Result<()> {
         None if ask => ask_until_valid(
             "Disk size in GB",
             Some(&create::DEFAULT_DISK_SIZE_GB.to_string()),
+            create::DISK_SIZE_HELP,
             |raw| {
                 create::parse_disk_size(raw)
                     .map_err(|reason| anyhow::anyhow!("the disk size {:?} {reason}", raw.trim()))
@@ -655,7 +668,12 @@ fn setup(args: SetupArgs) -> anyhow::Result<()> {
     // A valid instance name is always a valid nickname.
     let nickname = match name_flag {
         Some(name) => name,
-        None if ask => ask_until_valid("Nickname", Some(&instance), registry::validate_nickname)?,
+        None if ask => ask_until_valid(
+            "Nickname",
+            Some(&instance),
+            create::NICKNAME_HELP,
+            registry::validate_nickname,
+        )?,
         None => instance.clone(),
     };
 
@@ -670,7 +688,7 @@ fn setup(args: SetupArgs) -> anyhow::Result<()> {
     let create_args = create::create_args(&new);
     if args.plan {
         // The plan is what was asked for, so --quiet does not hide it.
-        show_plan(&new, &nickname, &create_args, ui::data);
+        show_plan(&new, &nickname, Some(&create_args), ui::data);
         ui::data(
             "--plan: nothing was created; run the same command without --plan to create it, \
              adding --yes when it runs outside an interactive terminal",
@@ -685,7 +703,7 @@ fn setup(args: SetupArgs) -> anyhow::Result<()> {
     };
     // The confirmation needs the plan on screen, even under --quiet.
     let print: fn(&str) = if args.yes { ui::println } else { ui::data };
-    show_plan(&new, &nickname, &create_args, print);
+    show_plan(&new, &nickname, verbose.then_some(&create_args[..]), print);
     if !args.yes
         && !ui::confirm(
             "Create this instance now? It is billed until you stop or delete it",
@@ -750,22 +768,26 @@ fn setup(args: SetupArgs) -> anyhow::Result<()> {
 /// The line that opens `hpds gcp setup`'s questions, if any will be asked:
 /// `project` and `instance` say whether those two will be asked, and
 /// `suggested` whether any question offering a suggestion will be.
-fn setup_intro(_project: bool, _instance: bool, _suggested: bool) -> Option<&'static str> {
-    None
+fn setup_intro(project: bool, instance: bool, suggested: bool) -> Option<&'static str> {
+    if suggested {
+        Some("A few questions about the new instance. Press Enter to keep the suggestion.")
+    } else if project || instance {
+        Some("A few questions about the new instance.")
+    } else {
+        None
+    }
 }
 
-/// Ask `prompt` (offering `default`, if any) until `check` accepts the
-/// answer, warning about each answer it refuses.
+/// Ask `prompt` (offering `default`, if any, and showing `help`) until
+/// `check` accepts the answer, warning about each answer it refuses.
 fn ask_until_valid<T>(
     prompt: &str,
     default: Option<&str>,
+    help: &str,
     check: impl Fn(&str) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     loop {
-        let answer = match default {
-            Some(default) => ui::text(prompt, default)?,
-            None => ui::text_no_default(prompt)?,
-        };
+        let answer = ui::text_with_help(prompt, default, help)?;
         match check(&answer) {
             Ok(value) => return Ok(value),
             Err(err) => ui::warn(&format!("{err:#}")),
@@ -773,14 +795,32 @@ fn ask_until_valid<T>(
     }
 }
 
-/// Print what `hpds gcp setup` is about to create and the create command
-/// with `print`.
-fn show_plan(new: &NewInstance, nickname: &str, create_args: &[String], print: fn(&str)) {
-    print(&format!(
-        "new instance `{}` in {}, project {}: {} with a {} GB Ubuntu 24.04 LTS disk, saved as `{nickname}`",
-        new.instance, new.zone, new.project, new.machine_type, new.disk_size_gb
-    ));
-    print(&create::render_command(create_args));
+/// Pick the machine type from the known ones, the default first, or type
+/// another, which is asked until it passes the machine type check.
+fn ask_machine_type() -> anyhow::Result<String> {
+    let choice = ui::select_with_help(
+        "Machine type",
+        create::machine_type_choices(),
+        create::MACHINE_TYPE_HELP,
+    )?;
+    match choice {
+        MachineChoice::Known(known) => Ok(known.name.to_string()),
+        MachineChoice::Other => ask_until_valid(
+            "Machine type",
+            None,
+            create::OTHER_MACHINE_TYPE_HELP,
+            |raw| create::validate_machine_type("the machine type", raw),
+        ),
+    }
+}
+
+/// Print a summary of what `hpds gcp setup` is about to create with
+/// `print`, followed by the create command when `create_args` is given.
+fn show_plan(new: &NewInstance, nickname: &str, create_args: Option<&[String]>, print: fn(&str)) {
+    print(&create::plan_summary(new, nickname, ui::stdout_colors()));
+    if let Some(create_args) = create_args {
+        print(&create::render_command(create_args));
+    }
 }
 
 /// Check, before anything is created, that `nickname` can be saved for
@@ -947,7 +987,7 @@ fn add(args: AddArgs) -> anyhow::Result<()> {
 
     let project = match project_flag {
         Some(project) => project,
-        None => pick_project(&gcloud)?,
+        None => pick_project(&gcloud, None)?,
     };
     let (instance, zone) = match (instance_flag, zone_flag) {
         (Some(instance), Some(zone)) => (instance, zone),
@@ -1072,8 +1112,9 @@ fn login(gcloud: &Gcloud<'_>) -> anyhow::Result<()> {
         .hint("run `gcloud auth login`, then retry")
 }
 
-/// Pick a project from every project the account can see.
-fn pick_project(gcloud: &Gcloud<'_>) -> anyhow::Result<String> {
+/// Pick a project from every project the account can see, showing `help`
+/// (when given) below the list.
+fn pick_project(gcloud: &Gcloud<'_>, help: Option<&str>) -> anyhow::Result<String> {
     let projects = gcloud.projects()?;
     if projects.is_empty() {
         return Err(anyhow::anyhow!(
@@ -1081,7 +1122,11 @@ fn pick_project(gcloud: &Gcloud<'_>) -> anyhow::Result<String> {
         ))
         .hint("ask for access to the lab's project, or check the account with `gcloud auth list`");
     }
-    Ok(ui::select("Project", projects)?.id)
+    let project = match help {
+        Some(help) => ui::select_with_help("Project", projects, help)?,
+        None => ui::select("Project", projects)?,
+    };
+    Ok(project.id)
 }
 
 /// `hpds gcp remove`: forget one saved entry. GCP is never contacted.

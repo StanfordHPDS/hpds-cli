@@ -295,8 +295,9 @@ Save short nicknames for the lab's Google Cloud VM instances.
 The `hpds gcp` commands need the Google Cloud CLI ([install it](https://cloud.google.com/sdk/docs/install)); when gcloud is not logged in, they offer to run `gcloud auth login` for you.
 
 `hpds gcp setup` creates a new instance and sets it up for lab work.
-It asks for the project (from a list you can filter by typing), the instance name, the zone, the machine type, the disk size, and a nickname, offering the lab's defaults: Ubuntu 24.04 LTS on an n1-standard-8 (8 vCPUs, 30 GB of memory) with a 200 GB disk in us-west1-c, saved under the instance name.
-It then shows the `gcloud compute instances create` command and asks before running it, since the instance is billed until you stop or delete it.
+It asks for the project (from a list you can filter by typing), the instance name, the zone, the machine type (from a short list of sizes, or any other type you name), the disk size, and a nickname, offering the lab's defaults: Ubuntu 24.04 LTS on an n1-standard-8 (8 vCPUs, 30 GB of memory) with a 200 GB disk in us-west1-c, saved under the instance name.
+Each question explains itself below the prompt, and pressing Enter keeps the suggested answer.
+It then shows a short summary of the new instance and asks before creating it, since the instance is billed until you stop or delete it.
 Once the instance exists, hpds saves it, waits until it accepts ssh connections, and runs the lab's setup script on it, showing the script's output as it goes:
 
 ```console
@@ -306,7 +307,7 @@ $ hpds gcp setup --project example-lab-analysis --instance gamma-box --plan
 ```
 
 Each question has a flag: `--project`, `--instance`, `--zone`, `--machine-type`, `--disk-size`, and `--name`.
-`--yes` uses the defaults for anything not given and creates the instance without asking, and `--plan` prints the create command without creating anything.
+`--yes` uses the defaults for anything not given and creates the instance without asking, and `--plan` prints the summary and the full `gcloud compute instances create` command without creating anything; `--verbose` shows that command before running it.
 Outside an interactive terminal, `--project`, `--instance`, and `--yes` (or `--plan`) are required.
 The setup script takes several minutes, and its full log is `~/hpds-setup.log` on the instance.
 When the system updates need it, the script reboots the instance at the end; connect with `hpds gcp ssh` a minute or two later.

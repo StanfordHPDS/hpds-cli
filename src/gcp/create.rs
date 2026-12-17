@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::time::Duration;
 
 use crate::install::{CommandOutput, shell_word};
-use crate::ui::HintExt;
+use crate::ui::{HintExt, paint};
 
 use super::gcloud::complaint_lines;
 use super::registry::SavedInstance;
@@ -61,8 +61,18 @@ pub(crate) const KNOWN_MACHINE_TYPES: [MachineType; 4] = [
 
 /// The size of `name` in plain words, when it is one of
 /// [`KNOWN_MACHINE_TYPES`].
-pub(crate) fn machine_description(_name: &str) -> Option<String> {
-    None
+pub(crate) fn machine_description(name: &str) -> Option<String> {
+    KNOWN_MACHINE_TYPES
+        .iter()
+        .find(|known| known.name == name)
+        .map(MachineType::description)
+}
+
+impl MachineType {
+    /// Its size in plain words, such as `8 vCPUs, 30 GB memory`.
+    fn description(&self) -> String {
+        format!("{} vCPUs, {} GB memory", self.vcpus, self.memory_gb)
+    }
 }
 
 /// One entry of the machine type question.
@@ -76,42 +86,89 @@ pub(crate) enum MachineChoice {
 
 impl std::fmt::Display for MachineChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("")
+        match self {
+            MachineChoice::Known(known) => {
+                write!(f, "{}: {}", known.name, known.description())?;
+                if known.name == DEFAULT_MACHINE_TYPE {
+                    f.write_str(" (default)")?;
+                }
+                Ok(())
+            }
+            MachineChoice::Other => f.write_str("Other..."),
+        }
     }
 }
 
 /// The entries of the machine type question, in order.
 pub(crate) fn machine_type_choices() -> Vec<MachineChoice> {
-    Vec::new()
+    KNOWN_MACHINE_TYPES
+        .iter()
+        .map(MachineChoice::Known)
+        .chain(std::iter::once(MachineChoice::Other))
+        .collect()
 }
 
 /// The help line of the project question.
-pub(crate) const PROJECT_HELP: &str = "";
+pub(crate) const PROJECT_HELP: &str = "the Google Cloud project that owns and pays for the instance; type to filter, ↑↓ to move, Enter to choose";
 
 /// The help line of the instance name question.
-pub(crate) const INSTANCE_NAME_HELP: &str = "";
+pub(crate) const INSTANCE_NAME_HELP: &str = "lowercase letters, digits, and hyphens; starts with a letter; at most 63 characters; for example <your-name>-<project>";
 
 /// The help line of the zone question.
-pub(crate) const ZONE_HELP: &str = "";
+pub(crate) const ZONE_HELP: &str = "where the VM runs; us-west1-c (Oregon) is closest to Stanford";
 
 /// The help line of the machine type list.
-pub(crate) const MACHINE_TYPE_HELP: &str = "";
+pub(crate) const MACHINE_TYPE_HELP: &str = "how many CPUs and how much memory the VM has; larger types cost more per hour. ↑↓ to move, Enter to choose";
 
 /// The help line of the typed machine type question.
-pub(crate) const OTHER_MACHINE_TYPE_HELP: &str = "";
+pub(crate) const OTHER_MACHINE_TYPE_HELP: &str = "a GCE machine type such as e2-standard-4; list a zone's types with `gcloud compute machine-types list --zones <ZONE>`";
 
 /// The help line of the disk size question.
-pub(crate) const DISK_SIZE_HELP: &str = "";
+pub(crate) const DISK_SIZE_HELP: &str = "storage for the boot disk, from 10 to 65536";
 
 /// The help line of the nickname question.
-pub(crate) const NICKNAME_HELP: &str = "";
+pub(crate) const NICKNAME_HELP: &str =
+    "the short name you will use with `hpds gcp ssh <NICK>` and the other `hpds gcp` commands";
 
 /// The style of the label column of [`plan_summary`].
-pub(crate) const PLAN_LABEL_STYLE: anstyle::Style = anstyle::Style::new();
+pub(crate) const PLAN_LABEL_STYLE: anstyle::Style = anstyle::Style::new().bold();
 
 /// What `hpds gcp setup` is about to create, as a short aligned block.
-pub(crate) fn plan_summary(_new: &NewInstance, _nickname: &str, _use_color: bool) -> String {
-    String::new()
+/// The machine line names the type, with its size when it is one of
+/// [`KNOWN_MACHINE_TYPES`]. With `use_color`, the labels are bold.
+pub(crate) fn plan_summary(new: &NewInstance, nickname: &str, use_color: bool) -> String {
+    let machine = match machine_description(&new.machine_type) {
+        Some(description) => format!("{} ({description})", new.machine_type),
+        None => new.machine_type.clone(),
+    };
+    let rows = [
+        ("project", new.project.clone()),
+        ("zone", new.zone.clone()),
+        ("machine", machine),
+        (
+            "disk",
+            format!("{} GB, {IMAGE_DESCRIPTION}", new.disk_size_gb),
+        ),
+        ("nickname", nickname.to_string()),
+    ];
+    let width = rows
+        .iter()
+        .map(|(label, _)| label.len())
+        .max()
+        .unwrap_or_default();
+    let mut lines = vec![format!("new instance {}", new.instance)];
+    lines.extend(rows.iter().map(|(label, value)| {
+        format!(
+            "  {}{}  {value}",
+            paint(PLAN_LABEL_STYLE, label, use_color),
+            " ".repeat(width.saturating_sub(label.len()))
+        )
+    }));
+    lines.push(format!(
+        "it is billed while it runs; stop it with `hpds gcp stop {}`",
+        shell_word(nickname)
+    ));
+    lines.join("\n")
 }
 
 /// The smallest boot disk GCE accepts for the Ubuntu image, in GB.
@@ -123,6 +180,9 @@ const MAX_DISK_SIZE_GB: u32 = 65_536;
 /// The image family of the boot disk: the current Ubuntu 24.04 LTS build,
 /// which the lab setup script expects.
 const IMAGE_FAMILY: &str = "ubuntu-2404-lts-amd64";
+
+/// [`IMAGE_FAMILY`] as people call it.
+const IMAGE_DESCRIPTION: &str = "Ubuntu 24.04 LTS";
 
 /// The project that publishes [`IMAGE_FAMILY`].
 const IMAGE_PROJECT: &str = "ubuntu-os-cloud";
@@ -600,18 +660,18 @@ pub(crate) fn ssh_complaint(stderr: &str) -> Vec<String> {
     }
 }
 
-/// One line, printed before the create starts, saying how to check for and
-/// save the instance if the create is interrupted: Ctrl-C ends hpds along
-/// with gcloud, so hpds cannot say it afterwards, and GCP may finish the
-/// create anyway.
-pub(crate) fn interrupt_note(new: &NewInstance, _nickname: &str) -> String {
-    let project = shell_word(&new.project);
+/// One line, printed before the create starts, saying how to save the
+/// instance as `nickname` if the create is interrupted: Ctrl-C ends hpds
+/// along with gcloud, so hpds cannot say it afterwards, and GCP may finish
+/// the create anyway. `hpds gcp add` without `--zone` looks the instance up,
+/// so it also says whether the instance exists.
+pub(crate) fn interrupt_note(new: &NewInstance, nickname: &str) -> String {
     format!(
-        "if this is interrupted, check with `gcloud compute instances list --project {project}` \
-         whether the instance exists, and save it with `hpds gcp add --project {project} \
-         --instance {} --zone {}`",
+        "if this is interrupted, `hpds gcp add --project {} --instance {} --name {}` saves the \
+         instance once it exists",
+        shell_word(&new.project),
         shell_word(&new.instance),
-        shell_word(&new.zone)
+        shell_word(nickname)
     )
 }
 
