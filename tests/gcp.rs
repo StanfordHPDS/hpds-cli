@@ -1609,34 +1609,71 @@ fn setup_creates_the_instance_saves_it_waits_for_ssh_and_runs_the_lab_setup() {
     );
 }
 
+const GAMMA_SUMMARY: &str = "new instance gamma-box
+  project   example-lab-analysis
+  zone      us-east1-b
+  machine   e2-standard-4
+  disk      100 GB, Ubuntu 24.04 LTS
+  nickname  gamma
+it is billed while it runs; stop it with `hpds gcp stop gamma`
+";
+
+const GAMMA_INTERRUPT_NOTE: &str = "if this is interrupted, \
+     `hpds gcp add --project example-lab-analysis --instance gamma-box --name gamma` \
+     saves the instance once it exists\n";
+
 #[test]
-fn setup_shows_the_create_command_before_running_it() {
+fn setup_shows_a_short_summary_before_creating() {
     let env = setup();
     setup_gamma(&env)
         .assert()
         .success()
-        .stdout(predicate::str::contains(
-            "gcloud compute instances create gamma-box",
-        ))
-        .stdout(predicate::str::contains("--machine-type=e2-standard-4"))
-        .stdout(predicate::str::contains(
-            "if this is interrupted, check with `gcloud compute instances list --project example-lab-analysis`",
-        ));
+        .stdout(predicate::str::contains(GAMMA_SUMMARY));
 }
 
 #[test]
-fn setup_shows_how_to_recover_from_an_interruption_even_with_quiet() {
+fn setup_does_not_show_the_create_command_by_default() {
     let env = setup();
     setup_gamma(&env)
-        .arg("--quiet")
         .assert()
         .success()
+        .stdout(predicate::str::contains("gcloud compute instances create").not())
+        .stdout(predicate::str::contains("--scopes").not());
+}
+
+#[test]
+fn setup_with_verbose_shows_the_create_command() {
+    let env = setup();
+    setup_gamma(&env)
+        .arg("--verbose")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(GAMMA_SUMMARY))
         .stdout(predicate::str::contains(
-            "if this is interrupted, check with `gcloud compute instances list --project example-lab-analysis`",
+            "gcloud compute instances create gamma-box",
         ))
-        .stdout(predicate::str::contains(
-            "hpds gcp add --project example-lab-analysis --instance gamma-box --zone us-east1-b",
-        ));
+        .stdout(predicate::str::contains("--machine-type=e2-standard-4"));
+}
+
+#[test]
+fn setup_shows_how_to_recover_from_an_interruption_on_one_line_even_with_quiet() {
+    let env = setup();
+    let output = setup_gamma(&env).arg("--quiet").output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains(GAMMA_INTERRUPT_NOTE),
+        "stdout was: {stdout}"
+    );
+    let line = stdout
+        .lines()
+        .find(|line| line.starts_with("if this is interrupted"))
+        .unwrap();
+    assert!(line.len() < 140, "the note must stay short: {line}");
+    assert!(
+        !stdout.contains("new instance gamma-box"),
+        "stdout was: {stdout}"
+    );
 }
 
 #[test]
@@ -1793,7 +1830,7 @@ fn setup_rejects_a_disk_size_out_of_range() {
 }
 
 #[test]
-fn setup_plan_prints_the_create_command_and_creates_nothing() {
+fn setup_plan_prints_the_summary_and_the_create_command_and_creates_nothing() {
     let env = setup();
     hpds(&env)
         .args([
@@ -1808,6 +1845,16 @@ fn setup_plan_prints_the_create_command_and_creates_nothing() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
+            "new instance gamma-box
+  project   example-lab-analysis
+  zone      us-west1-c
+  machine   n1-standard-8 (8 vCPUs, 30 GB memory)
+  disk      200 GB, Ubuntu 24.04 LTS
+  nickname  gamma-box
+it is billed while it runs; stop it with `hpds gcp stop gamma-box`
+",
+        ))
+        .stdout(predicate::str::contains(
             "gcloud compute instances create gamma-box",
         ))
         .stdout(predicate::str::contains("--zone=us-west1-c"))
@@ -1819,6 +1866,36 @@ fn setup_plan_prints_the_create_command_and_creates_nothing() {
         gcloud_log(&env)
     );
     assert!(!registry_path(&env).exists());
+}
+
+#[test]
+fn setup_plan_describes_a_known_machine_type() {
+    let env = setup();
+    hpds(&env)
+        .args([
+            "gcp",
+            "setup",
+            "--project",
+            "example-lab-analysis",
+            "--instance",
+            "gamma-box",
+            "--machine-type",
+            "n2d-standard-32",
+            "--disk-size",
+            "500",
+            "--name",
+            "gamma",
+            "--plan",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "  machine   n2d-standard-32 (32 vCPUs, 128 GB memory)\n",
+        ))
+        .stdout(predicate::str::contains(
+            "  disk      500 GB, Ubuntu 24.04 LTS\n",
+        ))
+        .stdout(predicate::str::contains("  nickname  gamma\n"));
 }
 
 #[test]
@@ -2011,6 +2088,7 @@ fn setup_plan_prints_even_with_quiet() {
         ])
         .assert()
         .success()
+        .stdout(predicate::str::contains("new instance gamma-box\n"))
         .stdout(predicate::str::contains(
             "gcloud compute instances create gamma-box",
         ))

@@ -697,7 +697,7 @@ fn setup(args: SetupArgs) -> anyhow::Result<()> {
     }
 
     // Recovery guidance for a Ctrl-C mid-create, so --quiet does not hide it.
-    ui::data(&create::interrupt_note(&new));
+    ui::data(&create::interrupt_note(&new, &nickname));
     let create_refs: Vec<&str> = create_args.iter().map(String::as_str).collect();
     let status = gcloud.run_interactive(&create_refs)?;
     if !status.success() {
@@ -745,6 +745,13 @@ fn setup(args: SetupArgs) -> anyhow::Result<()> {
         "  stop the instance with `hpds gcp stop {nick}` when you are not using it, to save costs"
     ));
     Ok(())
+}
+
+/// The line that opens `hpds gcp setup`'s questions, if any will be asked:
+/// `project` and `instance` say whether those two will be asked, and
+/// `suggested` whether any question offering a suggestion will be.
+fn setup_intro(_project: bool, _instance: bool, _suggested: bool) -> Option<&'static str> {
+    None
 }
 
 /// Ask `prompt` (offering `default`, if any) until `check` accepts the
@@ -1135,6 +1142,28 @@ mod tests {
             )
         );
         assert!(!hint.contains("retry"), "hint was: {hint}");
+    }
+
+    #[test]
+    fn setup_asks_nothing_and_says_nothing_when_flags_answer_everything() {
+        assert_eq!(setup_intro(false, false, false), None);
+    }
+
+    #[test]
+    fn setup_opens_its_questions_with_one_line() {
+        let full =
+            Some("A few questions about the new instance. Press Enter to keep the suggestion.");
+        assert_eq!(setup_intro(true, true, true), full);
+        assert_eq!(setup_intro(false, false, true), full);
+        assert_eq!(setup_intro(false, true, true), full);
+    }
+
+    #[test]
+    fn setup_mentions_suggestions_only_when_a_question_offers_one() {
+        let short = Some("A few questions about the new instance.");
+        assert_eq!(setup_intro(true, false, false), short);
+        assert_eq!(setup_intro(false, true, false), short);
+        assert_eq!(setup_intro(true, true, false), short);
     }
 
     #[test]

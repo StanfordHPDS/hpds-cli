@@ -24,6 +24,96 @@ pub(crate) const DEFAULT_MACHINE_TYPE: &str = "n1-standard-8";
 /// another.
 pub(crate) const DEFAULT_DISK_SIZE_GB: u32 = 200;
 
+/// A machine type the setup questions offer by name, with its size.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MachineType {
+    /// The GCE machine type name.
+    pub name: &'static str,
+    /// How many virtual CPUs it has.
+    pub vcpus: u32,
+    /// How much memory it has, in GB.
+    pub memory_gb: u32,
+}
+
+/// The machine types `hpds gcp setup` offers, the default first.
+pub(crate) const KNOWN_MACHINE_TYPES: [MachineType; 4] = [
+    MachineType {
+        name: "n1-standard-8",
+        vcpus: 8,
+        memory_gb: 30,
+    },
+    MachineType {
+        name: "n2d-standard-16",
+        vcpus: 16,
+        memory_gb: 64,
+    },
+    MachineType {
+        name: "n2d-standard-32",
+        vcpus: 32,
+        memory_gb: 128,
+    },
+    MachineType {
+        name: "n2d-highmem-16",
+        vcpus: 16,
+        memory_gb: 128,
+    },
+];
+
+/// The size of `name` in plain words, when it is one of
+/// [`KNOWN_MACHINE_TYPES`].
+pub(crate) fn machine_description(_name: &str) -> Option<String> {
+    None
+}
+
+/// One entry of the machine type question.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum MachineChoice {
+    /// One of [`KNOWN_MACHINE_TYPES`].
+    Known(&'static MachineType),
+    /// Type a machine type instead.
+    Other,
+}
+
+impl std::fmt::Display for MachineChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("")
+    }
+}
+
+/// The entries of the machine type question, in order.
+pub(crate) fn machine_type_choices() -> Vec<MachineChoice> {
+    Vec::new()
+}
+
+/// The help line of the project question.
+pub(crate) const PROJECT_HELP: &str = "";
+
+/// The help line of the instance name question.
+pub(crate) const INSTANCE_NAME_HELP: &str = "";
+
+/// The help line of the zone question.
+pub(crate) const ZONE_HELP: &str = "";
+
+/// The help line of the machine type list.
+pub(crate) const MACHINE_TYPE_HELP: &str = "";
+
+/// The help line of the typed machine type question.
+pub(crate) const OTHER_MACHINE_TYPE_HELP: &str = "";
+
+/// The help line of the disk size question.
+pub(crate) const DISK_SIZE_HELP: &str = "";
+
+/// The help line of the nickname question.
+pub(crate) const NICKNAME_HELP: &str = "";
+
+/// The style of the label column of [`plan_summary`].
+pub(crate) const PLAN_LABEL_STYLE: anstyle::Style = anstyle::Style::new();
+
+/// What `hpds gcp setup` is about to create, as a short aligned block.
+pub(crate) fn plan_summary(_new: &NewInstance, _nickname: &str, _use_color: bool) -> String {
+    String::new()
+}
+
 /// The smallest boot disk GCE accepts for the Ubuntu image, in GB.
 const MIN_DISK_SIZE_GB: u32 = 10;
 
@@ -514,7 +604,7 @@ pub(crate) fn ssh_complaint(stderr: &str) -> Vec<String> {
 /// save the instance if the create is interrupted: Ctrl-C ends hpds along
 /// with gcloud, so hpds cannot say it afterwards, and GCP may finish the
 /// create anyway.
-pub(crate) fn interrupt_note(new: &NewInstance) -> String {
+pub(crate) fn interrupt_note(new: &NewInstance, _nickname: &str) -> String {
     let project = shell_word(&new.project);
     format!(
         "if this is interrupted, check with `gcloud compute instances list --project {project}` \
@@ -956,21 +1046,162 @@ mod tests {
     }
 
     #[test]
-    fn the_create_announces_how_to_recover_from_an_interruption() {
-        let note = interrupt_note(&gamma());
+    fn the_create_announces_how_to_recover_from_an_interruption_in_one_line() {
+        let note = interrupt_note(&gamma(), "gamma");
+        assert_eq!(
+            note,
+            "if this is interrupted, `hpds gcp add --project example-lab-analysis \
+             --instance gamma-box --name gamma` saves the instance once it exists"
+        );
+    }
+
+    #[test]
+    fn the_interrupt_note_quotes_what_a_shell_would_split() {
+        let note = interrupt_note(&gamma(), "my box");
+        assert!(note.contains("--name 'my box'"), "note was: {note}");
+    }
+
+    fn demo(machine_type: &str) -> NewInstance {
+        NewInstance {
+            project: "demo-project".into(),
+            zone: "us-west1-c".into(),
+            instance: "alice-demo".into(),
+            machine_type: machine_type.into(),
+            disk_size_gb: 500,
+        }
+    }
+
+    #[test]
+    fn the_plan_summary_describes_a_known_machine_type() {
+        assert_eq!(
+            plan_summary(&demo("n2d-standard-32"), "demo", false),
+            "new instance alice-demo\n\
+             \x20 project   demo-project\n\
+             \x20 zone      us-west1-c\n\
+             \x20 machine   n2d-standard-32 (32 vCPUs, 128 GB memory)\n\
+             \x20 disk      500 GB, Ubuntu 24.04 LTS\n\
+             \x20 nickname  demo\n\
+             it is billed while it runs; stop it with `hpds gcp stop demo`"
+        );
+    }
+
+    #[test]
+    fn the_plan_summary_names_an_unknown_machine_type_alone() {
+        let summary = plan_summary(&demo("e2-standard-4"), "demo", false);
         assert!(
-            note.starts_with("if this is interrupted"),
-            "note was: {note}"
+            summary.contains("\n  machine   e2-standard-4\n"),
+            "summary was:\n{summary}"
+        );
+    }
+
+    /// `text` without its ANSI SGR sequences.
+    fn strip_ansi(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn the_plan_summary_styles_its_labels_only_with_color() {
+        let plain = plan_summary(&demo("n1-standard-8"), "demo", false);
+        assert!(!plain.contains('\x1b'), "summary was: {plain:?}");
+        let colored = plan_summary(&demo("n1-standard-8"), "demo", true);
+        assert!(
+            colored.contains(&crate::ui::paint(PLAN_LABEL_STYLE, "project", true)),
+            "summary was: {colored:?}"
+        );
+        assert_eq!(strip_ansi(&colored), plain);
+    }
+
+    #[test]
+    fn known_machine_types_are_described_in_plain_words() {
+        assert_eq!(
+            machine_description("n1-standard-8").as_deref(),
+            Some("8 vCPUs, 30 GB memory")
+        );
+        assert_eq!(
+            machine_description("n2d-highmem-16").as_deref(),
+            Some("16 vCPUs, 128 GB memory")
+        );
+        assert_eq!(machine_description("e2-standard-4"), None);
+    }
+
+    #[test]
+    fn the_machine_type_list_starts_with_the_default_and_ends_with_other() {
+        let choices = machine_type_choices();
+        let labels: Vec<String> = choices.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            labels,
+            [
+                "n1-standard-8: 8 vCPUs, 30 GB memory (default)",
+                "n2d-standard-16: 16 vCPUs, 64 GB memory",
+                "n2d-standard-32: 32 vCPUs, 128 GB memory",
+                "n2d-highmem-16: 16 vCPUs, 128 GB memory",
+                "Other...",
+            ]
         );
         assert!(
-            note.contains("gcloud compute instances list --project example-lab-analysis"),
-            "note was: {note}"
+            matches!(choices.first(), Some(MachineChoice::Known(first)) if first.name == DEFAULT_MACHINE_TYPE),
+            "choices were: {choices:?}"
+        );
+        assert_eq!(choices.last(), Some(&MachineChoice::Other));
+    }
+
+    #[test]
+    fn every_known_machine_type_is_a_valid_machine_type() {
+        for known in &KNOWN_MACHINE_TYPES {
+            assert_eq!(
+                validate_machine_type("--machine-type", known.name).unwrap(),
+                known.name
+            );
+        }
+    }
+
+    #[test]
+    fn every_setup_question_explains_itself() {
+        for help in [
+            PROJECT_HELP,
+            INSTANCE_NAME_HELP,
+            ZONE_HELP,
+            MACHINE_TYPE_HELP,
+            OTHER_MACHINE_TYPE_HELP,
+            DISK_SIZE_HELP,
+            NICKNAME_HELP,
+        ] {
+            assert!(!help.is_empty());
+            assert!(!help.contains('\n'), "help was: {help}");
+        }
+        for rule in ["lowercase letters, digits, and hyphens", "letter", "63"] {
+            assert!(
+                INSTANCE_NAME_HELP.contains(rule),
+                "{rule}: {INSTANCE_NAME_HELP}"
+            );
+        }
+        assert!(INSTANCE_NAME_HELP.contains("<your-name>-<project>"));
+        assert!(ZONE_HELP.contains(DEFAULT_ZONE), "{ZONE_HELP}");
+        assert!(ZONE_HELP.contains("Stanford"), "{ZONE_HELP}");
+        assert!(
+            DISK_SIZE_HELP.contains(&format!("{MIN_DISK_SIZE_GB} to {MAX_DISK_SIZE_GB}")),
+            "{DISK_SIZE_HELP}"
         );
         assert!(
-            note.contains(
-                "hpds gcp add --project example-lab-analysis --instance gamma-box --zone us-west1-c"
-            ),
-            "note was: {note}"
+            NICKNAME_HELP.contains("hpds gcp ssh <NICK>"),
+            "{NICKNAME_HELP}"
+        );
+        assert!(
+            OTHER_MACHINE_TYPE_HELP.contains("gcloud compute machine-types list"),
+            "{OTHER_MACHINE_TYPE_HELP}"
         );
     }
 
