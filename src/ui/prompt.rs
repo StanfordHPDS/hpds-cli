@@ -90,32 +90,28 @@ pub fn text(prompt: &str, default: &str) -> anyhow::Result<String> {
         .with_context(|| format!("could not read an answer to \"{prompt}\""))
 }
 
-/// Ask for a line of text with `help` shown below the prompt; `default`,
-/// when given, is offered and used when the user just hits enter, and
-/// otherwise pressing enter answers with the empty string.
-pub fn text_with_help(prompt: &str, default: Option<&str>, help: &str) -> anyhow::Result<String> {
-    ensure_interactive(prompt)?;
-    with_prompt(|| {
-        let question = inquire::Text::new(prompt).with_help_message(help);
-        match default {
-            Some(default) => question.with_default(default).prompt(),
-            None => question.prompt(),
-        }
-    })
-    .with_context(|| format!("could not read an answer to \"{prompt}\""))
-}
-
 /// Ask `prompt` with `explanation`, when given, printed on its own line
 /// above the question, and the answer prefilled with `prefill`, which the
 /// user keeps with Enter or edits in place. Without a prefill the answer
-/// starts empty.
+/// starts empty. The question shows as `prompt:`.
 pub fn text_explained(
     prompt: &str,
     prefill: Option<&str>,
     explanation: Option<&str>,
 ) -> anyhow::Result<String> {
-    let _ = (prompt, prefill, explanation);
-    todo!()
+    ensure_interactive(prompt)?;
+    let question = format!("{prompt}:");
+    with_prompt(|| {
+        if let Some(explanation) = explanation {
+            show_explanation(explanation);
+        }
+        let text = inquire::Text::new(&question);
+        match prefill {
+            Some(prefill) => text.with_initial_value(prefill).prompt(),
+            None => text.prompt(),
+        }
+    })
+    .with_context(|| format!("could not read an answer to \"{prompt}\""))
 }
 
 /// Ask a yes/no question. `default` is used as the highlighted answer.
@@ -132,40 +128,41 @@ pub fn select<T: Display>(prompt: &str, options: Vec<T>) -> anyhow::Result<T> {
         .with_context(|| format!("could not read an answer to \"{prompt}\""))
 }
 
-/// Ask the user to pick exactly one of `options`, with `help` shown below
-/// the list in place of inquire's own key hints. The first option starts
-/// highlighted.
-pub fn select_with_help<T: Display>(
-    prompt: &str,
-    options: Vec<T>,
-    help: &str,
-) -> anyhow::Result<T> {
-    ensure_interactive(prompt)?;
-    with_prompt(|| {
-        inquire::Select::new(prompt, options)
-            .with_help_message(help)
-            .prompt()
-    })
-    .with_context(|| format!("could not read an answer to \"{prompt}\""))
-}
-
 /// Ask the user to pick exactly one of `options`, with `explanation`
 /// printed on its own line above the question and inquire's own key hints
-/// below the list. The first option starts highlighted.
+/// below the list. The first option starts highlighted. The question shows
+/// as `prompt:`.
 pub fn select_explained<T: Display>(
     prompt: &str,
     options: Vec<T>,
     explanation: &str,
 ) -> anyhow::Result<T> {
-    let _ = (prompt, options, explanation);
-    todo!()
+    ensure_interactive(prompt)?;
+    let question = format!("{prompt}:");
+    with_prompt(|| {
+        show_explanation(explanation);
+        inquire::Select::new(&question, options).prompt()
+    })
+    .with_context(|| format!("could not read an answer to \"{prompt}\""))
+}
+
+/// Print `explanation` above a question, on stderr where inquire draws the
+/// question itself. Like the question, it is part of the prompt: it is not
+/// logged, and `--quiet` does not hide it.
+fn show_explanation(explanation: &str) {
+    eprintln!(
+        "{}",
+        render_explanation(explanation, super::stderr_colors())
+    );
 }
 
 /// The explanation line printed above a question: dim when `use_color`.
 fn render_explanation(explanation: &str, use_color: bool) -> String {
-    let _ = use_color;
-    explanation.to_string()
+    super::paint(EXPLANATION_STYLE, explanation, use_color)
 }
+
+/// The style of the explanation printed above a question.
+const EXPLANATION_STYLE: anstyle::Style = anstyle::Style::new().dimmed();
 
 /// Ask the user to pick any number of `options`, with the ones at
 /// `default_indices` pre-selected: an opt-out checklist over a subset.

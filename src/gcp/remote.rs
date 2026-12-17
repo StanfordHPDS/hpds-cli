@@ -260,6 +260,38 @@ pub(crate) fn probe_args(entry: &SavedInstance, openssh: bool) -> Vec<String> {
     args
 }
 
+/// The command that reboots an instance once the user asked for it. `-n`
+/// keeps sudo from waiting on a password nobody can type, since no
+/// terminal is allocated.
+pub(crate) const REBOOT_COMMAND: &str = "sudo -n reboot";
+
+/// `gcloud compute ssh` for `entry` running [`REBOOT_COMMAND`], with the
+/// same flags as [`probe_args`]. The instance closes the connection as it
+/// goes down, so ssh often reports a failure even when the reboot began.
+pub(crate) fn reboot_args(entry: &SavedInstance, openssh: bool) -> Vec<String> {
+    let mut args = probe_args(entry, openssh);
+    args.pop();
+    args.push(REBOOT_COMMAND.into());
+    args
+}
+
+/// The error for a reboot of `nickname` that `hpds gcp update` asked for
+/// and the instance refused, quoting the `complaint` lines left of its
+/// `stderr` once gcloud's chatter is dropped.
+pub(crate) fn reboot_failure(nickname: &str, complaint: &[String], stderr: &str) -> anyhow::Error {
+    let nick = shell_word(nickname);
+    let err = gcloud::quoted_as(
+        format!("could not reboot `{nickname}`; the update itself finished"),
+        complaint,
+        Complaint::of(&[stderr]),
+    );
+    Err::<(), _>(err)
+        .hint(format!(
+            "connect with `hpds gcp ssh {nick}` and run `sudo reboot` there"
+        ))
+        .unwrap_err()
+}
+
 /// The error for a run of `script` on `nickname` whose `gcloud compute
 /// ssh` ended with the failure `code`, or by a signal when `code` is
 /// `None`. `brought_up` says whether hpds just started or resumed the
@@ -562,7 +594,7 @@ pub(crate) fn ready_step(
     match status {
         InstanceStatus::Reported(status) => match status.as_str() {
             "RUNNING" if action == Action::Start => Ok(ReadyStep::AlreadyUp(format!(
-                "`{nickname}` ({entry}) is already RUNNING; nothing to start"
+                "`{nickname}` is already RUNNING; nothing to start"
             ))),
             "RUNNING" => Ok(ReadyStep::Proceed),
             "TERMINATED" | "STOPPED" | "SUSPENDED" => {
@@ -599,7 +631,7 @@ pub(crate) fn ready_step(
             ),
             "STAGING" | "PROVISIONING" if action == Action::Start => {
                 Ok(ReadyStep::AlreadyUp(format!(
-                    "`{nickname}` ({entry}) is {status}, already on its way up; nothing to start"
+                    "`{nickname}` is {status}, already on its way up; nothing to start"
                 )))
             }
             _ if action == Action::Start => Ok(ReadyStep::PowerOn(Power::Start)),

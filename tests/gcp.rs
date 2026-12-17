@@ -1433,8 +1433,10 @@ fn update_runs_the_lab_update_script_over_ssh() {
         .args(["gcp", "update", "alpha"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("~/hpds-setup.log"))
-        .stdout(predicate::str::contains("reboot"));
+        .stdout(predicate::str::contains("✓ updated `alpha`"))
+        .stdout(predicate::str::contains(
+            "    setup log  ~/hpds-setup.log on the instance",
+        ));
     assert!(ran(&env, UPDATE_SSH), "log was: {:?}", gcloud_log(&env));
     assert!(ran(
         &env,
@@ -1787,7 +1789,7 @@ fn setup_creates_the_instance_saves_it_waits_for_ssh_and_runs_the_lab_setup() {
         .env("GCLOUD_SSH_OUTPUT", "Installing hpds... done")
         .assert()
         .success()
-        .stdout(predicate::str::contains("  ✓ Installing hpds\n"))
+        .stdout(predicate::str::contains("    ✓ install hpds\n"))
         .stdout(predicate::str::contains("Installing hpds... done").not())
         .stdout(predicate::str::contains("hpds gcp ssh gamma"))
         .stdout(predicate::str::contains("http://localhost:8787"))
@@ -1816,17 +1818,16 @@ fn setup_creates_the_instance_saves_it_waits_for_ssh_and_runs_the_lab_setup() {
 }
 
 const GAMMA_SUMMARY: &str = "new instance gamma-box
-  project   example-lab-analysis
-  zone      us-east1-b
-  machine   e2-standard-4
-  disk      100 GB, Ubuntu 24.04 LTS
-  nickname  gamma
-it is billed while it runs; stop it with `hpds gcp stop gamma`
+    project   example-lab-analysis
+    zone      us-east1-b
+    machine   e2-standard-4
+    disk      100 GB, Ubuntu 24.04 LTS
+    nickname  gamma
+It is billed while it runs; stop it with `hpds gcp stop gamma`.
 ";
 
-const GAMMA_INTERRUPT_NOTE: &str = "if this is interrupted, \
-     `hpds gcp add --project example-lab-analysis --instance gamma-box --name gamma` \
-     saves the instance once it exists\n";
+const GAMMA_INTERRUPT_NOTE: &str = "If setup is interrupted, save it with \
+     `hpds gcp add --project example-lab-analysis --instance gamma-box --name gamma`.\n";
 
 #[test]
 fn setup_shows_a_short_summary_before_creating() {
@@ -1873,9 +1874,9 @@ fn setup_shows_how_to_recover_from_an_interruption_on_one_line_even_with_quiet()
     );
     let line = stdout
         .lines()
-        .find(|line| line.starts_with("if this is interrupted"))
+        .find(|line| line.starts_with("If setup is interrupted"))
         .unwrap();
-    assert!(line.len() < 140, "the note must stay short: {line}");
+    assert!(line.len() < 120, "the note must stay short: {line}");
     assert!(
         !stdout.contains("new instance gamma-box"),
         "stdout was: {stdout}"
@@ -1927,8 +1928,8 @@ fn a_failed_create_saves_nothing_and_runs_nothing_more() {
         .env("GCLOUD_CREATE_EXIT", "1")
         .assert()
         .failure()
-        .stdout(predicate::str::contains("[1/4] create instance ✗"))
-        .stdout(predicate::str::contains("[2/4]").not())
+        .stdout(predicate::str::contains("✗ 1/4 create instance"))
+        .stdout(predicate::str::contains(" 2/4 ").not())
         .stderr(predicate::str::contains(
             "caused by: Could not fetch resource: quota exceeded",
         ))
@@ -2057,12 +2058,12 @@ fn setup_plan_prints_the_summary_and_the_create_command_and_creates_nothing() {
         .success()
         .stdout(predicate::str::contains(
             "new instance gamma-box
-  project   example-lab-analysis
-  zone      us-west1-c
-  machine   n1-standard-8 (8 vCPUs, 30 GB memory)
-  disk      200 GB, Ubuntu 24.04 LTS
-  nickname  gamma-box
-it is billed while it runs; stop it with `hpds gcp stop gamma-box`
+    project   example-lab-analysis
+    zone      us-west1-c
+    machine   n1-standard-8 (8 vCPUs, 30 GB memory)
+    disk      200 GB, Ubuntu 24.04 LTS
+    nickname  gamma-box
+It is billed while it runs; stop it with `hpds gcp stop gamma-box`.
 ",
         ))
         .stdout(predicate::str::contains(
@@ -2119,7 +2120,7 @@ fn setup_that_reboots_the_instance_waits_for_it_and_says_it_is_ready() {
         .env("GCLOUD_LOG", "hpds-setup-log-succeeded.txt")
         .assert()
         .success()
-        .stdout(predicate::str::contains("[4/4] reboot ✓"))
+        .stdout(predicate::str::contains("✓ 4/4 reboot"))
         .stdout(predicate::str::contains("✓ `gamma` is ready"))
         .stdout(predicate::str::contains("hpds gcp ssh gamma"))
         .stderr(predicate::str::contains("error:").not());
@@ -2138,7 +2139,7 @@ fn setup_that_finishes_and_reboots_waits_for_the_reboot() {
         .env("GCLOUD_LOG", "hpds-setup-log-succeeded.txt")
         .assert()
         .success()
-        .stdout(predicate::str::contains("[4/4] reboot ✓"))
+        .stdout(predicate::str::contains("✓ 4/4 reboot"))
         .stdout(predicate::str::contains("hpds gcp ssh gamma"));
 }
 
@@ -2489,17 +2490,39 @@ fn setup_shows_its_four_phases_in_order() {
         .unwrap();
     assert!(output.status.success());
     let (stdout, _) = texts(&output);
-    let create = at(&stdout, "[1/4] create instance ✓\n");
-    let ssh = at(&stdout, "[2/4] wait for ssh ✓\n");
-    let lab = at(&stdout, "[3/4] lab setup ✓\n");
-    let reboot = at(&stdout, "[4/4] reboot not needed ✓\n");
+    let create = at(
+        &stdout,
+        "✓ 1/4 create instance   gamma-box, saved as gamma\n",
+    );
+    let ssh = at(&stdout, "✓ 2/4 wait for ssh\n");
+    let lab = at(&stdout, "✓ 3/4 install software  2 of 2 steps\n");
+    let reboot = at(&stdout, "✓ 4/4 reboot            not needed\n");
     assert!(
         create < ssh && ssh < lab && lab < reboot,
         "stdout was:\n{stdout}"
     );
     assert!(
-        at(&stdout, "if this is interrupted") < create,
+        at(&stdout, "If setup is interrupted, save it with") < create,
         "stdout was:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("2 steps succeeded"),
+        "a full tally is left to the phase line; stdout was:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "If setup is interrupted, save it with `hpds gcp add --project example-lab-analysis \
+             --instance gamma-box --name gamma`.\n\n✓ 1/4 create instance"
+        ),
+        "a blank line sets the phases apart from the summary; stdout was:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("✓ 2/4 wait for ssh\n  3/4 install software\n    ✓ update hpds\n"),
+        "the remote steps sit under a phase 3 header; stdout was:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("✓ 4/4 reboot            not needed\n\n✓ `gamma` is ready\n"),
+        "a blank line sets the ready block apart; stdout was:\n{stdout}"
     );
 }
 
@@ -2531,16 +2554,14 @@ fn setup_re_renders_the_remote_steps_under_the_lab_setup_phase() {
     }
     for expected in [
         "Downloading the lab setup helpers\n",
-        "  ✓ Updating the package lists\n",
-        "  ✓ Installing hpds\n",
-        "  hpds setup: 4 steps; full log: /home/alice-example/hpds-setup.log\n",
-        "  ✓ system updates (apt upgrade)\n",
-        "  ✓ R (rig)\n",
-        "  ✗ git defaults\n",
+        "    ✓ update the package lists\n",
+        "    ✓ install hpds\n",
+        "    ✓ system updates (apt upgrade)\n",
+        "    ✓ R (rig)\n",
+        "    ✗ git defaults\n",
         "        user.name is not set; set it with `git config --global user.name \"Your Name\"`\n",
-        "  ✓ Quarto\n",
-        "  3 of 4 steps succeeded. Details: /home/alice-example/hpds-setup.log\n",
-        "  on the instance:\n    - set your git identity with `git config --global user.email you@example.org`\n    - log out and back in so the docker group membership takes effect\n",
+        "    ✓ Quarto\n",
+        "✓ 4/4 reboot            back up\n    on the instance:\n      - set your git identity with `git config --global user.email you@example.org`\n\n",
     ] {
         assert!(
             stdout.contains(expected),
@@ -2552,13 +2573,17 @@ fn setup_re_renders_the_remote_steps_under_the_lab_setup_phase() {
         "Installing hpds... done",
         "Next steps:",
         "hpds setup --profile server:",
+        "hpds setup:",
+        "Details:",
+        "steps succeeded",
+        "docker group membership",
     ] {
         assert!(!stdout.contains(raw), "{raw:?}; stdout was:\n{stdout}");
     }
-    let lab = at(&stdout, "[3/4] lab setup ✗\n");
-    assert!(at(&stdout, "  ✓ Quarto\n") < lab, "stdout was:\n{stdout}");
+    let lab = at(&stdout, "✗ 3/4 install software  1 of 4 steps failed\n");
+    assert!(at(&stdout, "    ✓ Quarto\n") < lab, "stdout was:\n{stdout}");
     assert!(
-        lab < at(&stdout, "[4/4] reboot ✓\n"),
+        lab < at(&stdout, "✓ 4/4 reboot            back up\n"),
         "stdout was:\n{stdout}"
     );
 }
@@ -2601,7 +2626,9 @@ fn setup_that_needs_no_reboot_says_so_in_the_last_phase() {
         .env("GCLOUD_SSH_OUTPUT", "Installing hpds... done")
         .assert()
         .success()
-        .stdout(predicate::str::contains("[4/4] reboot not needed ✓"))
+        .stdout(predicate::str::contains(
+            "✓ 4/4 reboot            not needed",
+        ))
         .stdout(predicate::str::contains("rebooting").not());
 }
 
@@ -2617,8 +2644,8 @@ fn setup_that_reboots_marks_the_reboot_phase_done() {
         .env("GCLOUD_LOG", "hpds-setup-log-succeeded.txt")
         .assert()
         .success()
-        .stdout(predicate::str::contains("[4/4] reboot ✓"))
-        .stdout(predicate::str::contains("give it a minute or two").not())
+        .stdout(predicate::str::contains("✓ 4/4 reboot            back up"))
+        .stdout(predicate::str::contains("give it a minute").not())
         .stdout(predicate::str::contains("Reconnect in a minute or two").not());
 }
 
@@ -2629,8 +2656,8 @@ fn a_failed_setup_script_marks_the_lab_setup_phase_failed() {
         .env("GCLOUD_SSH_EXIT", "1")
         .assert()
         .failure()
-        .stdout(predicate::str::contains("[3/4] lab setup ✗"))
-        .stdout(predicate::str::contains("[4/4]").not());
+        .stdout(predicate::str::contains("✗ 3/4 install software"))
+        .stdout(predicate::str::contains(" 4/4 ").not());
 }
 
 #[test]
@@ -2651,12 +2678,12 @@ fn setup_with_quiet_hides_phases_and_successes_but_keeps_failures() {
         "stderr was:\n{stderr}"
     );
     for hidden in [
-        "[1/4] create instance",
-        "[2/4] wait for ssh",
-        "[4/4] reboot",
-        "  ✓ Installing hpds",
-        "  ✓ system updates (apt upgrade)",
-        "  hpds setup: 4 steps",
+        "1/4 create instance",
+        "2/4 wait for ssh",
+        "4/4 reboot",
+        "✓ install hpds",
+        "✓ system updates (apt upgrade)",
+        "hpds setup",
     ] {
         assert!(
             !stdout.contains(hidden),
@@ -2664,10 +2691,9 @@ fn setup_with_quiet_hides_phases_and_successes_but_keeps_failures() {
         );
     }
     for shown in [
-        "  ✗ git defaults\n",
-        "        user.name is not set",
-        "  3 of 4 steps succeeded.",
-        "  on the instance:\n",
+        "\n    ✗ git defaults\n",
+        "\n        user.name is not set",
+        "\n    on the instance:\n",
         "Downloading the lab setup helpers\n",
     ] {
         assert!(stdout.contains(shown), "{shown:?}; stdout was:\n{stdout}");
@@ -2691,10 +2717,9 @@ fn update_shows_its_phase_and_re_renders_the_remote_steps() {
     assert!(output.status.success());
     let (stdout, stderr) = texts(&output);
     for expected in [
-        "  ✓ Updating hpds\n",
-        "  ✓ system updates (apt upgrade)\n",
-        "  All 2 steps succeeded. Details: /home/alice-example/hpds-setup.log\n",
-        "  on the instance:\n    - a reboot is pending",
+        "\n    ✓ update hpds\n",
+        "\n    ✓ system updates (apt upgrade)\n",
+        "\n    on the instance:\n      - a reboot is pending",
     ] {
         assert!(
             stdout.contains(expected),
@@ -2702,7 +2727,15 @@ fn update_shows_its_phase_and_re_renders_the_remote_steps() {
         );
     }
     assert!(
-        at(&stdout, "  ✓ Quarto\n") < at(&stdout, "[1/1] lab update ✓\n"),
+        !stdout.contains("steps succeeded"),
+        "a full tally is left to the phase line; stdout was:\n{stdout}"
+    );
+    assert!(
+        at(&stdout, "    ✓ Quarto\n")
+            < at(
+                &stdout,
+                "✓ update software  2 of 2 steps\n\n✓ updated `alpha`\n"
+            ),
         "stdout was:\n{stdout}"
     );
     assert!(!stdout.contains("Next steps:"), "stdout was:\n{stdout}");
@@ -2717,6 +2750,36 @@ fn update_shows_its_phase_and_re_renders_the_remote_steps() {
 }
 
 #[test]
+fn a_non_interactive_update_never_reboots_and_keeps_the_pending_reboot() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    let output = hpds(&env)
+        .env("GCLOUD_SSH_OUTPUT", fixture("compute-ssh-update.stdout"))
+        .args(["gcp", "update", "alpha"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let (stdout, stderr) = texts(&output);
+    assert!(
+        stdout.ends_with(
+            "    setup log  ~/hpds-setup.log on the instance\n\
+             \x20   on the instance:\n\
+             \x20     - a reboot is pending to finish the system updates; run `sudo reboot` when convenient\n"
+        ),
+        "stdout was:\n{stdout}"
+    );
+    for gone in ["reboot   ", "back up"] {
+        assert!(!stdout.contains(gone), "{gone}; stdout was:\n{stdout}");
+    }
+    assert!(!stderr.contains("Reboot `alpha`"), "stderr was:\n{stderr}");
+    let log = gcloud_log(&env);
+    assert!(
+        !log.iter().any(|line| line.contains("reboot")),
+        "log was: {log:?}"
+    );
+}
+
+#[test]
 fn a_failed_update_marks_its_phase_failed() {
     let env = setup();
     write_registry(&env, TWO_ENTRIES);
@@ -2725,7 +2788,7 @@ fn a_failed_update_marks_its_phase_failed() {
         .args(["gcp", "update", "alpha"])
         .assert()
         .failure()
-        .stdout(predicate::str::contains("[1/1] lab update ✗"));
+        .stdout(predicate::str::contains("✗ update software"));
 }
 
 #[test]
@@ -2738,7 +2801,7 @@ fn update_with_quiet_hides_its_phase_line() {
         .args(["gcp", "update", "alpha"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("lab update").not())
+        .stdout(predicate::str::contains("update software").not())
         .stdout(predicate::str::contains("✓").not())
         .stdout(predicate::str::contains("  on the instance:"));
 }
@@ -2756,10 +2819,10 @@ fn a_setup_with_a_failed_step_and_no_reboot_is_an_error() {
     assert!(!output.status.success());
     let (stdout, stderr) = texts(&output);
     assert!(
-        stdout.contains("[3/4] lab setup ✗\n"),
+        stdout.contains("✗ 3/4 install software  1 of 1 step failed\n"),
         "stdout was:\n{stdout}"
     );
-    assert!(!stdout.contains("✓ set up"), "stdout was:\n{stdout}");
+    assert!(!stdout.contains("is ready"), "stdout was:\n{stdout}");
     assert!(
         stderr.contains("error: the setup of `gamma` did not finish"),
         "stderr was:\n{stderr}"
@@ -2786,7 +2849,7 @@ fn an_update_with_a_failed_step_is_an_error() {
     assert!(!output.status.success());
     let (stdout, stderr) = texts(&output);
     assert!(
-        stdout.contains("[1/1] lab update ✗\n"),
+        stdout.contains("✗ update software  1 of 2 steps failed\n\n"),
         "stdout was:\n{stdout}"
     );
     assert!(!stdout.contains("✓ updated"), "stdout was:\n{stdout}");
@@ -2817,14 +2880,14 @@ fn a_lab_script_that_cannot_start_closes_its_phase_with_a_cross() {
     assert!(!output.status.success());
     let (stdout, stderr) = texts(&output);
     assert!(
-        stdout.contains("[2/4] wait for ssh ✓\n"),
+        stdout.contains("✓ 2/4 wait for ssh\n"),
         "stdout was:\n{stdout}"
     );
     assert!(
-        stdout.contains("[3/4] lab setup ✗\n"),
+        stdout.contains("✗ 3/4 install software\n"),
         "stdout was:\n{stdout}"
     );
-    assert!(!stdout.contains("[4/4]"), "stdout was:\n{stdout}");
+    assert!(!stdout.contains(" 4/4 "), "stdout was:\n{stdout}");
     assert!(
         stderr.contains("could not run `gcloud compute ssh"),
         "stderr was:\n{stderr}"
@@ -2882,9 +2945,9 @@ fn setup_watches_the_reboot_until_a_new_boot_answers() {
         gcloud_log(&env)
     );
     assert!(read_log(&env), "log was: {:?}", gcloud_log(&env));
-    let lab = at(&stdout, "[3/4] lab setup ✓\n");
-    let reboot = at(&stdout, "[4/4] reboot ✓\n");
-    let ready = at(&stdout, "✓ `gamma` is ready");
+    let lab = at(&stdout, "✓ 3/4 install software  2 of 2 steps\n");
+    let reboot = at(&stdout, "✓ 4/4 reboot            back up\n");
+    let ready = at(&stdout, "✓ `gamma` is ready\n");
     assert!(lab < reboot && reboot < ready, "stdout was:\n{stdout}");
     for expected in [
         "hpds gcp ssh gamma",
@@ -2897,7 +2960,13 @@ fn setup_watches_the_reboot_until_a_new_boot_answers() {
             "{expected}; stdout was:\n{stdout}"
         );
     }
-    for gone in ["give it a minute", "✓ set up", "next steps:"] {
+    for gone in [
+        "give it a minute",
+        "is set up",
+        "next steps:",
+        "on the instance:",
+        "a reboot is pending",
+    ] {
         assert!(!stdout.contains(gone), "{gone}; stdout was:\n{stdout}");
     }
 }
@@ -2916,7 +2985,7 @@ fn a_reboot_that_never_ends_is_an_error_after_the_ssh_wait() {
     assert!(!output.status.success());
     let (stdout, stderr) = texts(&output);
     assert_eq!(probes(&env), 31, "log was: {:?}", gcloud_log(&env));
-    assert!(stdout.contains("[4/4] reboot ✗\n"), "stdout was:\n{stdout}");
+    assert!(stdout.contains("✗ 4/4 reboot\n"), "stdout was:\n{stdout}");
     assert!(!stdout.contains("is ready"), "stdout was:\n{stdout}");
     assert!(
         stderr.contains("`gamma` did not come back from its reboot after 30 tries"),
@@ -2940,7 +3009,8 @@ fn the_log_says_the_setup_succeeded_when_the_reboot_cut_the_output() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "[3/4] lab setup ✓\n[4/4] reboot ✓\n",
+            "✓ 3/4 install software  checked in the setup log\n\
+             ✓ 4/4 reboot            back up\n",
         ))
         .stdout(predicate::str::contains("✓ `gamma` is ready"));
 }
@@ -2959,11 +3029,14 @@ fn the_log_names_the_failed_steps_when_the_reboot_cut_the_output() {
     let (stdout, stderr) = texts(&output);
     assert!(!stdout.contains("is ready"), "stdout was:\n{stdout}");
     assert!(
-        !stdout.contains("lab setup ✓"),
+        !stdout.contains("✓ 3/4 install software"),
         "the log says the setup failed; stdout was:\n{stdout}"
     );
     assert!(
-        stdout.contains("[3/4] lab setup ✗\n[4/4] reboot ✓\n"),
+        stdout.contains(
+            "✗ 3/4 install software  checked in the setup log\n\
+             ✓ 4/4 reboot            back up\n"
+        ),
         "stdout was:\n{stdout}"
     );
     assert!(
@@ -3026,9 +3099,15 @@ fn setup_without_a_reboot_neither_watches_nor_reads_the_log() {
         .env("GCLOUD_SSH_OUTPUT", fixture("compute-ssh-update.stdout"))
         .assert()
         .success()
-        .stdout(predicate::str::contains("[4/4] reboot not needed ✓"))
+        .stdout(predicate::str::contains(
+            "✓ 4/4 reboot            not needed",
+        ))
         .stdout(predicate::str::contains("✓ `gamma` is ready"))
-        .stdout(predicate::str::contains("hpds gcp stop gamma"));
+        .stdout(predicate::str::contains(
+            "    setup log    ~/hpds-setup.log on the instance\n\
+             \x20   on the instance:\n\
+             \x20     - a reboot is pending to finish the system updates; run `sudo reboot` when convenient\n",
+        ));
     assert_eq!(probes(&env), 1, "log was: {:?}", gcloud_log(&env));
     assert!(!read_log(&env), "log was: {:?}", gcloud_log(&env));
 }
@@ -3044,8 +3123,10 @@ fn an_unreadable_boot_id_falls_back_to_waiting_it_out() {
         .env("GCLOUD_BOOT_IDS", "garbage")
         .assert()
         .success()
-        .stdout(predicate::str::contains("[4/4] reboot ✓"))
-        .stdout(predicate::str::contains("give it a minute or two"));
+        .stdout(predicate::str::contains(
+            "✓ 4/4 reboot            rebooting, give it a minute\n",
+        ))
+        .stdout(predicate::str::contains("✓ `gamma` is set up\n"));
     assert_eq!(probes(&env), 1, "log was: {:?}", gcloud_log(&env));
     assert!(!read_log(&env), "log was: {:?}", gcloud_log(&env));
 }
@@ -3063,7 +3144,7 @@ fn setup_with_quiet_watches_the_reboot_silently() {
         .unwrap();
     assert!(output.status.success());
     let (stdout, stderr) = texts(&output);
-    for hidden in ["[4/4]", "is ready", "hpds gcp stop gamma"] {
+    for hidden in ["4/4 reboot", "is ready", "hpds gcp stop gamma"] {
         assert!(!stdout.contains(hidden), "{hidden}; stdout was:\n{stdout}");
     }
     assert!(stderr.is_empty(), "stderr was:\n{stderr}");
@@ -3093,7 +3174,7 @@ fn update_probes_the_instance_before_running_the_script() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "[1/1] lab update: connecting to `alpha` over ssh\n",
+            "  update software  connecting over ssh\n",
         ));
     assert!(
         position(&env, UPDATE_PROBE) < position(&env, UPDATE_SSH),
@@ -3120,7 +3201,7 @@ fn an_update_that_cannot_connect_does_not_run_the_script() {
     let (stdout, stderr) = texts(&output);
     assert!(!ran(&env, UPDATE_SSH), "log was: {:?}", gcloud_log(&env));
     assert!(
-        stdout.contains("[1/1] lab update ✗\n"),
+        stdout.contains("✗ update software\n"),
         "stdout was:\n{stdout}"
     );
     for expected in [
@@ -3154,7 +3235,7 @@ fn an_update_without_its_opening_line_does_not_take_an_older_run_from_the_log() 
     let (stdout, stderr) = texts(&output);
     assert!(!stdout.contains("✓ updated"), "stdout was:\n{stdout}");
     assert!(
-        stdout.contains("[1/1] lab update ✗\n"),
+        stdout.contains("✗ update software\n"),
         "stdout was:\n{stdout}"
     );
     assert!(
@@ -3178,7 +3259,7 @@ fn an_update_cut_by_a_reboot_with_an_unreadable_boot_id_is_unconfirmed() {
     let (stdout, stderr) = texts(&output);
     assert!(!stdout.contains("✓ updated"), "stdout was:\n{stdout}");
     assert!(
-        stdout.contains("[1/1] lab update ✗\n"),
+        stdout.contains("✗ update software  1 of 3 steps\n"),
         "stdout was:\n{stdout}"
     );
     for expected in [
@@ -3210,7 +3291,9 @@ fn a_finished_update_with_an_unreadable_boot_id_still_succeeds() {
         .assert()
         .success()
         .stdout(predicate::str::contains("✓ updated `alpha`"))
-        .stdout(predicate::str::contains("give it a minute or two"));
+        .stdout(predicate::str::contains(
+            "    reboot     rebooting, give it a minute\n",
+        ));
 }
 
 #[test]
@@ -3223,7 +3306,14 @@ fn a_reboot_that_never_ends_after_a_failed_step_says_the_setup_did_not_finish() 
         .unwrap();
     assert!(!output.status.success());
     let (stdout, stderr) = texts(&output);
-    assert!(stdout.contains("[4/4] reboot ✗\n"), "stdout was:\n{stdout}");
+    assert!(
+        stdout.contains(
+            "✗ 4/4 reboot\n    on the instance:\n\
+             \x20     - set your git identity with `git config --global user.email you@example.org`\n\
+             \x20     - log out and back in so the docker group membership takes effect\n\n"
+        ),
+        "without a confirmed reboot every next step stays; stdout was:\n{stdout}"
+    );
     for expected in [
         "did not come back from its reboot after 30 tries",
         "the setup of `gamma` did not finish",
@@ -3274,10 +3364,13 @@ fn setup_cut_by_a_reboot_with_an_unreadable_boot_id_is_unconfirmed() {
     assert!(!output.status.success());
     let (stdout, stderr) = texts(&output);
     assert!(
-        stdout.contains("[3/4] lab setup ✗\n[4/4] reboot ✓\n"),
+        stdout.contains(
+            "✗ 3/4 install software  1 of 3 steps\n\
+             ✓ 4/4 reboot            rebooting, give it a minute\n"
+        ),
         "stdout was:\n{stdout}"
     );
-    for gone in ["✓ set up", "is ready", "next steps:"] {
+    for gone in ["is set up", "is ready", "next steps:"] {
         assert!(!stdout.contains(gone), "{gone}; stdout was:\n{stdout}");
     }
     for expected in [
@@ -3306,9 +3399,11 @@ fn setup_finished_before_a_reboot_with_an_unreadable_boot_id_succeeds() {
         .env("GCLOUD_BOOT_IDS", "garbage")
         .assert()
         .success()
-        .stdout(predicate::str::contains("[3/4] lab setup ✓"))
         .stdout(predicate::str::contains(
-            "a minute or two before connecting",
+            "✓ 3/4 install software  2 of 2 steps\n\
+             ✓ 4/4 reboot            rebooting, give it a minute\n\
+             \n\
+             ✓ `gamma` is set up\n",
         ));
 }
 
@@ -3328,7 +3423,7 @@ fn setup_whose_output_never_opened_cannot_take_the_log_as_its_verdict() {
     assert!(!output.status.success());
     let (stdout, stderr) = texts(&output);
     assert!(
-        stdout.contains("[3/4] lab setup ✗\n[4/4] reboot ✓\n"),
+        stdout.contains("✗ 3/4 install software\n✓ 4/4 reboot            back up\n"),
         "stdout was:\n{stdout}"
     );
     assert!(!stdout.contains("is ready"), "stdout was:\n{stdout}");
@@ -3356,7 +3451,7 @@ fn setup_whose_output_tallied_success_stands_over_a_log_without_a_tally() {
         .env("GCLOUD_LOG", "hpds-setup-log-unfinished.txt")
         .assert()
         .success()
-        .stdout(predicate::str::contains("[4/4] reboot ✓"))
+        .stdout(predicate::str::contains("✓ 4/4 reboot"))
         .stdout(predicate::str::contains("✓ `gamma` is ready"));
     assert!(read_log(&env), "log was: {:?}", gcloud_log(&env));
 }
@@ -3373,7 +3468,7 @@ fn setup_stops_waiting_for_ssh_at_a_refusal_from_outside_the_stanford_network() 
     let (stdout, stderr) = texts(&output);
     assert_eq!(probes(&env), 1, "log was: {:?}", gcloud_log(&env));
     assert!(
-        stdout.contains("[2/4] wait for ssh ✗\n"),
+        stdout.contains("✗ 2/4 wait for ssh\n"),
         "stdout was:\n{stdout}"
     );
     for expected in [

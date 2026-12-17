@@ -41,7 +41,7 @@ pub use progress::progress_bar;
 pub use progress::{Spinner, spinner};
 pub use prompt::{
     can_prompt, confirm, multiselect_all, multiselect_with_defaults, select, select_explained,
-    select_with_help, set_non_interactive, text, text_explained, text_with_help,
+    set_non_interactive, text, text_explained,
 };
 
 use std::io::IsTerminal;

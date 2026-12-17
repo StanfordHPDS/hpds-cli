@@ -1,6 +1,6 @@
-//! How `hpds gcp setup` and `hpds gcp update` show their progress: the
-//! numbered phase lines, and the remote lab script's output re-rendered
-//! line by line. The remote runs `hpds setup --profile server` through a
+//! How `hpds gcp setup` and `hpds gcp update` show the remote lab
+//! script's output, re-rendered line by line under its phase in the
+//! layout of [`layout`]. The remote runs `hpds setup --profile server` through a
 //! pipe, so its output arrives uncolored and only as each step finishes;
 //! here it is split into lines, classified, and rendered with checks and
 //! crosses, while lines hpds does not recognize pass through unchanged so
@@ -8,50 +8,13 @@
 //! filtered line by line, dropping its own progress chatter. Everything
 //! here is pure; the command layer runs gcloud and prints.
 
-use crate::ui::{ERROR_STYLE, SUCCESS_STYLE, WARN_STYLE, paint};
-
-use super::layout::DIM_STYLE;
+use crate::ui::paint;
 
 use super::create::{REBOOT_NOTICE, is_gcloud_chatter, is_ssh_exit_report};
-
-/// The style of the remote run's opening line.
-pub(crate) const HEADER_STYLE: anstyle::Style = anstyle::Style::new().bold();
+use super::layout::{self, CHILD_INDENT};
 
 /// The style of remote lines hpds passes through unchanged.
 pub(crate) const PASSTHROUGH_STYLE: anstyle::Style = anstyle::Style::new().dimmed();
-
-/// How far the remote run's lines are indented under their phase line.
-const INDENT: &str = "  ";
-
-/// `[n/total] title`: the label of phase `number` (counting from 1).
-pub(crate) fn phase_label(number: usize, total: usize, title: &str) -> String {
-    format!("[{number}/{total}] {title}")
-}
-
-/// A green `✓` when `ok`, else a red `✗`, colored only with `use_color`.
-fn mark(ok: bool, use_color: bool) -> String {
-    if ok {
-        paint(SUCCESS_STYLE, "✓", use_color)
-    } else {
-        paint(ERROR_STYLE, "✗", use_color)
-    }
-}
-
-/// The line that closes phase `number`: its label followed by a `✓` when
-/// `ok`, else a `✗`, green or red with `use_color`.
-pub(crate) fn phase_line(
-    number: usize,
-    total: usize,
-    title: &str,
-    ok: bool,
-    use_color: bool,
-) -> String {
-    format!(
-        "{} {}",
-        phase_label(number, total, title),
-        mark(ok, use_color)
-    )
-}
 
 /// `"step"` or `"steps"` for `count` steps.
 fn steps_noun(count: usize) -> &'static str {
@@ -245,13 +208,17 @@ pub(crate) struct Shown {
 /// Re-renders the remote lab script's output one line at a time, and keeps
 /// count of the steps that have ended for the progress message.
 ///
-/// The lab script's own steps and `hpds setup`'s steps become `✓`/`✗`
-/// lines indented under the phase; the opening line and the closing tally
-/// are styled; `Next steps:` becomes one `on the instance:` heading over
-/// its items; blank lines and the reboot notice (which the reboot phase
-/// reports) show nothing; and everything else passes through unchanged,
-/// dimmed when colors are on, except a failed step's indented error
-/// detail, which is never dimmed.
+/// The lab script's own steps and `hpds setup`'s steps become mark-first
+/// lines indented under the phase (see [`layout::step_line`]), with a
+/// failed step's error detail re-indented under it and never dimmed. The
+/// opening line shows nothing: its step count goes into [`Self::progress`]
+/// for the phase's spinner. The closing tally shows nothing either: the
+/// phase line says how the steps ended (see [`Self::summary`]). The items
+/// of `Next steps:` show nothing yet: they are held (see
+/// [`Self::next_steps`]) until the run's outcome says which still apply
+/// (see [`next_steps_block`]). Blank lines and the reboot notice (which
+/// the reboot phase reports) show nothing, and everything else passes
+/// through unchanged, dimmed when colors are on.
 #[derive(Debug)]
 pub(crate) struct RemoteRender {
     use_color: bool,
@@ -261,14 +228,19 @@ pub(crate) struct RemoteRender {
     total: Option<usize>,
     /// How many steps have ended so far.
     done: usize,
+    /// How many of those failed.
+    failed_steps: usize,
+    /// How many steps the closing tally counted as failed.
+    tally_failed: usize,
     /// Whether a step failed or the tally counted a failure.
     failed: bool,
     /// Whether the closing tally arrived.
     tallied: bool,
     /// Whether the lines now arriving are the items of `Next steps:`.
     in_next_steps: bool,
-    /// Whether the `on the instance:` heading has been shown.
-    heading_shown: bool,
+    /// The items of every `Next steps:` list so far, held back until the
+    /// run's outcome says which still apply (see [`next_steps_block`]).
+    next_steps: Vec<String>,
     /// Whether the last recognized line was a failed step, whose indented
     /// error detail follows it.
     after_failure: bool,
@@ -283,10 +255,12 @@ impl RemoteRender {
             waiting: waiting.to_string(),
             total: None,
             done: 0,
+            failed_steps: 0,
+            tally_failed: 0,
             failed: false,
             tallied: false,
             in_next_steps: false,
-            heading_shown: false,
+            next_steps: Vec::new(),
             after_failure: false,
         }
     }
@@ -297,7 +271,8 @@ impl RemoteRender {
         let after_failure = std::mem::take(&mut self.after_failure);
         if self.in_next_steps {
             if let RemoteLine::Bullet(item) = kind {
-                return vec![essential(format!("{INDENT}  - {item}"))];
+                self.next_steps.push(item.to_string());
+                return Vec::new();
             }
             self.in_next_steps = false;
         }
@@ -305,52 +280,31 @@ impl RemoteRender {
             RemoteLine::Blank | RemoteLine::Reboot => Vec::new(),
             RemoteLine::NextSteps => {
                 self.in_next_steps = true;
-                if self.heading_shown {
-                    Vec::new()
-                } else {
-                    self.heading_shown = true;
-                    vec![essential(format!("{INDENT}on the instance:"))]
-                }
+                Vec::new()
             }
-            RemoteLine::Header { steps, log } => {
+            RemoteLine::Header { steps, .. } => {
                 self.total = Some(steps);
                 self.done = 0;
-                let name = paint(HEADER_STYLE, "hpds setup", self.use_color);
-                let count = format!("{steps} {}", steps_noun(steps));
-                let text = match log {
-                    Some(path) => format!("{INDENT}{name}: {count}; full log: {path}"),
-                    None => format!("{INDENT}{name}: {count}"),
-                };
-                vec![Shown {
-                    text,
-                    essential: false,
-                }]
+                self.failed_steps = 0;
+                Vec::new()
             }
             RemoteLine::Step { title, ok } => {
                 self.done += 1;
+                if !ok {
+                    self.failed_steps += 1;
+                }
                 vec![self.result(title, ok)]
             }
-            RemoteLine::Labeled { label, ok } => vec![self.result(label, ok)],
+            RemoteLine::Labeled { label, ok } => vec![self.result(&layout::step_title(label), ok)],
             RemoteLine::Tally { succeeded, total } => {
+                // The phase line says how the steps ended (see
+                // [`Self::summary`]), so the tally itself shows nothing.
                 self.tallied = true;
-                let all = succeeded >= total;
-                self.failed |= !all;
-                let style = if all {
-                    SUCCESS_STYLE
-                } else if succeeded == 0 {
-                    ERROR_STYLE
-                } else {
-                    WARN_STYLE
-                };
-                let text = line.trim();
-                let (count, rest) = match text.split_once(" succeeded.") {
-                    Some((count, rest)) => (format!("{count} succeeded."), rest),
-                    None => (text.to_string(), ""),
-                };
-                vec![Shown {
-                    text: format!("{INDENT}{}{rest}", paint(style, &count, self.use_color)),
-                    essential: !all,
-                }]
+                if succeeded < total {
+                    self.failed = true;
+                    self.tally_failed = total - succeeded;
+                }
+                Vec::new()
             }
             RemoteLine::Bullet(_) | RemoteLine::Other(_)
                 if after_failure && line.starts_with(char::is_whitespace) =>
@@ -358,7 +312,7 @@ impl RemoteRender {
                 // A failed step's error detail stays as bright as the
                 // step line above it.
                 self.after_failure = true;
-                vec![essential(line.to_string())]
+                vec![essential(layout::detail_line(line))]
             }
             RemoteLine::Bullet(_) | RemoteLine::Other(_) => {
                 vec![essential(paint(PASSTHROUGH_STYLE, line, self.use_color))]
@@ -371,7 +325,7 @@ impl RemoteRender {
         self.failed |= !ok;
         self.after_failure = !ok;
         Shown {
-            text: format!("{INDENT}{} {title}", mark(ok, self.use_color)),
+            text: layout::step_line(ok, title, self.use_color),
             essential: !ok,
         }
     }
@@ -380,14 +334,29 @@ impl RemoteRender {
     pub(crate) fn progress(&self) -> String {
         match self.total {
             _ if self.tallied => "finishing up".to_string(),
-            Some(total) => format!("{} of {total} {} done", self.done, steps_noun(total)),
+            Some(total) => format!("{} of {total} {}", self.done, steps_noun(total)),
             None => self.waiting.clone(),
         }
     }
 
-    /// How many steps ended and failed, for the phase line.
+    /// How the steps ended, for the line that closes the phase: how many
+    /// failed when any did (`1 of 16 steps failed`), otherwise how many
+    /// ended (`16 of 16 steps`). `None` until the run's opening line
+    /// arrived.
     pub(crate) fn summary(&self) -> Option<String> {
-        None
+        let total = self.total?;
+        let noun = steps_noun(total);
+        let failed = self.failed_steps.max(self.tally_failed);
+        Some(if failed == 0 {
+            format!("{} of {total} {noun}", self.done)
+        } else {
+            format!("{failed} of {total} {noun} failed")
+        })
+    }
+
+    /// The items of the run's `Next steps:` lists, in order.
+    pub(crate) fn next_steps(&self) -> &[String] {
+        &self.next_steps
     }
 
     /// Whether the run's opening line arrived.
@@ -406,6 +375,40 @@ impl RemoteRender {
     }
 }
 
+/// Whether the remote next step `item` is done by a reboot: the pending
+/// reboot `hpds setup` reports after the system updates, and the new login
+/// that docker group membership needs. Matched by the stable part of the
+/// remote wording, in any case.
+pub(crate) fn satisfied_by_reboot(item: &str) -> bool {
+    reboot_pending(item)
+        || item
+            .to_lowercase()
+            .contains("docker group membership takes effect")
+}
+
+/// Whether the remote next step `item` says a reboot is pending to finish
+/// the system updates, in any case.
+pub(crate) fn reboot_pending(item: &str) -> bool {
+    item.to_lowercase().starts_with("a reboot is pending")
+}
+
+/// The held next steps of a run as lines to show once its outcome is
+/// known: a dim `on the instance:` heading over `- item` lines, leaving out
+/// the steps a reboot did when `rebooted` (a new boot was seen), and
+/// nothing at all when no step is left.
+pub(crate) fn next_steps_block(items: &[String], rebooted: bool, use_color: bool) -> Vec<String> {
+    let left: Vec<&String> = items
+        .iter()
+        .filter(|item| !(rebooted && satisfied_by_reboot(item)))
+        .collect();
+    if left.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![layout::child_note("on the instance:", use_color)];
+    lines.extend(left.iter().map(|item| format!("{CHILD_INDENT}  - {item}")));
+    lines
+}
+
 /// A line that still shows under `--quiet`.
 fn essential(text: String) -> Shown {
     Shown {
@@ -415,8 +418,10 @@ fn essential(text: String) -> Shown {
 }
 
 /// Filters gcloud's stderr line by line, dropping gcloud's own progress
-/// and warnings, its closing report that ssh exited with an error, and
-/// blank lines, so the lines left are real complaints.
+/// and warnings, its closing report that ssh exited with an error, ssh's
+/// note that the instance closed the connection (which a reboot at the end
+/// of the lab script always causes, and which the reboot phase reports),
+/// and blank lines, so the lines left are real complaints.
 #[derive(Debug, Default)]
 pub(crate) struct StderrFilter {
     lines: LineSplitter,
@@ -448,6 +453,12 @@ fn worth_showing(line: &str) -> bool {
         && !is_gcloud_chatter(line)
         && !is_ssh_exit_report(line)
         && !is_iap_tunnel_notice(line)
+        && !is_closed_by_remote(line)
+}
+
+/// Whether `line` is ssh's `Connection to <host> closed by remote host.`
+fn is_closed_by_remote(line: &str) -> bool {
+    line.starts_with("Connection to ") && line.trim_end().ends_with(" closed by remote host.")
 }
 
 /// Whether `line` continues gcloud's `WARNING:` that the IAP tunnel would
@@ -462,6 +473,8 @@ fn is_iap_tunnel_notice(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gcp::layout::DIM_STYLE;
+    use crate::ui::{ERROR_STYLE, SUCCESS_STYLE};
 
     /// `text` without its ANSI SGR sequences.
     fn strip_ansi(text: &str) -> String {
@@ -495,40 +508,6 @@ mod tests {
     }
 
     const LOG: &str = "/home/alice-example/hpds-setup.log";
-
-    #[test]
-    fn phases_are_numbered_from_one() {
-        assert_eq!(
-            phase_label(1, 4, "create instance"),
-            "[1/4] create instance"
-        );
-        assert_eq!(phase_label(4, 4, "reboot"), "[4/4] reboot");
-    }
-
-    #[test]
-    fn a_phase_ends_with_a_check_or_a_cross() {
-        assert_eq!(
-            phase_line(2, 4, "wait for ssh", true, false),
-            "[2/4] wait for ssh ✓"
-        );
-        assert_eq!(
-            phase_line(1, 4, "create instance", false, false),
-            "[1/4] create instance ✗"
-        );
-    }
-
-    #[test]
-    fn phase_marks_are_green_and_red_only_with_color() {
-        let ok = phase_line(3, 4, "lab setup", true, true);
-        assert!(ok.contains(&paint(SUCCESS_STYLE, "✓", true)), "{ok:?}");
-        assert_eq!(strip_ansi(&ok), "[3/4] lab setup ✓");
-        let failed = phase_line(3, 4, "lab setup", false, true);
-        assert!(
-            failed.contains(&paint(ERROR_STYLE, "✗", true)),
-            "{failed:?}"
-        );
-        assert_eq!(strip_ansi(&failed), "[3/4] lab setup ✗");
-    }
 
     #[test]
     fn lines_split_across_chunks_come_out_whole() {
@@ -703,7 +682,6 @@ mod tests {
                 shown("    ✗ git defaults", true),
                 shown("        user.name is not set", true),
                 shown("    ✓ Quarto", false),
-                shown("    2 of 3 steps succeeded.", true),
             ]
         );
     }
@@ -728,23 +706,126 @@ mod tests {
     }
 
     #[test]
-    fn next_steps_show_under_one_heading() {
+    fn next_steps_are_held_and_shown_later_under_one_heading() {
+        let mut render = RemoteRender::new("starting", false);
+        let shown: Vec<Shown> = [
+            "Next steps:",
+            "  - run `gh auth login`",
+            "  - log out and back in",
+            "",
+            "Next steps:",
+            "  - reboot later",
+        ]
+        .iter()
+        .flat_map(|line| render.line(line))
+        .collect();
+        assert!(shown.is_empty(), "{shown:?}");
         assert_eq!(
-            render_all(&[
-                "Next steps:",
-                "  - run `gh auth login`",
-                "  - log out and back in",
-                "",
-                "Next steps:",
-                "  - reboot later",
-            ]),
+            render.next_steps(),
+            ["run `gh auth login`", "log out and back in", "reboot later"]
+        );
+        assert_eq!(
+            next_steps_block(render.next_steps(), false, false),
             [
-                shown("    on the instance:", true),
-                shown("      - run `gh auth login`", true),
-                shown("      - log out and back in", true),
-                shown("      - reboot later", true),
+                "    on the instance:",
+                "      - run `gh auth login`",
+                "      - log out and back in",
+                "      - reboot later",
             ]
         );
+        let colored = next_steps_block(render.next_steps(), false, true);
+        assert!(
+            colored[0].contains(&paint(DIM_STYLE, "on the instance:", true)),
+            "{colored:?}"
+        );
+    }
+
+    /// The next steps the remote `hpds setup` gives for the docker group
+    /// and a pending reboot, in its current and an older wording.
+    const DONE_BY_A_REBOOT: [&str; 3] = [
+        "Docker group membership takes effect after the next login",
+        "log out and back in so the docker group membership takes effect",
+        "a reboot is pending to finish the system updates; run `sudo reboot`",
+    ];
+
+    #[test]
+    fn a_confirmed_reboot_leaves_out_the_steps_it_did() {
+        for item in DONE_BY_A_REBOOT {
+            assert!(satisfied_by_reboot(item), "{item}");
+        }
+        let items: Vec<String> = DONE_BY_A_REBOOT
+            .iter()
+            .map(|item| item.to_string())
+            .chain(std::iter::once(
+                "set your git identity with `git config --global user.email you@example.org`"
+                    .to_string(),
+            ))
+            .collect();
+        assert_eq!(
+            next_steps_block(&items, true, false),
+            [
+                "    on the instance:",
+                "      - set your git identity with `git config --global user.email you@example.org`",
+            ]
+        );
+    }
+
+    #[test]
+    fn without_a_confirmed_reboot_every_step_is_kept() {
+        let items: Vec<String> = DONE_BY_A_REBOOT
+            .iter()
+            .map(|item| item.to_string())
+            .collect();
+        let block = next_steps_block(&items, false, false);
+        assert_eq!(block.len(), 1 + DONE_BY_A_REBOOT.len(), "{block:?}");
+        for item in DONE_BY_A_REBOOT {
+            assert!(block.contains(&format!("      - {item}")), "{block:?}");
+        }
+    }
+
+    #[test]
+    fn the_heading_goes_when_a_reboot_did_every_step() {
+        let items: Vec<String> = DONE_BY_A_REBOOT
+            .iter()
+            .map(|item| item.to_string())
+            .collect();
+        assert!(next_steps_block(&items, true, false).is_empty());
+        assert!(next_steps_block(&[], false, false).is_empty());
+    }
+
+    #[test]
+    fn unknown_next_steps_print_unchanged_either_way() {
+        for item in [
+            "run `gh auth login` to finish setting up gh",
+            "reboot when convenient to load the new kernel",
+            "Docker is installed; nothing else to do",
+        ] {
+            assert!(!satisfied_by_reboot(item), "{item}");
+            for rebooted in [true, false] {
+                assert_eq!(
+                    next_steps_block(&[item.to_string()], rebooted, false),
+                    [
+                        "    on the instance:".to_string(),
+                        format!("      - {item}")
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_pending_reboot_step_asks_for_a_reboot() {
+        assert!(reboot_pending(
+            "a reboot is pending to finish the system updates; run `sudo reboot` when convenient"
+        ));
+        assert!(reboot_pending("A reboot is pending"));
+        for item in [
+            "Docker group membership takes effect after the next login",
+            "reboot when convenient to load the new kernel",
+            "set your git identity with `git config --global user.email you@example.org`",
+        ] {
+            assert!(!reboot_pending(item), "{item}");
+        }
     }
 
     #[test]
@@ -753,15 +834,16 @@ mod tests {
             render_all(&["  - not a next step"]),
             [shown("  - not a next step", true)]
         );
+        let mut render = RemoteRender::new("starting", false);
+        let shown_lines: Vec<Shown> = ["Next steps:", "  - one", "Other text", "  - two"]
+            .iter()
+            .flat_map(|line| render.line(line))
+            .collect();
         assert_eq!(
-            render_all(&["Next steps:", "  - one", "Other text", "  - two"]),
-            [
-                shown("    on the instance:", true),
-                shown("      - one", true),
-                shown("Other text", true),
-                shown("  - two", true),
-            ]
+            shown_lines,
+            [shown("Other text", true), shown("  - two", true)]
         );
+        assert_eq!(render.next_steps(), ["one"]);
     }
 
     #[test]
@@ -811,7 +893,7 @@ mod tests {
     }
 
     #[test]
-    fn colors_style_marks_tallies_headings_and_passthrough() {
+    fn colors_style_marks_and_passthrough_and_drop_tallies() {
         let mut render = RemoteRender::new("starting", true);
         let lines: Vec<Shown> = [
             "hpds setup --profile server: 2 steps.",
@@ -833,26 +915,9 @@ mod tests {
             texts[1].contains(&paint(ERROR_STYLE, "✗", true)),
             "{texts:?}"
         );
-        assert!(
-            texts[2].contains(&paint(DIM_STYLE, "1 of 2 steps succeeded.", true)),
-            "{texts:?}"
-        );
-        assert!(
-            texts[3].contains(&paint(DIM_STYLE, "on the instance:", true)),
-            "{texts:?}"
-        );
-        assert_eq!(texts[4], paint(PASSTHROUGH_STYLE, "odd line", true));
+        assert_eq!(texts[2], paint(PASSTHROUGH_STYLE, "odd line", true));
         let plain: Vec<String> = texts.iter().map(|text| strip_ansi(text)).collect();
-        assert_eq!(
-            plain,
-            [
-                "    ✓ R (rig)",
-                "    ✗ Quarto",
-                "    1 of 2 steps succeeded.",
-                "    on the instance:",
-                "odd line",
-            ]
-        );
+        assert_eq!(plain, ["    ✓ R (rig)", "    ✗ Quarto", "odd line",]);
     }
 
     #[test]
@@ -906,7 +971,12 @@ mod tests {
         render.line("hpds setup --profile server: 16 steps.");
         render.line("[1/16] R (rig) ✓");
         render.line("[2/16] Quarto ✗");
-        assert_eq!(render.summary().as_deref(), Some("2 of 16 steps, 1 failed"));
+        assert_eq!(render.summary().as_deref(), Some("1 of 16 steps failed"));
+        let mut render = RemoteRender::new("starting", false);
+        render.line("hpds setup --profile server: 3 steps.");
+        render.line("Updating hpds... failed");
+        render.line("1 of 3 steps succeeded.");
+        assert_eq!(render.summary().as_deref(), Some("2 of 3 steps failed"));
     }
 
     #[test]
@@ -1018,6 +1088,20 @@ mod tests {
         assert_eq!(
             filter.feed(b"please see the log\nTo increase the disk, resize it\n"),
             ["please see the log", "To increase the disk, resize it"]
+        );
+    }
+
+    #[test]
+    fn a_connection_closed_by_the_rebooting_instance_is_dropped() {
+        let mut filter = StderrFilter::default();
+        assert!(
+            filter
+                .feed(b"Connection to 203.0.113.10 closed by remote host.\n")
+                .is_empty()
+        );
+        assert_eq!(
+            filter.feed(b"Connection to 203.0.113.10 refused: closed by remote host soon\n"),
+            ["Connection to 203.0.113.10 refused: closed by remote host soon"]
         );
     }
 
