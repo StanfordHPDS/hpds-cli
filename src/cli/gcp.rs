@@ -786,6 +786,9 @@ fn update(args: UpdateArgs) -> anyhow::Result<()> {
     ran
 }
 
+/// The answer the reboot offer after an update starts on.
+const OFFER_REBOOT_DEFAULT: bool = true;
+
 /// Ask `question`, whether to reboot the instance after an update. The
 /// default is no, since a reboot interrupts whatever runs on the instance,
 /// and without a terminal to ask in the answer is no.
@@ -794,6 +797,27 @@ fn ask_to_reboot(question: &str) -> anyhow::Result<bool> {
         return Ok(false);
     }
     ui::confirm(question, false)
+}
+
+/// Stub for the end of an update.
+struct UpdateTail<'a> {
+    watch: ScriptWatch<'a>,
+    phases: Phases,
+    number: usize,
+    brought_up: bool,
+}
+
+impl UpdateTail<'_> {
+    fn finish(
+        &self,
+        _run: &ScriptRun,
+        _boot: Option<&str>,
+        _held: &mut Vec<String>,
+        _ask: impl FnOnce(&str) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<()> {
+        let _ = (&self.watch, self.phases, self.number, self.brought_up);
+        todo!()
+    }
 }
 
 /// Show the next steps left for the user on the instance (see
@@ -1638,6 +1662,18 @@ fn ask_until_valid<T>(
     }
 }
 
+/// Stub for the prompt loop with its prompt passed in.
+fn keep_asking<T>(
+    _prompt: &str,
+    _suggestion: Option<&str>,
+    _explanation: &str,
+    _guidance: Option<&str>,
+    _check: impl Fn(&str) -> anyhow::Result<T>,
+    _ask: impl FnMut(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
+) -> anyhow::Result<T> {
+    todo!()
+}
+
 /// What a re-asked question starts with after `rejected` was refused: the
 /// `suggestion` again when the answer was left empty, otherwise the refused
 /// answer as typed, to fix in place.
@@ -2153,6 +2189,8 @@ mod tests {
         reboot: crate::install::CommandOutput,
         boots: std::sync::Mutex<Vec<&'static str>>,
         commands: std::sync::Mutex<Vec<String>>,
+        /// The spinner shown while each command ran.
+        spinners: std::sync::Mutex<Vec<Option<String>>>,
     }
 
     impl RebootingInstance {
@@ -2167,6 +2205,7 @@ mod tests {
                 },
                 boots: std::sync::Mutex::new(boots.iter().rev().copied().collect()),
                 commands: std::sync::Mutex::new(Vec::new()),
+                spinners: std::sync::Mutex::new(Vec::new()),
             }
         }
 
@@ -2187,6 +2226,10 @@ mod tests {
         ) -> anyhow::Result<crate::install::CommandOutput> {
             let command = args.last().unwrap().to_string();
             self.commands.lock().unwrap().push(command.clone());
+            self.spinners
+                .lock()
+                .unwrap()
+                .push(ui::active_spinner_message());
             if command == remote::REBOOT_COMMAND {
                 return Ok(self.reboot.clone());
             }
@@ -2217,6 +2260,21 @@ mod tests {
         }
     }
 
+    /// A watch on `gamma` through `gcloud` that gives up after 3 probes.
+    fn quick_watch<'a>(gcloud: &'a Gcloud<'a>, entry: &'a SavedInstance) -> ScriptWatch<'a> {
+        ScriptWatch {
+            gcloud,
+            script: LabScript::Update,
+            nickname: "gamma",
+            entry,
+            wait: create::SshWait {
+                attempts: 3,
+                delay: std::time::Duration::ZERO,
+                limit: std::time::Duration::from_secs(60),
+            },
+        }
+    }
+
     /// Offer the reboot after `run` on `instance`, phase 2 past the single
     /// counted one, with `answer` as the user's answer; the question asked,
     /// if any, the result, and the lines shown.
@@ -2241,7 +2299,7 @@ mod tests {
         };
         let mut asked = None;
         let (result, transcript) = ui::capture(|| {
-            watch.reboot_on_request(&phases(1, true), 2, run, old_boot, |question| {
+            watch.reboot_on_request(&phases(1, false), 2, run, old_boot, |question| {
                 asked = Some(question.to_string());
                 Ok(answer)
             })
@@ -2264,7 +2322,13 @@ mod tests {
             Some("Reboot `gamma` now to finish the system updates?")
         );
         assert!(result.unwrap());
-        assert_eq!(lines, ["✓ reboot           back up"]);
+        assert_eq!(
+            lines,
+            [
+                "  reboot           connecting over ssh",
+                "✓ reboot           back up"
+            ]
+        );
         assert_eq!(
             instance.commands(),
             [
@@ -2325,7 +2389,10 @@ mod tests {
             crate::ui::hint_of(&err).as_deref(),
             Some("give it a few more minutes, then connect with `hpds gcp ssh gamma`")
         );
-        assert_eq!(lines, ["✗ reboot"]);
+        assert_eq!(
+            lines,
+            ["  reboot           connecting over ssh", "✗ reboot"]
+        );
         assert_eq!(
             run.next_steps_block(false),
             [
@@ -2348,8 +2415,219 @@ mod tests {
             "{chain}"
         );
         assert!(chain.contains("sudo: a password is required"), "{chain}");
-        assert_eq!(lines, ["✗ reboot"]);
+        assert_eq!(
+            lines,
+            ["  reboot           connecting over ssh", "✗ reboot"]
+        );
         assert_eq!(instance.commands(), [remote::REBOOT_COMMAND]);
+    }
+
+    #[test]
+    fn the_reboot_command_runs_without_a_spinner() {
+        let instance = RebootingInstance::new(&[OLD_BOOT, NEW_BOOT]);
+        let run = finished_update(&[PENDING]);
+        let (_, result, _) = offer(&instance, &run, Some(OLD_BOOT), true);
+        assert!(result.unwrap());
+        let spinners = instance.spinners.lock().unwrap().clone();
+        assert_eq!(
+            spinners.first(),
+            Some(&None),
+            "a spinner would draw over a passphrase prompt; spinners were {spinners:?}"
+        );
+        assert_eq!(
+            spinners[1..],
+            [
+                Some("reboot           waiting for the reboot".to_string()),
+                Some("reboot           waiting for the reboot, try 2 of 3".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn the_reboot_offer_defaults_to_no() {
+        assert!(!OFFER_REBOOT_DEFAULT);
+    }
+
+    /// Finish an update run on `instance` with `answer` as the answer to the
+    /// reboot offer: the result, the next steps held for an error, and the
+    /// lines shown.
+    fn finish_update(
+        instance: &RebootingInstance,
+        run: &ScriptRun,
+        answer: bool,
+    ) -> (anyhow::Result<()>, Vec<String>, Vec<String>) {
+        let gcloud = Gcloud::new("gcloud", instance);
+        let entry = gamma_entry();
+        let tail = UpdateTail {
+            watch: quick_watch(&gcloud, &entry),
+            phases: phases(1, true),
+            number: 1,
+            brought_up: false,
+        };
+        let mut held = Vec::new();
+        let (result, transcript) =
+            ui::capture(|| tail.finish(run, Some(OLD_BOOT), &mut held, |_| Ok(answer)));
+        let lines = transcript
+            .lines()
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect();
+        (result, held, lines)
+    }
+
+    #[test]
+    fn a_confirmed_reboot_after_an_update_drops_the_steps_it_did() {
+        let instance = RebootingInstance::new(&[OLD_BOOT, NEW_BOOT]);
+        let run = finished_update(&["set your git identity", PENDING]);
+        let (result, held, lines) = finish_update(&instance, &run, true);
+        result.unwrap();
+        let left = ["    on the instance:", "      - set your git identity"];
+        assert_eq!(held, left);
+        assert_eq!(
+            lines,
+            [
+                "✓ update software  2 of 2 steps",
+                "  reboot           connecting over ssh",
+                "✓ reboot           back up",
+                "",
+                "✓ updated `gamma`",
+                "    connect    hpds gcp ssh gamma",
+                "    setup log  ~/hpds-setup.log on the instance",
+                left[0],
+                left[1],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_declined_reboot_after_an_update_keeps_every_step() {
+        let instance = RebootingInstance::new(&[NEW_BOOT]);
+        let run = finished_update(&["set your git identity", PENDING]);
+        let (result, held, lines) = finish_update(&instance, &run, false);
+        result.unwrap();
+        let kept = [
+            "    on the instance:".to_string(),
+            "      - set your git identity".to_string(),
+            format!("      - {PENDING}"),
+        ];
+        assert_eq!(held, kept);
+        assert!(lines.ends_with(&kept), "{lines:?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("reboot  ")),
+            "{lines:?}"
+        );
+        assert!(instance.commands().is_empty());
+    }
+
+    #[test]
+    fn a_reboot_that_times_out_after_an_update_keeps_every_step() {
+        let instance = RebootingInstance::new(&[OLD_BOOT]);
+        let run = finished_update(&["set your git identity", PENDING]);
+        let (result, held, lines) = finish_update(&instance, &run, true);
+        assert!(result.is_err());
+        assert_eq!(
+            held,
+            [
+                "    on the instance:".to_string(),
+                "      - set your git identity".to_string(),
+                format!("      - {PENDING}"),
+            ]
+        );
+        assert_eq!(lines.last().map(String::as_str), Some("✗ reboot"));
+    }
+
+    /// Ask the instance name question with `answers` typed in turn: the
+    /// accepted value, each prefill and explanation the prompt was given,
+    /// and the lines shown.
+    fn ask_with_answers<T>(
+        guidance: Option<&str>,
+        answers: &[&str],
+        check: impl Fn(&str) -> anyhow::Result<T>,
+    ) -> (T, Vec<(Option<String>, Option<String>)>, Vec<String>) {
+        let mut answers = answers.iter();
+        let mut asked = Vec::new();
+        let (value, transcript) = ui::capture(|| {
+            keep_asking(
+                "Question",
+                Some("suggested"),
+                "The explanation.",
+                guidance,
+                check,
+                |_, prefill, explanation| {
+                    asked.push((prefill.map(str::to_string), explanation.map(str::to_string)));
+                    Ok(answers.next().unwrap().to_string())
+                },
+            )
+        });
+        let lines = transcript
+            .lines()
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect();
+        (value.unwrap(), asked, lines)
+    }
+
+    #[test]
+    fn a_refused_instance_name_shows_the_naming_rules_worded_for_the_prompt() {
+        let (name, asked, lines) = ask_with_answers(
+            Some(create::INSTANCE_NAME_RULES),
+            &["my-box-", "my-box"],
+            |raw| create::validate_instance_name("the instance name", raw),
+        );
+        assert_eq!(name, "my-box");
+        assert_eq!(
+            asked,
+            [
+                (Some("suggested".into()), Some("The explanation.".into())),
+                (Some("my-box-".into()), None),
+            ]
+        );
+        assert_eq!(
+            lines,
+            [
+                "warning: the instance name \"my-box-\" must not end with a hyphen".to_string(),
+                format!("hint: {}", create::INSTANCE_NAME_RULES),
+            ]
+        );
+        for rule in ["lowercase letter", "63", "do not end with a hyphen"] {
+            assert!(lines[1].contains(rule), "{rule}: {lines:?}");
+        }
+        assert!(
+            !lines.iter().any(|line| line.contains("--instance")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_machine_type_says_how_to_list_the_zones_types() {
+        let guidance = create::machine_type_guidance("us-west1-c");
+        let (machine, _, lines) =
+            ask_with_answers(Some(&guidance), &["E2", "e2-standard-4"], |raw| {
+                create::validate_machine_type("the machine type", raw)
+            });
+        assert_eq!(machine, "e2-standard-4");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[1].contains("`gcloud compute machine-types list --zones us-west1-c`"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("--machine-type")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_answer_without_guidance_shows_only_the_warning() {
+        let (size, _, lines) = ask_with_answers(None, &["5", "50"], |raw| {
+            create::parse_disk_size(raw)
+                .map_err(|reason| anyhow::anyhow!("the disk size {raw:?} {reason}"))
+        });
+        assert_eq!(size, 50);
+        assert_eq!(
+            lines,
+            ["warning: the disk size \"5\" must be a whole number of GB from 10 to 65536"]
+        );
     }
 
     #[test]

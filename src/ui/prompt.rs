@@ -121,6 +121,13 @@ pub fn confirm(prompt: &str, default: bool) -> anyhow::Result<bool> {
         .with_context(|| format!("could not read an answer to \"{prompt}\""))
 }
 
+/// Stub.
+fn declined_on_escape(
+    _answer: Result<bool, inquire::InquireError>,
+) -> Result<bool, inquire::InquireError> {
+    todo!()
+}
+
 /// Ask the user to pick exactly one of `options`.
 pub fn select<T: Display>(prompt: &str, options: Vec<T>) -> anyhow::Result<T> {
     ensure_interactive(prompt)?;
@@ -195,6 +202,18 @@ pub fn multiselect_all<T: Display>(prompt: &str, options: Vec<T>) -> anyhow::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_declines_a_question_that_allows_it() {
+        use inquire::InquireError;
+        assert!(!declined_on_escape(Err(InquireError::OperationCanceled)).unwrap());
+        assert!(declined_on_escape(Ok(true)).unwrap());
+        assert!(!declined_on_escape(Ok(false)).unwrap());
+        assert!(matches!(
+            declined_on_escape(Err(InquireError::OperationInterrupted)),
+            Err(InquireError::OperationInterrupted)
+        ));
+    }
     use crate::ui::render_error;
 
     #[test]

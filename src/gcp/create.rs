@@ -133,6 +133,17 @@ pub(crate) const MACHINE_TYPE_EXPLANATION: &str =
 pub(crate) const OTHER_MACHINE_TYPE_EXPLANATION: &str =
     "Any GCE machine type, such as e2-standard-4.";
 
+/// Stub.
+pub(crate) const INSTANCE_NAME_RULES: &str = "";
+/// Stub.
+pub(crate) const ZONE_GUIDANCE: &str = "";
+/// Stub.
+pub(crate) const NICKNAME_GUIDANCE: &str = "";
+/// Stub.
+pub(crate) fn machine_type_guidance(_zone: &str) -> String {
+    String::new()
+}
+
 /// The sentence printed above the disk size question.
 pub(crate) const DISK_SIZE_EXPLANATION: &str = "Storage for the boot disk, in GB from 10 to 65536.";
 
@@ -1371,19 +1382,48 @@ mod tests {
     }
 
     #[test]
-    fn what_an_explanation_leaves_out_comes_with_the_warning() {
-        let out = crate::ui::render_error(
-            &validate_instance_name("the instance name", "my-box-").unwrap_err(),
-            false,
-        );
+    fn prompt_guidance_carries_what_the_explanations_leave_out_without_flags() {
         for rule in ["lowercase letter", "63", "do not end with a hyphen"] {
-            assert!(out.contains(rule), "{rule}: {out}");
+            assert!(
+                INSTANCE_NAME_RULES.contains(rule),
+                "{rule}: {INSTANCE_NAME_RULES}"
+            );
         }
+        let machine = machine_type_guidance("us-east1-b");
+        assert!(
+            machine.contains("`gcloud compute machine-types list --zones us-east1-b`"),
+            "{machine}"
+        );
+        assert!(
+            ZONE_GUIDANCE.contains("gcloud compute zones list"),
+            "{ZONE_GUIDANCE}"
+        );
+        for guidance in [
+            INSTANCE_NAME_RULES,
+            ZONE_GUIDANCE,
+            &machine,
+            NICKNAME_GUIDANCE,
+        ] {
+            assert!(!guidance.contains("--instance"), "{guidance}");
+            assert!(!guidance.contains("--machine-type"), "{guidance}");
+            assert!(!guidance.contains("--zone "), "{guidance}");
+            assert!(!guidance.contains("--name"), "{guidance}");
+            assert!(!guidance.contains("pass "), "{guidance}");
+        }
+    }
+
+    #[test]
+    fn flag_hints_stay_worded_for_flags() {
         let out = crate::ui::render_error(
-            &validate_machine_type("the machine type", "E2").unwrap_err(),
+            &validate_instance_name("--instance", "my-box-").unwrap_err(),
             false,
         );
-        assert!(out.contains("gcloud compute machine-types list"), "{out}");
+        assert!(out.contains("--instance my-workbench"), "{out}");
+        let out = crate::ui::render_error(
+            &validate_machine_type("--machine-type", "E2").unwrap_err(),
+            false,
+        );
+        assert!(out.contains("with --machine-type"), "{out}");
     }
 
     #[test]
