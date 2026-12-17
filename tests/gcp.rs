@@ -16,10 +16,15 @@
 //! to `$GCLOUD_SHIM_LOG.at-create`, then appends `GCLOUD_SIDE_ENTRY` to it
 //! (standing in for an `hpds gcp add` while the create ran), and exits
 //! with `GCLOUD_CREATE_EXIT`, printing gcloud's recorded create output when
-//! it succeeds and a warning and an error when it fails. The ssh probe (`compute ssh ... --command
-//! true`) fails with 255 and the recorded output of a refused connection
-//! for its first `GCLOUD_PROBE_FAILS` runs; once it succeeds, the shim
-//! deletes itself when `GCLOUD_VANISH_AFTER_PROBE` is set. Any other `compute ssh` prints
+//! it succeeds and a warning and an error when it fails. The ssh probe
+//! (`compute ssh ... --command cat /proc/sys/kernel/random/boot_id`) fails
+//! with 255 and the recorded output of a refused connection for its first
+//! `GCLOUD_PROBE_FAILS` runs; after that it prints the next boot id of the
+//! space-separated `GCLOUD_BOOT_IDS` (the last one repeats), and once it
+//! succeeds the shim deletes itself when `GCLOUD_VANISH_AFTER_PROBE` is
+//! set. Reading the setup log (`compute ssh ... hpds-setup.log`) prints the
+//! fixture named by `GCLOUD_LOG`, or fails like a refused connection with
+//! `GCLOUD_LOG_EXIT`. Any other `compute ssh` prints
 //! `GCLOUD_SSH_OUTPUT` on stdout and `GCLOUD_SSH_STDERR` on stderr and
 //! exits with `GCLOUD_SSH_EXIT`, or is killed by SIGTERM when
 //! `GCLOUD_SSH_SIGNAL` is set.
@@ -91,7 +96,7 @@ esac
 case "$1 $2" in
   "compute ssh")
     case "$*" in
-      *"--command true")
+      *"--command cat /proc/sys/kernel/random/boot_id")
         probes=$(cat "$GCLOUD_SHIM_LOG.probes" 2>/dev/null || echo 0)
         probes=$((probes + 1))
         echo "$probes" > "$GCLOUD_SHIM_LOG.probes"
@@ -101,6 +106,22 @@ case "$1 $2" in
         fi
         if [ -n "$GCLOUD_VANISH_AFTER_PROBE" ]; then
           rm -f "$0"
+        fi
+        answer=$((probes - ${GCLOUD_PROBE_FAILS:-0}))
+        set -- ${GCLOUD_BOOT_IDS:-0f5c3a1e-7d2b-4c8e-9a6f-1b2c3d4e5f60}
+        if [ "$answer" -gt $# ]; then
+          answer=$#
+        fi
+        eval "printf '%s\n' \"\${$answer}\""
+        exit 0
+        ;;
+      *"hpds-setup.log"*)
+        if [ "${GCLOUD_LOG_EXIT:-0}" != 0 ]; then
+          cat "$GCLOUD_FIXTURES/compute-ssh-refused.stderr" >&2
+          exit "$GCLOUD_LOG_EXIT"
+        fi
+        if [ -n "$GCLOUD_LOG" ]; then
+          cat "$GCLOUD_FIXTURES/$GCLOUD_LOG"
         fi
         exit 0
         ;;
@@ -1541,7 +1562,11 @@ const GAMMA_CREATE: &str = "gcloud compute instances create gamma-box --project=
      --reservation-affinity=any";
 
 const GAMMA_PROBE: &str = "gcloud compute ssh gamma-box --zone us-east1-b --project example-lab-analysis \
-     --quiet --ssh-flag=-oConnectTimeout=10 --command true";
+     --quiet --ssh-flag=-oConnectTimeout=10 --command cat /proc/sys/kernel/random/boot_id";
+
+/// The boot id the shim's probe answers by default, and one after a reboot.
+const OLD_BOOT: &str = "0f5c3a1e-7d2b-4c8e-9a6f-1b2c3d4e5f60";
+const NEW_BOOT: &str = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
 
 const GAMMA_SETUP: &str = "gcloud compute ssh gamma-box --zone us-east1-b --project example-lab-analysis \
      --quiet --command bash -o pipefail -c 'curl -fsSL \
@@ -1917,7 +1942,7 @@ fn setup_plan_describes_a_known_machine_type() {
 }
 
 #[test]
-fn setup_that_reboots_the_instance_says_to_reconnect() {
+fn setup_that_reboots_the_instance_waits_for_it_and_says_it_is_ready() {
     let env = setup();
     setup_gamma(&env)
         .env(
@@ -1925,25 +1950,30 @@ fn setup_that_reboots_the_instance_says_to_reconnect() {
             "Installing hpds... done\n\nRebooting to finish the system updates. Reconnect in a minute or two.",
         )
         .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", format!("{OLD_BOOT} {NEW_BOOT}"))
+        .env("GCLOUD_LOG", "hpds-setup-log-succeeded.txt")
         .assert()
         .success()
-        .stdout(predicate::str::contains("rebooting"))
+        .stdout(predicate::str::contains("[4/4] reboot ✓"))
+        .stdout(predicate::str::contains("✓ `gamma` is ready"))
         .stdout(predicate::str::contains("hpds gcp ssh gamma"))
         .stderr(predicate::str::contains("error:").not());
     assert_eq!(saved(&env, "gamma"), gamma_entry());
 }
 
 #[test]
-fn setup_that_finishes_and_reboots_says_so() {
+fn setup_that_finishes_and_reboots_waits_for_the_reboot() {
     let env = setup();
     setup_gamma(&env)
         .env(
             "GCLOUD_SSH_OUTPUT",
             "Rebooting to finish the system updates. Reconnect in a minute or two.",
         )
+        .env("GCLOUD_BOOT_IDS", format!("{OLD_BOOT} {NEW_BOOT}"))
+        .env("GCLOUD_LOG", "hpds-setup-log-succeeded.txt")
         .assert()
         .success()
-        .stdout(predicate::str::contains("rebooting"))
+        .stdout(predicate::str::contains("[4/4] reboot ✓"))
         .stdout(predicate::str::contains("hpds gcp ssh gamma"));
 }
 
@@ -2314,15 +2344,19 @@ fn setup_re_renders_the_remote_steps_under_the_lab_setup_phase() {
     let output = setup_gamma(&env)
         .env("GCLOUD_SSH_OUTPUT", fixture("compute-ssh-setup.stdout"))
         .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", format!("{OLD_BOOT} {NEW_BOOT}"))
         .output()
         .unwrap();
     assert!(!output.status.success(), "a failed step must fail the run");
     let (stdout, stderr) = texts(&output);
     assert!(!stdout.contains("✓ set up"), "stdout was:\n{stdout}");
     assert!(!stdout.contains("next steps:"), "stdout was:\n{stdout}");
+    assert!(
+        !stderr.contains("wait a minute"),
+        "the instance is back; stderr was:\n{stderr}"
+    );
     for expected in [
         "error: the setup of `gamma` did not finish",
-        "wait a minute or two",
         "finish the setup with `hpds gcp update gamma`",
     ] {
         assert!(
@@ -2414,10 +2448,12 @@ fn setup_that_reboots_marks_the_reboot_phase_done() {
             "GCLOUD_SSH_OUTPUT",
             "Installing hpds... done\n\nRebooting to finish the system updates. Reconnect in a minute or two.",
         )
+        .env("GCLOUD_BOOT_IDS", format!("{OLD_BOOT} {NEW_BOOT}"))
+        .env("GCLOUD_LOG", "hpds-setup-log-succeeded.txt")
         .assert()
         .success()
         .stdout(predicate::str::contains("[4/4] reboot ✓"))
-        .stdout(predicate::str::contains("give it a minute or two"))
+        .stdout(predicate::str::contains("give it a minute or two").not())
         .stdout(predicate::str::contains("Reconnect in a minute or two").not());
 }
 
@@ -2440,6 +2476,7 @@ fn setup_with_quiet_hides_phases_and_successes_but_keeps_failures() {
         .env("GCLOUD_SSH_OUTPUT", fixture("compute-ssh-setup.stdout"))
         .env("GCLOUD_SSH_STDERR", fixture("compute-ssh-script.stderr"))
         .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", format!("{OLD_BOOT} {NEW_BOOT}"))
         .output()
         .unwrap();
     assert!(!output.status.success());
@@ -2626,5 +2663,313 @@ fn a_lab_script_that_cannot_start_closes_its_phase_with_a_cross() {
     assert!(
         stderr.contains("could not run `gcloud compute ssh"),
         "stderr was:\n{stderr}"
+    );
+}
+
+const UPDATE_PROBE: &str = "gcloud compute ssh alpha-workbench --zone us-west1-b --project example-lab-analysis \
+     --quiet --ssh-flag=-oConnectTimeout=10 --command cat /proc/sys/kernel/random/boot_id";
+
+/// Remote output that announces a reboot after a tally that the reboot cut
+/// off: the connection closes before the run says how its steps ended.
+const CUT_BY_REBOOT: &str = "Installing hpds... done\n\
+    hpds setup --profile server: 3 steps. Full log: /home/alice-example/hpds-setup.log\n\
+    [1/3] system updates (apt upgrade) ✓\n\
+    \n\
+    Rebooting to finish the system updates. Reconnect in a minute or two.";
+
+/// How many boot id probes the shim answered or refused.
+fn probes(env: &GcpEnv) -> usize {
+    gcloud_log(env)
+        .iter()
+        .filter(|line| line.ends_with("--command cat /proc/sys/kernel/random/boot_id"))
+        .count()
+}
+
+/// Whether hpds read the setup log on the instance.
+fn read_log(env: &GcpEnv) -> bool {
+    gcloud_log(env)
+        .iter()
+        .any(|line| line.starts_with("gcloud compute ssh") && line.contains("hpds-setup.log"))
+}
+
+#[test]
+fn setup_watches_the_reboot_until_a_new_boot_answers() {
+    let env = setup();
+    let output = setup_gamma(&env)
+        .env(
+            "GCLOUD_SSH_OUTPUT",
+            fixture("compute-ssh-update.stdout")
+                + "\nRebooting to finish the system updates. Reconnect in a minute or two.",
+        )
+        .env(
+            "GCLOUD_BOOT_IDS",
+            format!("{OLD_BOOT} {OLD_BOOT} {NEW_BOOT}"),
+        )
+        .env("GCLOUD_LOG", "hpds-setup-log-succeeded.txt")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "stderr was:\n{stderr}");
+    assert_eq!(
+        probes(&env),
+        3,
+        "one probe before the script, then the old boot, then the new one; log was: {:?}",
+        gcloud_log(&env)
+    );
+    assert!(read_log(&env), "log was: {:?}", gcloud_log(&env));
+    let lab = at(&stdout, "[3/4] lab setup ✓\n");
+    let reboot = at(&stdout, "[4/4] reboot ✓\n");
+    let ready = at(&stdout, "✓ `gamma` is ready");
+    assert!(lab < reboot && reboot < ready, "stdout was:\n{stdout}");
+    for expected in [
+        "hpds gcp ssh gamma",
+        "http://localhost:8787",
+        "http://localhost:8080",
+        "hpds gcp stop gamma",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "{expected}; stdout was:\n{stdout}"
+        );
+    }
+    for gone in ["give it a minute", "✓ set up", "next steps:"] {
+        assert!(!stdout.contains(gone), "{gone}; stdout was:\n{stdout}");
+    }
+}
+
+#[test]
+fn a_reboot_that_never_ends_is_an_error_after_the_ssh_wait() {
+    let env = setup();
+    let output = setup_gamma(&env)
+        .env(
+            "GCLOUD_SSH_OUTPUT",
+            "Rebooting to finish the system updates. Reconnect in a minute or two.",
+        )
+        .env("GCLOUD_LOG", "hpds-setup-log-succeeded.txt")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(probes(&env), 31, "log was: {:?}", gcloud_log(&env));
+    assert!(stdout.contains("[4/4] reboot ✗\n"), "stdout was:\n{stdout}");
+    assert!(!stdout.contains("is ready"), "stdout was:\n{stdout}");
+    assert!(
+        stderr.contains("`gamma` did not come back from its reboot after 30 tries"),
+        "stderr was:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("hpds gcp update gamma"),
+        "stderr was:\n{stderr}"
+    );
+    assert!(!read_log(&env), "log was: {:?}", gcloud_log(&env));
+}
+
+#[test]
+fn the_log_says_the_setup_succeeded_when_the_reboot_cut_the_output() {
+    let env = setup();
+    setup_gamma(&env)
+        .env("GCLOUD_SSH_OUTPUT", CUT_BY_REBOOT)
+        .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", format!("{OLD_BOOT} {NEW_BOOT}"))
+        .env("GCLOUD_LOG", "hpds-setup-log-succeeded.txt")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[4/4] reboot ✓"))
+        .stdout(predicate::str::contains("✓ `gamma` is ready"));
+}
+
+#[test]
+fn the_log_names_the_failed_steps_when_the_reboot_cut_the_output() {
+    let env = setup();
+    let output = setup_gamma(&env)
+        .env("GCLOUD_SSH_OUTPUT", CUT_BY_REBOOT)
+        .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", format!("{OLD_BOOT} {NEW_BOOT}"))
+        .env("GCLOUD_LOG", "hpds-setup-log-failed.txt")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (stdout, stderr) = texts(&output);
+    assert!(!stdout.contains("is ready"), "stdout was:\n{stdout}");
+    assert!(
+        stderr.contains(
+            "the setup of `gamma` did not finish: 2 steps failed on the instance: git defaults and Quarto"
+        ),
+        "stderr was:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("hpds gcp update gamma"),
+        "stderr was:\n{stderr}"
+    );
+}
+
+#[test]
+fn an_unreadable_log_after_a_cut_leaves_the_setup_unconfirmed() {
+    let env = setup();
+    let output = setup_gamma(&env)
+        .env("GCLOUD_SSH_OUTPUT", CUT_BY_REBOOT)
+        .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", format!("{OLD_BOOT} {NEW_BOOT}"))
+        .env("GCLOUD_LOG_EXIT", "255")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (stdout, stderr) = texts(&output);
+    assert!(read_log(&env), "log was: {:?}", gcloud_log(&env));
+    assert!(!stdout.contains("is ready"), "stdout was:\n{stdout}");
+    assert!(
+        stderr.contains("could not confirm that the setup of `gamma` finished"),
+        "stderr was:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("hpds gcp update gamma"),
+        "stderr was:\n{stderr}"
+    );
+}
+
+#[test]
+fn an_unreadable_log_falls_back_to_the_output_tally() {
+    let env = setup();
+    setup_gamma(&env)
+        .env(
+            "GCLOUD_SSH_OUTPUT",
+            fixture("compute-ssh-update.stdout")
+                + "\nRebooting to finish the system updates. Reconnect in a minute or two.",
+        )
+        .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", format!("{OLD_BOOT} {NEW_BOOT}"))
+        .env("GCLOUD_LOG_EXIT", "255")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("✓ `gamma` is ready"));
+}
+
+#[test]
+fn setup_without_a_reboot_neither_watches_nor_reads_the_log() {
+    let env = setup();
+    setup_gamma(&env)
+        .env("GCLOUD_SSH_OUTPUT", fixture("compute-ssh-update.stdout"))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[4/4] reboot not needed ✓"))
+        .stdout(predicate::str::contains("✓ `gamma` is ready"))
+        .stdout(predicate::str::contains("hpds gcp stop gamma"));
+    assert_eq!(probes(&env), 1, "log was: {:?}", gcloud_log(&env));
+    assert!(!read_log(&env), "log was: {:?}", gcloud_log(&env));
+}
+
+#[test]
+fn an_unreadable_boot_id_falls_back_to_waiting_it_out() {
+    let env = setup();
+    setup_gamma(&env)
+        .env(
+            "GCLOUD_SSH_OUTPUT",
+            "Rebooting to finish the system updates. Reconnect in a minute or two.",
+        )
+        .env("GCLOUD_BOOT_IDS", "garbage")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[4/4] reboot ✓"))
+        .stdout(predicate::str::contains("give it a minute or two"));
+    assert_eq!(probes(&env), 1, "log was: {:?}", gcloud_log(&env));
+    assert!(!read_log(&env), "log was: {:?}", gcloud_log(&env));
+}
+
+#[test]
+fn setup_with_quiet_watches_the_reboot_silently() {
+    let env = setup();
+    let output = setup_gamma(&env)
+        .arg("--quiet")
+        .env("GCLOUD_SSH_OUTPUT", CUT_BY_REBOOT)
+        .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", format!("{OLD_BOOT} {NEW_BOOT}"))
+        .env("GCLOUD_LOG", "hpds-setup-log-succeeded.txt")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let (stdout, stderr) = texts(&output);
+    for hidden in ["[4/4]", "is ready", "hpds gcp stop gamma"] {
+        assert!(!stdout.contains(hidden), "{hidden}; stdout was:\n{stdout}");
+    }
+    assert!(stderr.is_empty(), "stderr was:\n{stderr}");
+}
+
+#[test]
+fn setup_with_quiet_still_shows_the_log_verdict_error() {
+    let env = setup();
+    setup_gamma(&env)
+        .arg("--quiet")
+        .env("GCLOUD_SSH_OUTPUT", CUT_BY_REBOOT)
+        .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", format!("{OLD_BOOT} {NEW_BOOT}"))
+        .env("GCLOUD_LOG", "hpds-setup-log-failed.txt")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("git defaults and Quarto"))
+        .stderr(predicate::str::contains("hint:"));
+}
+
+#[test]
+fn update_probes_the_instance_before_running_the_script() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .args(["gcp", "update", "alpha"])
+        .assert()
+        .success();
+    assert!(
+        position(&env, UPDATE_PROBE) < position(&env, UPDATE_SSH),
+        "log was: {:?}",
+        gcloud_log(&env)
+    );
+}
+
+#[test]
+fn an_update_that_cannot_connect_does_not_run_the_script() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    let output = hpds(&env)
+        .env("GCLOUD_PROBE_FAILS", "1")
+        .args(["gcp", "update", "alpha"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (stdout, stderr) = texts(&output);
+    assert!(!ran(&env, UPDATE_SSH), "log was: {:?}", gcloud_log(&env));
+    assert!(
+        stdout.contains("[1/1] lab update ✗\n"),
+        "stdout was:\n{stdout}"
+    );
+    for expected in [
+        "could not connect to `alpha` over ssh, so the update did not start",
+        "Connection refused",
+        "rerun `hpds gcp update alpha`",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "{expected}; stderr was:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn an_update_that_reboots_waits_for_the_instance_and_reads_the_log() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    let output = hpds(&env)
+        .env("GCLOUD_SSH_OUTPUT", CUT_BY_REBOOT)
+        .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", format!("{OLD_BOOT} {NEW_BOOT}"))
+        .env("GCLOUD_LOG", "hpds-setup-log-succeeded.txt")
+        .args(["gcp", "update", "alpha"])
+        .output()
+        .unwrap();
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "stderr was:\n{stderr}");
+    assert_eq!(probes(&env), 2, "log was: {:?}", gcloud_log(&env));
+    assert!(read_log(&env), "log was: {:?}", gcloud_log(&env));
+    assert!(
+        stdout.contains("✓ updated `alpha`"),
+        "stdout was:\n{stdout}"
     );
 }

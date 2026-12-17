@@ -167,7 +167,7 @@ impl LabScript {
 
     /// What a run of the script is called in messages: `setup` or
     /// `update`.
-    fn noun(self) -> &'static str {
+    pub(crate) fn noun(self) -> &'static str {
         match self {
             LabScript::Setup => "setup",
             LabScript::Update => "update",
@@ -196,6 +196,30 @@ pub(crate) fn script_args(script: LabScript, entry: &SavedInstance) -> Vec<Strin
     args.push("--command".into());
     args.push(script_command(script));
     args
+}
+
+/// The command the ssh probe runs: it prints the instance's boot id, which
+/// changes when the instance reboots.
+pub(crate) const BOOT_ID_COMMAND: &str = "cat /proc/sys/kernel/random/boot_id";
+
+/// The command that prints the lines of the setup log that tell how its
+/// runs went: each run's opening line, its step lines, and its tally, the
+/// last 400 of them. A missing log prints nothing.
+pub(crate) const LOG_COMMAND: &str = "grep -E '^(hpds setup --profile |\\[[0-9]+/[0-9]+\\] |All [0-9]+ step|[0-9]+ of [0-9]+ step)' ~/hpds-setup.log | tail -n 400";
+
+/// `gcloud compute ssh` for `entry` running [`LOG_COMMAND`], with
+/// `--quiet` so gcloud asks nothing.
+pub(crate) fn log_args(entry: &SavedInstance) -> Vec<String> {
+    let _ = entry;
+    todo!()
+}
+
+/// The error for `hpds gcp update` when the ssh probe it runs before the
+/// update script failed, quoting what ssh said on `stderr`. `brought_up`
+/// says whether hpds just started or resumed the instance.
+pub(crate) fn probe_failure(nickname: &str, brought_up: bool, stderr: &str) -> anyhow::Error {
+    let _ = (nickname, brought_up, stderr);
+    anyhow::anyhow!("not yet")
 }
 
 /// `gcloud compute ssh` for `entry` running only `true`, to learn whether
@@ -776,9 +800,55 @@ mod tests {
                 "--quiet",
                 "--ssh-flag=-oConnectTimeout=10",
                 "--command",
-                "true",
+                "cat /proc/sys/kernel/random/boot_id",
             ]
         );
+    }
+
+    #[test]
+    fn the_log_is_read_quietly_over_ssh() {
+        assert_eq!(
+            log_args(&alpha()),
+            [
+                "compute".to_string(),
+                "ssh".into(),
+                "alpha-workbench".into(),
+                "--zone".into(),
+                "us-west1-b".into(),
+                "--project".into(),
+                "example-lab-analysis".into(),
+                "--quiet".into(),
+                "--command".into(),
+                LOG_COMMAND.into(),
+            ]
+        );
+        assert!(LOG_COMMAND.contains(SETUP_LOG), "{LOG_COMMAND}");
+        assert!(LOG_COMMAND.ends_with("| tail -n 400"), "{LOG_COMMAND}");
+    }
+
+    #[test]
+    fn an_update_that_cannot_connect_quotes_ssh_and_says_it_did_not_start() {
+        let stderr =
+            include_str!("../../tests/fixtures/tool-output/gcloud/compute-ssh-refused.stderr");
+        let out = render_error(&probe_failure("alpha", false, stderr), false);
+        assert!(
+            out.contains("could not connect to `alpha` over ssh, so the update did not start"),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains(
+                "caused by: ssh: connect to host 203.0.113.10 port 22: Connection refused"
+            ),
+            "out was: {out}"
+        );
+        assert!(out.contains("hpds gcp ssh alpha"), "out was: {out}");
+        assert!(
+            out.contains("rerun `hpds gcp update alpha`"),
+            "out was: {out}"
+        );
+        let out = render_error(&probe_failure("alpha", true, stderr), false);
+        assert!(out.contains("sshd"), "out was: {out}");
+        assert!(out.contains("hpds gcp update alpha"), "out was: {out}");
     }
 
     #[test]
@@ -795,7 +865,7 @@ mod tests {
                 "example-lab-analysis",
                 "--quiet",
                 "--command",
-                "true",
+                "cat /proc/sys/kernel/random/boot_id",
             ]
         );
     }

@@ -503,8 +503,22 @@ pub(crate) fn setup_outcome(
     }
 }
 
+/// How the run of `script` on `nickname` ended (see [`setup_outcome`],
+/// which this generalizes to `hpds gcp update`). `brought_up` says whether
+/// hpds just started or resumed the instance.
+pub(crate) fn script_outcome(
+    script: LabScript,
+    code: Option<i32>,
+    reboot_announced: bool,
+    brought_up: bool,
+    nickname: &str,
+) -> anyhow::Result<SetupEnd> {
+    let _ = (script, brought_up);
+    setup_outcome(code, reboot_announced, nickname)
+}
+
 /// `items` as an English list: `a`, `a and b`, or `a, b, and c`.
-fn english_list(items: &[&str]) -> String {
+pub(crate) fn english_list(items: &[&str]) -> String {
     match items {
         [] => String::new(),
         [one] => (*one).to_string(),
@@ -1014,6 +1028,39 @@ mod tests {
             assert!(out.contains("may still be running"), "out was: {out}");
             assert!(out.contains("hpds gcp update gamma"), "out was: {out}");
         }
+    }
+
+    #[test]
+    fn an_update_that_reboots_is_expected_too() {
+        assert_eq!(
+            script_outcome(LabScript::Update, Some(0), false, false, "alpha").unwrap(),
+            SetupEnd::Finished
+        );
+        assert_eq!(
+            script_outcome(LabScript::Update, Some(255), true, false, "alpha").unwrap(),
+            SetupEnd::Rebooting
+        );
+    }
+
+    #[test]
+    fn failed_updates_name_the_update_and_rerun_it() {
+        let out = render_error(
+            &script_outcome(LabScript::Update, Some(1), true, false, "alpha").unwrap_err(),
+            false,
+        );
+        assert!(
+            out.contains("the update of `alpha` did not finish"),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains("rerun `hpds gcp update alpha`"),
+            "out was: {out}"
+        );
+        let out = render_error(
+            &script_outcome(LabScript::Update, Some(255), false, true, "alpha").unwrap_err(),
+            false,
+        );
+        assert!(out.contains("sshd"), "out was: {out}");
     }
 
     #[test]

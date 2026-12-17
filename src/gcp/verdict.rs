@@ -1,0 +1,330 @@
+//! How `hpds gcp setup` and `hpds gcp update` decide how a lab script run
+//! ended when the script reboots the instance: whether the instance came
+//! back (its boot id changed), what the setup log on the instance says
+//! about the last run, and the verdict and error that follow. Everything
+//! here is pure; the command layer runs gcloud.
+
+use crate::install::shell_word;
+use crate::ui::HintExt;
+
+use super::create::english_list;
+use super::output::{RemoteLine, classify};
+use super::remote::{LabScript, SETUP_LOG, steps_failed};
+
+/// The boot id in the answer to the ssh probe
+/// ([`super::remote::BOOT_ID_COMMAND`]), when it is one: a UUID such as
+/// `0f5c3a1e-7d2b-4c8e-9a6f-1b2c3d4e5f60`, trimmed.
+pub(crate) fn parse_boot_id(stdout: &str) -> Option<String> {
+    let _ = stdout;
+    todo!()
+}
+
+/// Whether the probe's `stdout` shows a boot other than `old`: a readable
+/// boot id that differs. The old id means the old system is still shutting
+/// down.
+pub(crate) fn is_new_boot(old: &str, stdout: &str) -> bool {
+    let _ = (old, stdout);
+    todo!()
+}
+
+/// What the setup log on the instance says about its last run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LogVerdict {
+    /// The run's tally says every step succeeded.
+    Succeeded,
+    /// The run's tally counts failures.
+    Failed {
+        /// How many steps succeeded.
+        succeeded: usize,
+        /// How many steps ran.
+        total: usize,
+        /// The titles of the steps marked failed, in order.
+        failed: Vec<String>,
+    },
+    /// The run started but its log has no tally: it may not have finished.
+    Unfinished,
+}
+
+/// The verdict of the last run in `log`, the end of the setup log: only the
+/// lines after its last `hpds setup --profile <name>: N steps` opening line
+/// count, since the log is appended across runs. `None` when no run starts
+/// in `log`, such as an empty or unrelated log.
+pub(crate) fn log_verdict(log: &str) -> Option<LogVerdict> {
+    let _ = (log, classify(""));
+    let _: Option<RemoteLine<'_>> = None;
+    todo!()
+}
+
+/// How a lab script run ended, all things considered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Every step succeeded.
+    Succeeded,
+    /// Steps failed: the titles of those known, possibly none.
+    Failed(Vec<String>),
+    /// Nothing says how the steps ended.
+    Unconfirmed,
+}
+
+/// The verdict of a run whose output showed a failure when
+/// `stream_failed`, and finished (a zero exit or a tally with no failures)
+/// when `stream_finished`, given what its log says, if it could be read
+/// (see [`log_verdict`]). A failure the output showed stands; otherwise the
+/// log wins over output a reboot may have cut short.
+pub(crate) fn decide(
+    stream_failed: bool,
+    stream_finished: bool,
+    log: Option<LogVerdict>,
+) -> Verdict {
+    let _ = (stream_failed, stream_finished, log);
+    todo!()
+}
+
+/// The error for a run of `script` on `nickname` that ended with
+/// `verdict`, once the instance is back from its reboot; `None` when it
+/// succeeded.
+pub(crate) fn verdict_error(
+    script: LabScript,
+    nickname: &str,
+    verdict: &Verdict,
+) -> Option<anyhow::Error> {
+    let _ = (script, nickname, verdict, english_list(&[]), steps_failed);
+    let _ = (SETUP_LOG, shell_word(""));
+    let _: anyhow::Result<()> = Ok::<(), anyhow::Error>(()).hint("");
+    todo!()
+}
+
+/// The error for `nickname`, whose `script` run announced a reboot, when
+/// it had not come back after `attempts` probes.
+pub(crate) fn reboot_timeout_error(
+    script: LabScript,
+    nickname: &str,
+    attempts: u32,
+) -> anyhow::Error {
+    let _ = (script, nickname, attempts);
+    todo!()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::render_error;
+
+    const OLD: &str = "0f5c3a1e-7d2b-4c8e-9a6f-1b2c3d4e5f60";
+    const NEW: &str = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
+
+    const LOG_SUCCEEDED: &str =
+        include_str!("../../tests/fixtures/tool-output/gcloud/hpds-setup-log-succeeded.txt");
+    const LOG_FAILED: &str =
+        include_str!("../../tests/fixtures/tool-output/gcloud/hpds-setup-log-failed.txt");
+
+    #[test]
+    fn a_boot_id_is_a_trimmed_uuid() {
+        assert_eq!(parse_boot_id(&format!("{OLD}\n")).as_deref(), Some(OLD));
+        assert_eq!(parse_boot_id(&format!("  {OLD}\r\n")).as_deref(), Some(OLD));
+    }
+
+    #[test]
+    fn anything_else_is_no_boot_id() {
+        for stdout in [
+            "",
+            "\n",
+            "garbage",
+            "cat: /proc/sys/kernel/random/boot_id: No such file or directory",
+            "0f5c3a1e7d2b4c8e9a6f1b2c3d4e5f60",
+            "0f5c3a1e-7d2b-4c8e-9a6f-1b2c3d4e5f6",
+            "0f5c3a1e-7d2b-4c8e-9a6f-1b2c3d4e5f6z",
+            "0f5c3a1e-7d2b-4c8e-9a6f-1b2c3d4e5f60 extra",
+            "é0f5c3a1e-7d2b-4c8e-9a6f-1b2c3d4e5f6",
+        ] {
+            assert_eq!(parse_boot_id(stdout), None, "{stdout:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_different_readable_boot_id_is_a_new_boot() {
+        assert!(is_new_boot(OLD, &format!("{NEW}\n")));
+        assert!(!is_new_boot(OLD, &format!("{OLD}\n")));
+        assert!(!is_new_boot(OLD, ""));
+        assert!(!is_new_boot(OLD, "garbage"));
+    }
+
+    #[test]
+    fn the_last_run_in_the_log_decides() {
+        assert_eq!(log_verdict(LOG_SUCCEEDED), Some(LogVerdict::Succeeded));
+    }
+
+    #[test]
+    fn a_partial_tally_names_the_failed_steps_of_the_last_run_only() {
+        assert_eq!(
+            log_verdict(LOG_FAILED),
+            Some(LogVerdict::Failed {
+                succeeded: 1,
+                total: 3,
+                failed: vec!["git defaults".to_string(), "Quarto".to_string()],
+            })
+        );
+    }
+
+    #[test]
+    fn a_run_without_a_tally_is_unfinished() {
+        let log = "hpds setup --profile server: 3 steps. Full log: /home/a/hpds-setup.log\n\
+                   [1/3] system updates (apt upgrade)\n\
+                   [1/3] system updates (apt upgrade) ✓\n\
+                   [2/3] R (rig)\n";
+        assert_eq!(log_verdict(log), Some(LogVerdict::Unfinished));
+        let earlier_run_finished = format!("{LOG_SUCCEEDED}{log}");
+        assert_eq!(
+            log_verdict(&earlier_run_finished),
+            Some(LogVerdict::Unfinished)
+        );
+    }
+
+    #[test]
+    fn a_log_without_a_run_has_no_verdict() {
+        for log in [
+            "",
+            "garbage\n\x00\u{fffd}\n",
+            "All 3 steps succeeded.\n",
+            "grep: /home/a/hpds-setup.log: No such file or directory\n",
+        ] {
+            assert_eq!(log_verdict(log), None, "{log:?}");
+        }
+    }
+
+    #[test]
+    fn a_log_with_crlf_endings_still_decides() {
+        let log =
+            "hpds setup --profile server: 1 step.\r\n[1/1] Quarto ✓\r\nAll 1 step succeeded.\r\n";
+        assert_eq!(log_verdict(log), Some(LogVerdict::Succeeded));
+    }
+
+    #[test]
+    fn a_failure_the_output_showed_stands() {
+        for log in [
+            None,
+            Some(LogVerdict::Succeeded),
+            Some(LogVerdict::Unfinished),
+        ] {
+            assert_eq!(
+                decide(true, true, log.clone()),
+                Verdict::Failed(vec![]),
+                "{log:?}"
+            );
+        }
+        assert_eq!(
+            decide(
+                true,
+                false,
+                Some(LogVerdict::Failed {
+                    succeeded: 0,
+                    total: 1,
+                    failed: vec!["Quarto".into()],
+                })
+            ),
+            Verdict::Failed(vec!["Quarto".into()])
+        );
+    }
+
+    #[test]
+    fn the_log_wins_over_output_a_reboot_cut_short() {
+        assert_eq!(
+            decide(false, false, Some(LogVerdict::Succeeded)),
+            Verdict::Succeeded
+        );
+        assert_eq!(
+            decide(
+                false,
+                true,
+                Some(LogVerdict::Failed {
+                    succeeded: 2,
+                    total: 3,
+                    failed: vec!["git defaults".into()],
+                })
+            ),
+            Verdict::Failed(vec!["git defaults".into()])
+        );
+        assert_eq!(
+            decide(false, true, Some(LogVerdict::Unfinished)),
+            Verdict::Unconfirmed
+        );
+    }
+
+    #[test]
+    fn without_the_log_the_output_decides_or_nothing_does() {
+        assert_eq!(decide(false, true, None), Verdict::Succeeded);
+        assert_eq!(decide(false, false, None), Verdict::Unconfirmed);
+    }
+
+    #[test]
+    fn success_needs_no_error() {
+        assert!(verdict_error(LabScript::Setup, "gamma", &Verdict::Succeeded).is_none());
+    }
+
+    #[test]
+    fn named_failed_steps_are_listed_with_the_update_hint() {
+        let err = verdict_error(
+            LabScript::Setup,
+            "gamma",
+            &Verdict::Failed(vec!["git defaults".into(), "Quarto".into()]),
+        )
+        .unwrap();
+        let out = render_error(&err, false);
+        assert!(
+            out.contains("the setup of `gamma` did not finish: 2 steps failed on the instance: git defaults and Quarto"),
+            "out was: {out}"
+        );
+        assert!(out.contains("~/hpds-setup.log"), "out was: {out}");
+        assert!(
+            out.contains("finish the setup with `hpds gcp update gamma`"),
+            "out was: {out}"
+        );
+        assert!(!out.contains("wait a minute"), "out was: {out}");
+    }
+
+    #[test]
+    fn unnamed_failed_steps_point_at_the_steps_shown() {
+        let err = verdict_error(LabScript::Update, "alpha", &Verdict::Failed(vec![])).unwrap();
+        let out = render_error(&err, false);
+        assert!(
+            out.contains("the update of `alpha` did not finish"),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains("rerun `hpds gcp update alpha`"),
+            "out was: {out}"
+        );
+        assert!(!out.contains("wait a minute"), "out was: {out}");
+    }
+
+    #[test]
+    fn an_unconfirmed_run_is_hedged() {
+        let err = verdict_error(LabScript::Setup, "gamma", &Verdict::Unconfirmed).unwrap();
+        let out = render_error(&err, false);
+        assert!(
+            out.contains("could not confirm that the setup of `gamma` finished"),
+            "out was: {out}"
+        );
+        assert!(out.contains("~/hpds-setup.log"), "out was: {out}");
+        assert!(out.contains("hpds gcp update gamma"), "out was: {out}");
+    }
+
+    #[test]
+    fn a_reboot_that_never_ends_says_to_wait_and_finish_with_update() {
+        let out = render_error(&reboot_timeout_error(LabScript::Setup, "gamma", 30), false);
+        assert!(
+            out.contains("`gamma` did not come back from its reboot after 30 tries"),
+            "out was: {out}"
+        );
+        assert!(out.contains("give it a few more minutes"), "out was: {out}");
+        assert!(out.contains("~/hpds-setup.log"), "out was: {out}");
+        assert!(out.contains("hpds gcp ssh gamma"), "out was: {out}");
+        assert!(out.contains("hpds gcp update gamma"), "out was: {out}");
+        let out = render_error(&reboot_timeout_error(LabScript::Update, "alpha", 1), false);
+        assert!(out.contains("after 1 try"), "out was: {out}");
+        assert!(
+            out.contains("rerun `hpds gcp update alpha`"),
+            "out was: {out}"
+        );
+    }
+}

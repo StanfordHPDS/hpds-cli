@@ -1,0 +1,35 @@
+=== hpds setup --profile server ===
+hpds 0.1.14 on linux x86_64
+hpds setup --profile server: 3 steps. Full log: /home/alice-example/hpds-setup.log
+[1/3] system updates (apt upgrade)
+$ sudo env DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
+exit status: 0
+[1/3] system updates (apt upgrade) ✓
+[2/3] git defaults
+warning: user.name is not set; set it with `git config --global user.name "Your Name"`
+[2/3] git defaults ✗
+[3/3] Quarto
+$ quarto --version
+exit status: 0
+[3/3] Quarto ✓
+setup summary:
+  ✓ system updates (apt upgrade)
+  ✗ git defaults: user.name is not set
+  ✓ Quarto
+2 of 3 steps succeeded. Details: /home/alice-example/hpds-setup.log
+=== hpds setup --profile server ===
+hpds 0.1.14 on linux x86_64
+hpds setup --profile server: 3 steps. Full log: /home/alice-example/hpds-setup.log
+[1/3] system updates (apt upgrade)
+$ sudo env DEBIAN_FRONTEND=noninteractive apt-get upgrade -y
+exit status: 0
+[1/3] system updates (apt upgrade) ✓
+[2/3] git defaults
+[2/3] git defaults ✓
+[3/3] Quarto
+[3/3] Quarto ✓
+setup summary:
+  ✓ system updates (apt upgrade)
+  ✓ git defaults
+  ✓ Quarto
+All 3 steps succeeded. Details: /home/alice-example/hpds-setup.log
