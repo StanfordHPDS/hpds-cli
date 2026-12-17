@@ -298,6 +298,7 @@ The lab's Nero projects accept requests only from the Stanford network: when gcl
 `hpds gcp setup` creates a new instance and sets it up for lab work.
 It asks for the project (from a list you can filter by typing), the instance name, the zone, the machine type (from a short list of sizes, or any other type you name), the disk size, and a nickname, offering the lab's defaults: Ubuntu 24.04 LTS on an n1-standard-8 (8 vCPUs, 30 GB of memory) with a 200 GB disk in us-west1-c, saved under the instance name.
 Each question is explained in a sentence above it, and the suggested answer is already filled in: press Enter to keep it, or edit it in place.
+An answer that does not fit is refused with a warning and a hint, such as the full instance naming rules or how to list a zone's machine types, and the question is asked again with your answer ready to fix.
 It then shows a short summary of the new instance and asks before creating it, since the instance is billed until you stop or delete it.
 Once the instance exists, hpds saves it, waits until it accepts ssh connections, and runs the lab's setup script on it.
 The run is shown as four numbered phases (create instance, wait for ssh, install software, reboot), each on one line that starts with a spinner while the phase runs and a ✓ or ✗ once it ends, followed by a short detail such as how many steps have finished.
@@ -404,7 +405,7 @@ The full log is `~/hpds-setup.log` on the instance.
 When the update reboots the instance to finish the system updates, hpds waits for it to come back and reads the log to say whether every step succeeded.
 When the update instead leaves a reboot pending, hpds asks whether to reboot now, defaulting to no because a reboot interrupts anything running on the instance; on a yes it reboots the instance and waits for it to come back.
 Without a terminal to ask in, it never reboots, and the pending reboot stays among the next steps.
-It ends with a short block of aligned rows: how the reboot went (when there was one), how to connect, and where the log is, followed by any next steps left on the instance.
+It ends with a short block of aligned rows: how the update's own reboot went (when it made one; a reboot you asked for has its own line above the block), how to connect, and where the log is, followed by any next steps left on the instance.
 As with `ssh`, a stopped instance is offered a start first, and the nickname can be left out to pick one:
 
 ```console

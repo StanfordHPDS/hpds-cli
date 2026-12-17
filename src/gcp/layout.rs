@@ -1,5 +1,5 @@
-//! The terminal layout of `hpds gcp setup`, `update`, `start`, `stop`,
-//! and `list`: mark-first lines, phase lines whose running and finished
+//! The terminal layout of `hpds gcp setup`, `update`, `start`, and
+//! `stop`: mark-first lines, phase lines whose running and finished
 //! forms align column for column, indented remote step lines,
 //! and aligned key/value blocks. Every function is pure and takes
 //! `use_color`, so the layout is the same with and without color: color

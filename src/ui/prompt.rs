@@ -121,11 +121,23 @@ pub fn confirm(prompt: &str, default: bool) -> anyhow::Result<bool> {
         .with_context(|| format!("could not read an answer to \"{prompt}\""))
 }
 
-/// Stub.
+/// Ask a yes/no question that Esc answers with no instead of failing, for
+/// an offer that is safe to decline once the work it follows has finished.
+/// `default` is used as the highlighted answer.
+pub fn confirm_or_decline(prompt: &str, default: bool) -> anyhow::Result<bool> {
+    ensure_interactive(prompt)?;
+    let answer = with_prompt(|| inquire::Confirm::new(prompt).with_default(default).prompt());
+    declined_on_escape(answer).with_context(|| format!("could not read an answer to \"{prompt}\""))
+}
+
+/// `answer`, with Esc taken as no. Ctrl-C still ends the run.
 fn declined_on_escape(
-    _answer: Result<bool, inquire::InquireError>,
+    answer: Result<bool, inquire::InquireError>,
 ) -> Result<bool, inquire::InquireError> {
-    todo!()
+    match answer {
+        Err(inquire::InquireError::OperationCanceled) => Ok(false),
+        other => other,
+    }
 }
 
 /// Ask the user to pick exactly one of `options`.

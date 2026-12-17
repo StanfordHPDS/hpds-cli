@@ -114,8 +114,8 @@ pub(crate) const PROJECT_EXPLANATION: &str =
     "The Google Cloud project that owns and pays for the instance.";
 
 /// The sentence printed above the instance name question. The full naming
-/// rules come with the warning for a name that breaks them (see
-/// [`validate_instance_name`]).
+/// rules come under the warning for a name that breaks them (see
+/// [`INSTANCE_NAME_RULES`]).
 pub(crate) const INSTANCE_NAME_EXPLANATION: &str =
     "Lowercase letters, digits, and hyphens, such as <your-name>-<project>.";
 
@@ -128,20 +128,33 @@ pub(crate) const MACHINE_TYPE_EXPLANATION: &str =
     "More CPUs and memory cost more per hour; n2d types are not in every zone.";
 
 /// The sentence printed above the typed machine type question. How to
-/// list a zone's types comes with the warning for a malformed type (see
-/// [`validate_machine_type`]).
+/// list a zone's types comes under the warning for a malformed type (see
+/// [`machine_type_guidance`]).
 pub(crate) const OTHER_MACHINE_TYPE_EXPLANATION: &str =
     "Any GCE machine type, such as e2-standard-4.";
 
-/// Stub.
-pub(crate) const INSTANCE_NAME_RULES: &str = "";
-/// Stub.
-pub(crate) const ZONE_GUIDANCE: &str = "";
-/// Stub.
-pub(crate) const NICKNAME_GUIDANCE: &str = "";
-/// Stub.
-pub(crate) fn machine_type_guidance(_zone: &str) -> String {
-    String::new()
+/// The guidance shown under the warning for an instance name refused at
+/// the prompt: the full GCE naming rules, without the flag the
+/// `--instance` hint of [`validate_instance_name`] names.
+pub(crate) const INSTANCE_NAME_RULES: &str = "instance names start with a lowercase letter, hold \
+     only lowercase letters, digits, and hyphens, are at most 63 characters long, and do not end \
+     with a hyphen, such as my-workbench";
+
+/// The guidance shown under the warning for a zone refused at the prompt.
+pub(crate) const ZONE_GUIDANCE: &str =
+    "type a zone such as us-west1-c; list them with `gcloud compute zones list`";
+
+/// The guidance shown under the warning for a nickname refused at the
+/// prompt.
+pub(crate) const NICKNAME_GUIDANCE: &str = "type a nickname that starts with a letter or digit";
+
+/// The guidance shown under the warning for a machine type refused at the
+/// prompt, once `zone` is chosen: how to list the types there.
+pub(crate) fn machine_type_guidance(zone: &str) -> String {
+    format!(
+        "type a machine type such as n1-standard-8; list the types in {zone} with \
+         `gcloud compute machine-types list --zones {zone}`"
+    )
 }
 
 /// The sentence printed above the disk size question.

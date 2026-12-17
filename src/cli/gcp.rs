@@ -115,7 +115,11 @@ pub enum GcpCommand {
     /// script's full log is ~/hpds-setup.log on the instance. When the
     /// script reboots the instance to finish the system updates, hpds waits
     /// for it to come back and reads that log to say whether every step
-    /// succeeded. A stopped instance is offered a start first, and a suspended one a resume. Without a nickname, pick one of
+    /// succeeded. When the update instead leaves a reboot pending, hpds
+    /// asks whether to reboot now, defaulting to no because a reboot
+    /// interrupts anything running on the instance; without a terminal to
+    /// ask in, it never reboots. A stopped instance is offered a start
+    /// first, and a suspended one a resume. Without a nickname, pick one of
     /// the saved instances.
     Update(UpdateArgs),
 }
@@ -696,13 +700,75 @@ fn update(args: UpdateArgs) -> anyhow::Result<()> {
                 return Err(err);
             }
         };
-        held = run.next_steps_block(false);
+        let tail = UpdateTail {
+            watch,
+            phases,
+            number,
+            brought_up: power.is_some(),
+        };
+        tail.finish(&run, boot.as_deref(), &mut held, ask_to_reboot)
+    })();
+    if ran.is_err() {
+        show_next_steps(&held);
+        ui::println("");
+    }
+    ran
+}
+
+/// The answer the reboot offer after an update starts on: no, since a
+/// reboot interrupts whatever runs on the instance.
+const OFFER_REBOOT_DEFAULT: bool = false;
+
+/// Ask `question`, whether to reboot the instance after an update,
+/// starting on [`OFFER_REBOOT_DEFAULT`]. Without a terminal to ask in the
+/// answer is no, and Esc answers no too: the update itself has finished.
+fn ask_to_reboot(question: &str) -> anyhow::Result<bool> {
+    if !ui::can_prompt() {
+        return Ok(false);
+    }
+    ui::confirm_or_decline(question, OFFER_REBOOT_DEFAULT)
+}
+
+/// The update phase of `hpds gcp update` once its script has run: phase
+/// `number` among `phases`, on the instance `watch` follows. `brought_up`
+/// says whether hpds just started or resumed the instance.
+struct UpdateTail<'a> {
+    watch: ScriptWatch<'a>,
+    phases: Phases,
+    number: usize,
+    brought_up: bool,
+}
+
+impl UpdateTail<'_> {
+    /// Decide how `run` ended and close the update phase, following a
+    /// reboot the script made from the boot `boot` the instance was on, or
+    /// offering one it left pending (see [`ScriptWatch::reboot_on_request`],
+    /// answered by `ask`), then show the closing block. `held` gets the next
+    /// steps that still apply as soon as each outcome is known, so the
+    /// caller can show them before an error: those a reboot did are left
+    /// out only once the instance came back from a new boot.
+    fn finish(
+        &self,
+        run: &ScriptRun,
+        boot: Option<&str>,
+        held: &mut Vec<String>,
+        ask: impl FnOnce(&str) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<()> {
+        let UpdateTail {
+            watch,
+            phases,
+            number,
+            brought_up,
+        } = self;
+        let (phases, number) = (phases, *number);
+        let nickname = watch.nickname;
+        *held = run.next_steps_block(false);
         let end = create::script_outcome(
             LabScript::Update,
             run.status.code(),
             run.reboot,
-            power.is_some(),
-            &nickname,
+            *brought_up,
+            nickname,
         );
         let end = match end {
             Ok(end) => end,
@@ -711,11 +777,10 @@ fn update(args: UpdateArgs) -> anyhow::Result<()> {
                 return Err(err);
             }
         };
-        let watched = match (end, boot.as_deref()) {
+        let watched = match (end, boot) {
             (SetupEnd::Finished, _) | (_, None) => false,
             (_, Some(old)) => {
-                let verdict = match watch.after_reboot(&phases, number, UPDATE_SOFTWARE, &run, old)
-                {
+                let verdict = match watch.after_reboot(phases, number, UPDATE_SOFTWARE, run, old) {
                     Ok(verdict) => verdict,
                     Err(err) => {
                         phases.done_with(number, UPDATE_SOFTWARE, run.summary.as_deref(), false);
@@ -724,14 +789,14 @@ fn update(args: UpdateArgs) -> anyhow::Result<()> {
                 };
                 // The instance came back from a new boot: the reboot did
                 // the steps that needed one.
-                held = run.next_steps_block(true);
+                *held = run.next_steps_block(true);
                 phases.done_with(
                     number,
                     UPDATE_SOFTWARE,
                     run.detail_after(&verdict),
                     verdict == Verdict::Succeeded,
                 );
-                if let Some(err) = verdict::verdict_error(LabScript::Update, &nickname, &verdict) {
+                if let Some(err) = verdict::verdict_error(LabScript::Update, nickname, &verdict) {
                     return Err(err);
                 }
                 true
@@ -741,82 +806,40 @@ fn update(args: UpdateArgs) -> anyhow::Result<()> {
             // Without a watch, only the output can say how the steps ended.
             if end != SetupEnd::Finished && !run.failed && !run.finished {
                 phases.done_with(number, UPDATE_SOFTWARE, run.summary.as_deref(), false);
-                return Err(verdict::cut_short_error(LabScript::Update, &nickname));
+                return Err(verdict::cut_short_error(LabScript::Update, nickname));
             }
             phases.done_with(number, UPDATE_SOFTWARE, run.summary.as_deref(), !run.failed);
             if run.failed {
                 return Err(remote::steps_failed(
                     LabScript::Update,
-                    &nickname,
+                    nickname,
                     end != SetupEnd::Finished,
                 ));
             }
         }
-        // A reboot the run left pending, made only on an explicit yes.
+        // A reboot the run left pending, made only on an explicit yes. Its
+        // own phase line says how it went, so the block below repeats
+        // nothing about it.
         let asked = end == SetupEnd::Finished
-            && watch.reboot_on_request(
-                &phases,
-                number + 1,
-                &run,
-                boot.as_deref(),
-                ask_to_reboot,
-            )?;
+            && watch.reboot_on_request(phases, number + 1, run, boot, ask)?;
         if asked {
-            held = run.next_steps_block(true);
+            // The instance came back from a new boot.
+            *held = run.next_steps_block(true);
         }
-        let reboot = if watched || asked {
+        let reboot = if watched {
             Some(BACK_UP)
         } else if end != SetupEnd::Finished {
-            Some("rebooting, give it a minute")
+            Some(REBOOTING)
         } else {
             None
         };
         ui::println("");
         ui::success(&format!("updated `{nickname}`"));
-        for row in layout::key_values(&update_rows(&nickname, reboot), ui::stdout_colors()) {
+        for row in layout::key_values(&update_rows(nickname, reboot), ui::stdout_colors()) {
             ui::println(&row);
         }
-        show_next_steps(&held);
+        show_next_steps(held);
         Ok(())
-    })();
-    if ran.is_err() {
-        show_next_steps(&held);
-        ui::println("");
-    }
-    ran
-}
-
-/// The answer the reboot offer after an update starts on.
-const OFFER_REBOOT_DEFAULT: bool = true;
-
-/// Ask `question`, whether to reboot the instance after an update. The
-/// default is no, since a reboot interrupts whatever runs on the instance,
-/// and without a terminal to ask in the answer is no.
-fn ask_to_reboot(question: &str) -> anyhow::Result<bool> {
-    if !ui::can_prompt() {
-        return Ok(false);
-    }
-    ui::confirm(question, false)
-}
-
-/// Stub for the end of an update.
-struct UpdateTail<'a> {
-    watch: ScriptWatch<'a>,
-    phases: Phases,
-    number: usize,
-    brought_up: bool,
-}
-
-impl UpdateTail<'_> {
-    fn finish(
-        &self,
-        _run: &ScriptRun,
-        _boot: Option<&str>,
-        _held: &mut Vec<String>,
-        _ask: impl FnOnce(&str) -> anyhow::Result<bool>,
-    ) -> anyhow::Result<()> {
-        let _ = (&self.watch, self.phases, self.number, self.brought_up);
-        todo!()
     }
 }
 
@@ -1008,7 +1031,8 @@ impl ScriptWatch<'_> {
         ))? {
             return Ok(false);
         }
-        let spinner = phases.spinner(number, REBOOT, Some(REBOOTING));
+        // A plain line, not a spinner: ssh may ask for the key's passphrase.
+        phases.pending(number, REBOOT, Some("connecting over ssh"));
         let args = remote::reboot_args(self.entry, !cfg!(windows));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let sent = self.gcloud.run(&args).hint(format!(
@@ -1018,7 +1042,6 @@ impl ScriptWatch<'_> {
         let sent = match sent {
             Ok(sent) => sent,
             Err(err) => {
-                drop(spinner);
                 phases.done(number, REBOOT, false);
                 return Err(err);
             }
@@ -1029,13 +1052,10 @@ impl ScriptWatch<'_> {
         let mut complaint = filter.feed(sent.stderr.as_bytes());
         complaint.extend(filter.finish());
         if !sent.success && !complaint.is_empty() {
-            drop(spinner);
             phases.done(number, REBOOT, false);
             return Err(remote::reboot_failure(nickname, &complaint, &sent.stderr));
         }
-        if let Some(spinner) = &spinner {
-            spinner.set_message(phases.text(number, REBOOT, Some(WAITING_FOR_REBOOT)));
-        }
+        let spinner = phases.spinner(number, REBOOT, Some(WAITING_FOR_REBOOT));
         let late = self.wait_for_new_boot(phases, number, REBOOT, spinner.as_ref(), old_boot);
         drop(spinner);
         match late {
@@ -1355,6 +1375,7 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
             "Instance name",
             None,
             create::INSTANCE_NAME_EXPLANATION,
+            Some(create::INSTANCE_NAME_RULES),
             |raw| create::validate_instance_name("the instance name", raw),
         )?,
     };
@@ -1364,13 +1385,14 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
             "Zone",
             Some(create::DEFAULT_ZONE),
             create::ZONE_EXPLANATION,
+            Some(create::ZONE_GUIDANCE),
             |raw| create::validate_zone("the zone", raw),
         )?,
         None => create::DEFAULT_ZONE.to_string(),
     };
     let machine_type = match machine_type_flag {
         Some(machine_type) => machine_type,
-        None if ask => ask_machine_type()?,
+        None if ask => ask_machine_type(&zone)?,
         None => create::DEFAULT_MACHINE_TYPE.to_string(),
     };
     let disk_size_gb = match args.disk_size {
@@ -1379,6 +1401,8 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
             "Disk size in GB",
             Some(&create::DEFAULT_DISK_SIZE_GB.to_string()),
             create::DISK_SIZE_EXPLANATION,
+            // The warning already gives the allowed range.
+            None,
             |raw| {
                 create::parse_disk_size(raw)
                     .map_err(|reason| anyhow::anyhow!("the disk size {:?} {reason}", raw.trim()))
@@ -1393,6 +1417,7 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
             "Nickname",
             Some(&instance),
             create::NICKNAME_EXPLANATION,
+            Some(create::NICKNAME_GUIDANCE),
             registry::validate_nickname,
         )?,
         None => instance.clone(),
@@ -1638,40 +1663,56 @@ fn setup_intro(instance: bool, suggested: bool) -> Option<&'static str> {
     }
 }
 
-/// Ask `prompt` until `check` accepts the answer, warning about each
-/// answer it refuses. `explanation` is printed above the question the
-/// first time it is asked; the answer starts as `suggestion`, if any, and
-/// a re-asked question starts as [`next_prefill`] says.
+/// Ask `prompt` until `check` accepts the answer (see [`keep_asking`]).
 fn ask_until_valid<T>(
     prompt: &str,
     suggestion: Option<&str>,
     explanation: &str,
+    guidance: Option<&str>,
     check: impl Fn(&str) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    keep_asking(
+        prompt,
+        suggestion,
+        explanation,
+        guidance,
+        check,
+        ui::text_explained,
+    )
+}
+
+/// Ask `prompt` through `ask` until `check` accepts the answer.
+/// `explanation` is printed above the question the first time it is
+/// asked; the answer starts as `suggestion`, if any, and a re-asked
+/// question starts as [`next_prefill`] says.
+///
+/// Each refused answer gets a warning with what was wrong, then
+/// `guidance`, when given, as a hint worded for the prompt. The checks are
+/// shared with the flags, whose hints name a flag to pass, so their hints
+/// are not shown here.
+fn keep_asking<T>(
+    prompt: &str,
+    suggestion: Option<&str>,
+    explanation: &str,
+    guidance: Option<&str>,
+    check: impl Fn(&str) -> anyhow::Result<T>,
+    mut ask: impl FnMut(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
 ) -> anyhow::Result<T> {
     let mut prefill = suggestion.map(str::to_string);
     let mut explanation = Some(explanation);
     loop {
-        let answer = ui::text_explained(prompt, prefill.as_deref(), explanation.take())?;
+        let answer = ask(prompt, prefill.as_deref(), explanation.take())?;
         match check(&answer) {
             Ok(value) => return Ok(value),
             Err(err) => {
                 ui::warn(&format!("{err:#}"));
+                if let Some(guidance) = guidance {
+                    ui::hint_line(guidance);
+                }
                 prefill = next_prefill(suggestion, &answer);
             }
         }
     }
-}
-
-/// Stub for the prompt loop with its prompt passed in.
-fn keep_asking<T>(
-    _prompt: &str,
-    _suggestion: Option<&str>,
-    _explanation: &str,
-    _guidance: Option<&str>,
-    _check: impl Fn(&str) -> anyhow::Result<T>,
-    _ask: impl FnMut(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
-) -> anyhow::Result<T> {
-    todo!()
 }
 
 /// What a re-asked question starts with after `rejected` was refused: the
@@ -1686,8 +1727,9 @@ fn next_prefill(suggestion: Option<&str>, rejected: &str) -> Option<String> {
 }
 
 /// Pick the machine type from the known ones, the default first, or type
-/// another, which is asked until it passes the machine type check.
-fn ask_machine_type() -> anyhow::Result<String> {
+/// another, which is asked until it passes the machine type check; a
+/// refused one is told how to list the types in `zone`.
+fn ask_machine_type(zone: &str) -> anyhow::Result<String> {
     let choice = ui::select_explained(
         "Machine type",
         create::machine_type_choices(),
@@ -1699,6 +1741,7 @@ fn ask_machine_type() -> anyhow::Result<String> {
             "Machine type",
             None,
             create::OTHER_MACHINE_TYPE_EXPLANATION,
+            Some(&create::machine_type_guidance(zone)),
             |raw| create::validate_machine_type("the machine type", raw),
         ),
     }
@@ -2445,7 +2488,8 @@ mod tests {
 
     #[test]
     fn the_reboot_offer_defaults_to_no() {
-        assert!(!OFFER_REBOOT_DEFAULT);
+        // Checked when the tests compile: a default of yes fails the build.
+        const { assert!(!OFFER_REBOOT_DEFAULT) };
     }
 
     /// Finish an update run on `instance` with `answer` as the answer to the
@@ -2536,6 +2580,9 @@ mod tests {
         assert_eq!(lines.last().map(String::as_str), Some("✗ reboot"));
     }
 
+    /// The prefill and explanation one ask of a question was given.
+    type Asked = (Option<String>, Option<String>);
+
     /// Ask the instance name question with `answers` typed in turn: the
     /// accepted value, each prefill and explanation the prompt was given,
     /// and the lines shown.
@@ -2543,7 +2590,7 @@ mod tests {
         guidance: Option<&str>,
         answers: &[&str],
         check: impl Fn(&str) -> anyhow::Result<T>,
-    ) -> (T, Vec<(Option<String>, Option<String>)>, Vec<String>) {
+    ) -> (T, Vec<Asked>, Vec<String>) {
         let mut answers = answers.iter();
         let mut asked = Vec::new();
         let (value, transcript) = ui::capture(|| {
