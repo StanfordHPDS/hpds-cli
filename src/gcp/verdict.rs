@@ -181,7 +181,9 @@ pub(crate) fn reboot_timeout_error(
     script: LabScript,
     nickname: &str,
     attempts: u32,
+    step_failed: bool,
 ) -> anyhow::Error {
+    let _ = step_failed;
     let (check_log, next) = log_and_next(script, nickname);
     let tries = if attempts == 1 { "try" } else { "tries" };
     Err::<(), _>(anyhow::anyhow!(
@@ -334,8 +336,16 @@ mod tests {
             Verdict::Failed(vec!["git defaults".into()])
         );
         assert_eq!(
-            decide(false, true, Some(LogVerdict::Unfinished)),
+            decide(false, false, Some(LogVerdict::Unfinished)),
             Verdict::Unconfirmed
+        );
+    }
+
+    #[test]
+    fn a_finished_output_stands_over_a_log_without_a_tally() {
+        assert_eq!(
+            decide(false, true, Some(LogVerdict::Unfinished)),
+            Verdict::Succeeded
         );
     }
 
@@ -400,7 +410,10 @@ mod tests {
 
     #[test]
     fn a_reboot_that_never_ends_says_to_wait_and_finish_with_update() {
-        let out = render_error(&reboot_timeout_error(LabScript::Setup, "gamma", 30), false);
+        let out = render_error(
+            &reboot_timeout_error(LabScript::Setup, "gamma", 30, false),
+            false,
+        );
         assert!(
             out.contains("`gamma` did not come back from its reboot after 30 tries"),
             "out was: {out}"
@@ -409,10 +422,37 @@ mod tests {
         assert!(out.contains("~/hpds-setup.log"), "out was: {out}");
         assert!(out.contains("hpds gcp ssh gamma"), "out was: {out}");
         assert!(out.contains("hpds gcp update gamma"), "out was: {out}");
-        let out = render_error(&reboot_timeout_error(LabScript::Update, "alpha", 1), false);
+        let out = render_error(
+            &reboot_timeout_error(LabScript::Update, "alpha", 1, false),
+            false,
+        );
         assert!(out.contains("after 1 try"), "out was: {out}");
         assert!(
             out.contains("rerun `hpds gcp update alpha`"),
+            "out was: {out}"
+        );
+    }
+
+    #[test]
+    fn a_reboot_that_never_ends_after_a_failed_step_says_the_setup_did_not_finish() {
+        let out = render_error(
+            &reboot_timeout_error(LabScript::Setup, "gamma", 30, true),
+            false,
+        );
+        assert!(
+            out.contains("`gamma` did not come back from its reboot after 30 tries"),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains("the setup of `gamma` did not finish"),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains("finish the setup with `hpds gcp update gamma`"),
+            "out was: {out}"
+        );
+        assert!(
+            !out.contains("if the setup did not finish"),
             "out was: {out}"
         );
     }

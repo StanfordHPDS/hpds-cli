@@ -2963,6 +2963,111 @@ fn an_update_that_cannot_connect_does_not_run_the_script() {
 }
 
 #[test]
+fn an_update_without_its_opening_line_does_not_take_an_older_run_from_the_log() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    let output = hpds(&env)
+        .env(
+            "GCLOUD_SSH_OUTPUT",
+            "Installing hpds... done\n\nRebooting to finish the system updates. Reconnect in a minute or two.",
+        )
+        .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", format!("{OLD_BOOT} {NEW_BOOT}"))
+        .env("GCLOUD_LOG", "hpds-setup-log-succeeded.txt")
+        .args(["gcp", "update", "alpha"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (stdout, stderr) = texts(&output);
+    assert!(!stdout.contains("✓ updated"), "stdout was:\n{stdout}");
+    assert!(
+        stdout.contains("[1/1] lab update ✗\n"),
+        "stdout was:\n{stdout}"
+    );
+    assert!(
+        stderr.contains("could not confirm that the update of `alpha` finished"),
+        "stderr was:\n{stderr}"
+    );
+}
+
+#[test]
+fn an_update_cut_by_a_reboot_with_an_unreadable_boot_id_is_unconfirmed() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    let output = hpds(&env)
+        .env("GCLOUD_SSH_OUTPUT", CUT_BY_REBOOT)
+        .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", "garbage")
+        .args(["gcp", "update", "alpha"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (stdout, stderr) = texts(&output);
+    assert!(!stdout.contains("✓ updated"), "stdout was:\n{stdout}");
+    assert!(
+        stdout.contains("[1/1] lab update ✗\n"),
+        "stdout was:\n{stdout}"
+    );
+    for expected in [
+        "could not confirm that the update of `alpha` finished",
+        "~/hpds-setup.log",
+        "rerun `hpds gcp update alpha`",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "{expected}; stderr was:\n{stderr}"
+        );
+    }
+    assert!(!read_log(&env), "log was: {:?}", gcloud_log(&env));
+}
+
+#[test]
+fn a_finished_update_with_an_unreadable_boot_id_still_succeeds() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env(
+            "GCLOUD_SSH_OUTPUT",
+            fixture("compute-ssh-update.stdout")
+                + "\nRebooting to finish the system updates. Reconnect in a minute or two.",
+        )
+        .env("GCLOUD_SSH_EXIT", "255")
+        .env("GCLOUD_BOOT_IDS", "garbage")
+        .args(["gcp", "update", "alpha"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("✓ updated `alpha`"))
+        .stdout(predicate::str::contains("give it a minute or two"));
+}
+
+#[test]
+fn a_reboot_that_never_ends_after_a_failed_step_says_the_setup_did_not_finish() {
+    let env = setup();
+    let output = setup_gamma(&env)
+        .env("GCLOUD_SSH_OUTPUT", fixture("compute-ssh-setup.stdout"))
+        .env("GCLOUD_SSH_EXIT", "255")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (stdout, stderr) = texts(&output);
+    assert!(stdout.contains("[4/4] reboot ✗\n"), "stdout was:\n{stdout}");
+    for expected in [
+        "did not come back from its reboot after 30 tries",
+        "the setup of `gamma` did not finish",
+        "finish the setup with `hpds gcp update gamma`",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "{expected}; stderr was:\n{stderr}"
+        );
+    }
+    assert!(
+        !stderr.contains("if the setup did not finish"),
+        "stderr was:\n{stderr}"
+    );
+}
+
+#[test]
 fn an_update_that_reboots_waits_for_the_instance_and_reads_the_log() {
     let env = setup();
     write_registry(&env, TWO_ENTRIES);

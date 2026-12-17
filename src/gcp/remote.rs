@@ -844,6 +844,32 @@ mod tests {
         assert!(LOG_COMMAND.ends_with("| tail -n 400"), "{LOG_COMMAND}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_log_read_keeps_matching_past_a_nul_byte() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("hpds-setup.log"),
+            "hpds setup --profile server: 1 steps. Full log: x\n\
+             garbage \0 from a tool\n\
+             [1/1] R (rig) \u{2713}\n\
+             All 1 steps succeeded.\n",
+        )
+        .unwrap();
+        let output = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(LOG_COMMAND)
+            .env("HOME", home.path())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("[1/1] R (rig)"), "stdout was: {stdout:?}");
+        assert!(
+            stdout.contains("All 1 steps succeeded."),
+            "stdout was: {stdout:?}"
+        );
+    }
+
     #[test]
     fn an_update_that_cannot_connect_quotes_ssh_and_says_it_did_not_start() {
         let stderr =

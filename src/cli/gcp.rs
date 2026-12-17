@@ -794,6 +794,7 @@ impl ScriptWatch<'_> {
                     self.script,
                     nickname,
                     attempts,
+                    run.failed,
                 ));
             }
             if let Some(spinner) = &spinner {
@@ -1710,6 +1711,51 @@ mod tests {
             zone: "us-east1-b".into(),
             instance: "gamma-box".into(),
         }
+    }
+
+    /// A gcloud that answers every command with a boot id, noting the
+    /// spinner shown while each command runs.
+    struct SpinnerSpy {
+        seen: std::sync::Mutex<Vec<Option<String>>>,
+    }
+
+    impl crate::install::CommandRunner for SpinnerSpy {
+        fn which(&self, _program: &str) -> Option<std::path::PathBuf> {
+            None
+        }
+
+        fn run(
+            &self,
+            _program: &str,
+            _args: &[&str],
+        ) -> anyhow::Result<crate::install::CommandOutput> {
+            self.seen.lock().unwrap().push(ui::active_spinner_message());
+            Ok(crate::install::CommandOutput {
+                success: true,
+                stdout: "0f5c3a1e-7d2b-4c8e-9a6f-1b2c3d4e5f60\n".into(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn the_probe_before_an_update_runs_without_a_spinner() {
+        let spy = SpinnerSpy {
+            seen: std::sync::Mutex::new(Vec::new()),
+        };
+        let gcloud = Gcloud::new("gcloud", &spy);
+        let phases = Phases {
+            total: 1,
+            quiet: false,
+            use_color: false,
+        };
+        let output = probe_before_update(&gcloud, &phases, 1, "alpha", &gamma_entry()).unwrap();
+        assert!(output.success);
+        assert_eq!(
+            *spy.seen.lock().unwrap(),
+            [None],
+            "a spinner would draw over a passphrase prompt"
+        );
     }
 
     const ADD: &str = "`hpds gcp add --project example-lab-analysis --instance gamma-box --zone us-east1-b --name <NICK>`";
