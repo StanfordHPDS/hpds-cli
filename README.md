@@ -292,7 +292,8 @@ A name given to `--org` that matches no organization or user on GitHub is an err
 ### GCP instances
 
 Save short nicknames for the lab's Google Cloud VM instances.
-The `hpds gcp` commands need the Google Cloud CLI ([install it](https://cloud.google.com/sdk/docs/install)); when gcloud is not logged in, they offer to run `gcloud auth login` for you.
+The `hpds gcp` commands need the Google Cloud CLI ([install it](https://cloud.google.com/sdk/docs/install)); when gcloud is not logged in, or its login has expired, they offer to run `gcloud auth login` for you, and outside an interactive terminal they stop with an error that says to run it.
+The lab's Nero projects accept requests only from the Stanford network: when gcloud's request is refused by the organization's policy, hpds says so and suggests connecting to the Stanford Full Traffic VPN (or running hpds from a Nero VM) before retrying.
 
 `hpds gcp setup` creates a new instance and sets it up for lab work.
 It asks for the project (from a list you can filter by typing), the instance name, the zone, the machine type (from a short list of sizes, or any other type you name), the disk size, and a nickname, offering the lab's defaults: Ubuntu 24.04 LTS on an n1-standard-8 (8 vCPUs, 30 GB of memory) with a 200 GB disk in us-west1-c, saved under the instance name.
@@ -347,7 +348,8 @@ $ hpds gcp list --format json
 ```
 
 `NOT_CREATED` means the saved instance no longer exists in its zone and project; forget it with `hpds gcp remove`.
-`UNAVAILABLE` means gcloud could not say, for example because its login expired; the table still lists every saved entry, and the reason gcloud gave follows it with what to do next.
+Before checking any status, `hpds gcp list` checks the gcloud login like the other commands, so an expired login is one error rather than a table of unavailable rows.
+`UNAVAILABLE` means gcloud could not say, for example because the request came from outside the Stanford network; the table still lists every saved entry, and the reason follows it with what to do next, said once when every unavailable instance failed for the same reason.
 
 `hpds gcp start` and `hpds gcp stop` start and stop a saved instance, showing gcloud's own progress.
 `hpds gcp start` also resumes a suspended instance, and leaves one that is already running as it is.

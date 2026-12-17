@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::ui::{ERROR_STYLE, SUCCESS_STYLE, paint};
 
 use super::registry::SavedInstance;
-use super::remote::InstanceStatus;
+use super::remote::{InstanceStatus, Unavailable};
 
 /// One saved instance and what gcloud says about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,8 +130,30 @@ pub(crate) fn unavailable_note(rows: &[StatusRow]) -> Option<UnavailableNote> {
         _ => None,
     });
     let (first_row, first) = unavailable.next()?;
-    let count = 1 + unavailable.count();
+    let rest: Vec<(&StatusRow, &Unavailable)> = unavailable.collect();
+    let count = 1 + rest.len();
     let noun = if count == 1 { "instance" } else { "instances" };
+    // Many failures with one recognized cause are said once.
+    let shared = first
+        .shared_cause(&first_row.entry.project)
+        .filter(|(summary, _)| {
+            !rest.is_empty()
+                && rest.iter().all(|(row, unavailable)| {
+                    unavailable
+                        .shared_cause(&row.entry.project)
+                        .is_some_and(|(other, _)| other == *summary)
+                })
+        });
+    if let Some((summary, hint)) = shared {
+        let mut lines = vec![format!(
+            "could not get the status of {count} saved {noun}, shown as UNAVAILABLE: {summary}"
+        )];
+        lines.extend(first.detail.iter().map(|line| format!("  {line}")));
+        return Some(UnavailableNote {
+            message: lines.join("\n"),
+            hint,
+        });
+    }
     let mut lines = vec![format!(
         "could not get the status of {count} saved {noun}, shown as UNAVAILABLE; gcloud said for `{}`:",
         first_row.nickname

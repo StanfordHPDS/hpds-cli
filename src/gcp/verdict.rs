@@ -166,10 +166,18 @@ pub(crate) fn verdict_error(
                 format!("{check_log}, then {next}"),
             )
         }
-        Verdict::Unconfirmed | Verdict::Unattributed => (
+        Verdict::Unconfirmed => (
             format!(
                 "could not confirm that the {noun} of `{nickname}` finished: neither its output \
                  nor its log on the instance shows how its steps ended"
+            ),
+            format!("{check_log}, and if the {noun} did not finish, {next}"),
+        ),
+        Verdict::Unattributed => (
+            format!(
+                "could not confirm that the {noun} of `{nickname}` finished: its output never \
+                 showed the {noun} starting, so hpds could not tell which run the last section \
+                 of its log on the instance belongs to"
             ),
             format!("{check_log}, and if the {noun} did not finish, {next}"),
         ),

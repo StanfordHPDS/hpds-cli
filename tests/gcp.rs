@@ -3235,7 +3235,9 @@ fn setup_finished_before_a_reboot_with_an_unreadable_boot_id_succeeds() {
         .assert()
         .success()
         .stdout(predicate::str::contains("[3/4] lab setup ✓"))
-        .stdout(predicate::str::contains("a minute or two before connecting"));
+        .stdout(predicate::str::contains(
+            "a minute or two before connecting",
+        ));
 }
 
 #[test]

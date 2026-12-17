@@ -144,7 +144,8 @@ fn first_complaint(stderr: &str) -> Option<String> {
 
 /// Up to `max` non-empty, trimmed lines of gcloud's stderr, starting at its
 /// first `ERROR:` line (or, without one, its first non-empty line). The
-/// first line loses the `ERROR: (gcloud.command)` prefix.
+/// first line loses the `ERROR: (gcloud.command)` prefix, and every line
+/// the identifier of a VPC Service Controls refusal.
 pub(crate) fn complaint_lines(stderr: &str, max: usize) -> Vec<String> {
     let lines: Vec<&str> = stderr
         .lines()
@@ -165,11 +166,25 @@ pub(crate) fn complaint_lines(stderr: &str, max: usize) -> Vec<String> {
         } else {
             line
         };
+        let line = without_vpc_sc_identifier(line);
         if !line.is_empty() {
             out.push(line.to_string());
         }
     }
     out
+}
+
+/// The label of the long identifier gcloud appends to a VPC Service
+/// Controls refusal, in lower case.
+const VPC_SC_IDENTIFIER: &str = "vpcservicecontrolsuniqueidentifier";
+
+/// `line` without the identifier gcloud appends to a VPC Service Controls
+/// refusal, which says nothing to a reader.
+fn without_vpc_sc_identifier(line: &str) -> &str {
+    match line.to_lowercase().find(VPC_SC_IDENTIFIER) {
+        Some(at) => line.get(..at).unwrap_or(line).trim_end(),
+        None => line,
+    }
 }
 
 /// A gcloud complaint hpds recognizes and explains.
@@ -183,8 +198,14 @@ pub(crate) enum Complaint {
 impl Complaint {
     /// The complaint `lines` make, when hpds recognizes it.
     pub(crate) fn of<S: AsRef<str>>(lines: &[S]) -> Option<Complaint> {
-        let _ = lines;
-        None
+        lines
+            .iter()
+            .any(|line| {
+                let line = line.as_ref().to_lowercase();
+                line.contains("prohibited by organization's policy")
+                    || line.contains(VPC_SC_IDENTIFIER)
+            })
+            .then_some(Complaint::OutsideNetwork)
     }
 
     /// What the complaint means, in one line.
@@ -397,6 +418,12 @@ impl<'a> Gcloud<'a> {
     /// Every project the active account can see.
     pub(crate) fn projects(&self) -> anyhow::Result<Vec<Project>> {
         let output = self.run(&["projects", "list", "--format=json"])?;
+        if !output.success && Complaint::of(&[&output.stderr]).is_some() {
+            return Err(quoted_failure(
+                "`gcloud projects list` failed".to_string(),
+                &output.stderr,
+            ));
+        }
         if !output.success {
             return Err(command_failure("`gcloud projects list` failed", &output)).hint(
                 "check which projects your account can see with `gcloud projects list`, then retry",
@@ -417,6 +444,12 @@ impl<'a> Gcloud<'a> {
             "--format=json",
         ])?;
         if !output.success {
+            if Complaint::of(&[&output.stderr]).is_some() {
+                return Err(quoted_failure(
+                    format!("`gcloud compute instances list` failed for project `{project}`"),
+                    &output.stderr,
+                ));
+            }
             if listing::compute_api_disabled(&output.stderr) {
                 return Err(command_failure(
                     &format!(
@@ -477,12 +510,23 @@ pub(crate) fn quoted_failure(headline: String, stderr: &str) -> anyhow::Error {
 }
 
 /// The error for a gcloud command that failed: `headline`, caused by
-/// gcloud's complaint `detail`, when it made one.
+/// gcloud's complaint `detail`, when it made one. A complaint hpds
+/// recognizes (see [`Complaint`]) adds what it means as the last cause,
+/// with a hint that wins over any the caller attaches.
 pub(crate) fn quoted(headline: String, detail: &[String]) -> anyhow::Error {
-    if detail.is_empty() {
-        anyhow::anyhow!(headline)
-    } else {
-        anyhow::anyhow!(detail.join("\n")).context(headline)
+    let meaning = Complaint::of(detail).map(|complaint| {
+        Err::<(), _>(anyhow::anyhow!(complaint.meaning()))
+            .hint(complaint.hint())
+            .unwrap_err()
+    });
+    let cause = match (meaning, detail.is_empty()) {
+        (meaning, true) => meaning,
+        (Some(meaning), false) => Some(meaning.context(detail.join("\n"))),
+        (None, false) => Some(anyhow::anyhow!(detail.join("\n"))),
+    };
+    match cause {
+        Some(cause) => cause.context(headline),
+        None => anyhow::anyhow!(headline),
     }
 }
 

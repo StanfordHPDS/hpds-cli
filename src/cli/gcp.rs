@@ -74,9 +74,11 @@ pub enum GcpCommand {
     /// Shows every saved nickname with its instance, zone, project, and the
     /// status gcloud reports (RUNNING, TERMINATED, ...). NOT_CREATED means
     /// the instance no longer exists; UNAVAILABLE means gcloud could not say,
-    /// and the reason is printed after the table. Saved entries are listed
-    /// even when gcloud is not logged in. --format json prints the same rows
-    /// for scripts.
+    /// and the reason is printed after the table. The gcloud login is
+    /// checked first: when it does not work, hpds offers to run `gcloud
+    /// auth login`, or outside an interactive terminal stops with an error
+    /// before listing anything. --format json prints the same rows for
+    /// scripts.
     List(ListArgs),
     /// Start a saved GCP VM instance
     ///
@@ -272,6 +274,8 @@ fn list(args: ListArgs) -> anyhow::Result<()> {
 
     let runner = SystemRunner;
     let gcloud = Gcloud::from_env(&runner);
+    // One clear login error beats a table of unavailable rows.
+    preflight(&gcloud)?;
     // A dedicated pool caps the gcloud processes running at once.
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(MAX_CONCURRENT_DESCRIBES.min(entries.len()))
@@ -814,7 +818,11 @@ impl ScriptWatch<'_> {
         // the log may be an earlier one.
         if !run.opened {
             drop(spinner);
-            return Ok(verdict::decide(run.failed, run.finished, None));
+            return Ok(if run.finished {
+                Verdict::Succeeded
+            } else {
+                Verdict::Unattributed
+            });
         }
         if let Some(spinner) = &spinner {
             spinner.set_message(format!(
@@ -1198,11 +1206,17 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
     };
     // When the reboot cut the output before it said how the steps ended,
     // only the log can tell, so the phase closes once it has been read.
-    let cut = end == SetupEnd::Rebooting && !run.finished && !run.failed && boot.is_some();
+    let cut = end == SetupEnd::Rebooting && !run.finished && !run.failed;
     if !cut {
         phases.done(3, LAB_SETUP, !run.failed);
     }
     let Some(old_boot) = boot.filter(|_| end != SetupEnd::Finished) else {
+        if cut {
+            // Without a watch there is no log to read.
+            phases.done(3, LAB_SETUP, false);
+            phases.done(4, REBOOT, true);
+            return Err(verdict::cut_short_error(LabScript::Setup, &nickname));
+        }
         reboot_phase(&phases, 4, end, &nickname);
         // The failed steps are on screen already; the error says how to finish.
         if run.failed {

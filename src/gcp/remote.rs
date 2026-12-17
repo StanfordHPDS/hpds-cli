@@ -5,13 +5,11 @@
 //! for each status, and the errors for a lab script run that failed.
 //! Everything here is pure; the command layer runs gcloud.
 
-use anyhow::Context;
-
 use crate::install::{CommandOutput, shell_word};
 use crate::ui::HintExt;
 
 use super::create::ssh_complaint;
-use super::gcloud::{INSTALL_URL, LOGIN_HINT, complaint_lines};
+use super::gcloud::{self, Complaint, INSTALL_URL, LOGIN_HINT, complaint_lines};
 use super::registry::SavedInstance;
 
 /// The local ports `hpds gcp ssh` forwards to the same ports on the
@@ -225,12 +223,7 @@ pub(crate) fn probe_failure(nickname: &str, brought_up: bool, stderr: &str) -> a
     let nick = shell_word(nickname);
     let headline =
         format!("could not connect to `{nickname}` over ssh, so the update did not start");
-    let detail = ssh_complaint(stderr);
-    let err = if detail.is_empty() {
-        anyhow::anyhow!(headline)
-    } else {
-        anyhow::anyhow!(detail.join("\n")).context(headline)
-    };
+    let err = gcloud::quoted(headline, &ssh_complaint(stderr));
     let hint = ssh_retry_hint(255, brought_up, Action::Update, nickname).unwrap_or_else(|| {
         format!(
             "check the connection with `hpds gcp ssh {nick}`, then rerun `hpds gcp update {nick}`"
@@ -423,11 +416,39 @@ impl Unavailable {
         })
     }
 
+    /// The complaint gcloud made, when hpds recognizes it.
+    fn complaint(&self) -> Option<Complaint> {
+        if self.cause == UnavailableCause::Reported {
+            Complaint::of(&self.detail)
+        } else {
+            None
+        }
+    }
+
+    /// The cause this failure shares with others like it, for saying it
+    /// once about many instances: a one-line summary and what to do.
+    /// `None` when hpds does not recognize the cause.
+    pub(crate) fn shared_cause(&self, project: &str) -> Option<(&'static str, String)> {
+        let summary = match (self.cause, self.complaint()) {
+            (UnavailableCause::GcloudMissing, _) => {
+                "the Google Cloud CLI (`gcloud`) could not be found"
+            }
+            (UnavailableCause::GcloudUnusable, _) => "the gcloud executable could not be started",
+            (_, Some(complaint)) => return Some((complaint.meaning(), complaint.hint().into())),
+            _ if self.mentions_credentials() => "gcloud's login does not work",
+            _ => return None,
+        };
+        Some((summary, self.hint(project)))
+    }
+
     /// What to do next, for an instance in `project`: install gcloud, check
-    /// the gcloud executable, log in again when the complaint is about
-    /// credentials, or check the saved project and zone.
+    /// the gcloud executable, connect to the network a refusal names, log
+    /// in again when the complaint is about credentials, or check the saved
+    /// project and zone.
     pub(crate) fn hint(&self, project: &str) -> String {
-        if self.cause == UnavailableCause::GcloudMissing {
+        if let Some(complaint) = self.complaint() {
+            format!("{}: {}", complaint.meaning(), complaint.hint())
+        } else if self.cause == UnavailableCause::GcloudMissing {
             format!(
                 "install the Google Cloud CLI from {INSTALL_URL}, run `gcloud auth login`, then retry"
             )
@@ -577,11 +598,11 @@ pub(crate) fn ready_step(
         .hint(format!(
             "forget it with `hpds gcp remove {nick}`, then save the right instance with `hpds gcp add`"
         )),
-        InstanceStatus::Unavailable(unavailable) => {
-            Err(anyhow::anyhow!("{}", unavailable.detail.join("\n")))
-                .context(format!("could not get the status of `{nickname}` ({entry})"))
-                .hint(unavailable.hint(&entry.project))
-        }
+        InstanceStatus::Unavailable(unavailable) => Err(gcloud::quoted(
+            format!("could not get the status of `{nickname}` ({entry})"),
+            &unavailable.detail,
+        ))
+        .hint(unavailable.hint(&entry.project)),
     }
 }
 
