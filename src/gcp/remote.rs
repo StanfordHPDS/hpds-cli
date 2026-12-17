@@ -1250,6 +1250,30 @@ mod tests {
     }
 
     #[test]
+    fn a_status_refused_by_its_identifier_alone_explains_the_stanford_network() {
+        let output = CommandOutput {
+            success: false,
+            stdout: String::new(),
+            stderr: "ERROR: (gcloud.compute.instances.describe) Could not fetch resource:\n\
+                 - Request violates VPC Service Controls. vpcServiceControlsUniqueIdentifier: Ex4mple\n"
+                .into(),
+        };
+        let status = classify_describe(&output);
+        let InstanceStatus::Unavailable(unavailable) = &status else {
+            panic!("expected unavailable, got {status:?}");
+        };
+        let hint = unavailable.hint("example-lab-analysis");
+        assert!(
+            hint.contains("Stanford Full Traffic VPN"),
+            "hint was: {hint}"
+        );
+        let err = ready_step(Action::Ssh, "alpha", &alpha(), &status, true).unwrap_err();
+        let out = render_error(&err, false);
+        assert!(out.contains("Stanford network"), "out was: {out}");
+        assert!(!out.contains("Ex4mple"), "out was: {out}");
+    }
+
+    #[test]
     fn a_refused_update_probe_explains_the_stanford_network() {
         let stderr =
             include_str!("../../tests/fixtures/tool-output/gcloud/compute-ssh-vpc-sc.stderr");

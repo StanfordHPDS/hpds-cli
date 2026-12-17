@@ -1291,6 +1291,78 @@ mod tests {
     }
 
     #[test]
+    fn dropping_the_identifier_keeps_what_follows_it() {
+        let stderr =
+            include_str!("../../tests/fixtures/tool-output/gcloud/instances-stop-vpc-sc.stderr");
+        let lines = complaint_lines(stderr, 3);
+        assert_eq!(lines.len(), 2, "lines were: {lines:?}");
+        assert!(
+            lines[1].starts_with(
+                "- Request is prohibited by organization's policy. This command is authenticated as alice-example@example.org"
+            ),
+            "lines were: {lines:?}"
+        );
+        assert!(
+            lines[1].ends_with("specified by the [core/account] property."),
+            "lines were: {lines:?}"
+        );
+        assert_eq!(
+            complaint_lines(
+                "ERROR: \u{130} vpcServiceControlsUniqueIdentifier: Ex4mple tail\n",
+                3
+            ),
+            ["\u{130} tail"]
+        );
+    }
+
+    #[test]
+    fn a_line_holding_only_the_identifier_takes_no_slot() {
+        let stderr = "ERROR: (gcloud.compute.instances.describe) Could not fetch resource:\n\
+            vpcServiceControlsUniqueIdentifier: Ex4mple\n\
+             - second\n\
+             - third\n";
+        assert_eq!(
+            complaint_lines(stderr, 3),
+            ["Could not fetch resource:", "- second", "- third"]
+        );
+    }
+
+    #[test]
+    fn a_refusal_named_only_by_its_identifier_is_still_explained() {
+        let stderr = "ERROR: (gcloud.compute.instances.start) Could not fetch resource:\n\
+             - Request violates VPC Service Controls. vpcServiceControlsUniqueIdentifier: Ex4mple\n";
+        let out = render_error(
+            &quoted_failure("could not start `alpha`".into(), stderr),
+            false,
+        );
+        assert!(
+            out.contains(
+                "caused by: the Nero projects accept requests only from the Stanford network"
+            ),
+            "out was: {out}"
+        );
+        assert!(out.contains("Stanford Full Traffic VPN"), "out was: {out}");
+        assert!(!out.contains("Ex4mple"), "out was: {out}");
+    }
+
+    #[test]
+    fn a_refused_project_listing_explains_the_stanford_network() {
+        let runner = ScriptedRunner::default()
+            .answer("gcloud projects list --format=json", vec![failed(VPC_SC)]);
+        let out = render_error(&gcloud(&runner).projects().unwrap_err(), false);
+        assert!(
+            out.contains("`gcloud projects list` failed"),
+            "out was: {out}"
+        );
+        assert!(out.contains("Stanford network"), "out was: {out}");
+        assert!(out.contains("Stanford Full Traffic VPN"), "out was: {out}");
+        assert!(
+            !out.contains("vpcServiceControlsUniqueIdentifier"),
+            "out was: {out}"
+        );
+    }
+
+    #[test]
     fn a_vpc_service_controls_refusal_is_recognized() {
         assert_eq!(
             Complaint::of(&complaint_lines(VPC_SC, 3)),

@@ -12,14 +12,16 @@
 //! concurrent `hpds gcp add`). `instances describe` answers RUNNING unless
 //! `GCLOUD_STATUSES` holds an `instance=STATUS` line for the instance, where
 //! the status `NOT_FOUND`, `AUTH`, or `VPC` makes it fail with the
-//! matching fixture. `instances start|stop|resume` fails for the instance named by
-//! `GCLOUD_POWER_FAIL`. `instances create` copies the registry as it stands
+//! matching fixture. `instances start|stop|resume` fails for the instance
+//! named by `GCLOUD_POWER_FAIL` (every instance when it is `all`), printing
+//! the fixture named by `GCLOUD_POWER_STDERR` when it is set. `instances create` copies the registry as it stands
 //! to `$GCLOUD_SHIM_LOG.at-create`, then appends `GCLOUD_SIDE_ENTRY` to it
 //! (standing in for an `hpds gcp add` while the create ran), and exits
 //! with `GCLOUD_CREATE_EXIT`, printing gcloud's recorded create output when
 //! it succeeds and a warning and an error when it fails. The ssh probe
 //! (`compute ssh ... --command cat /proc/sys/kernel/random/boot_id`) fails
-//! with 255 and the recorded output of a refused connection for its first
+//! with 255 and the recorded output of a refused connection (or the
+//! fixture named by `GCLOUD_PROBE_STDERR`) for its first
 //! `GCLOUD_PROBE_FAILS` runs; after that it prints the next boot id of the
 //! space-separated `GCLOUD_BOOT_IDS` (the last one repeats), and once it
 //! succeeds the shim deletes itself when `GCLOUD_VANISH_AFTER_PROBE` is
@@ -91,8 +93,12 @@ case "$1 $2 $3" in
     exit 0
     ;;
   "compute instances start" | "compute instances stop" | "compute instances resume")
-    if [ "$4" = "$GCLOUD_POWER_FAIL" ]; then
-      echo "ERROR: (gcloud.compute.instances.$3) could not $3 $4" >&2
+    if [ "$4" = "$GCLOUD_POWER_FAIL" ] || [ "$GCLOUD_POWER_FAIL" = all ]; then
+      if [ -n "$GCLOUD_POWER_STDERR" ]; then
+        cat "$GCLOUD_FIXTURES/$GCLOUD_POWER_STDERR" >&2
+      else
+        echo "ERROR: (gcloud.compute.instances.$3) could not $3 $4" >&2
+      fi
       exit 1
     fi
     exit 0
@@ -106,7 +112,7 @@ case "$1 $2" in
         probes=$((probes + 1))
         echo "$probes" > "$GCLOUD_SHIM_LOG.probes"
         if [ "$probes" -le "${GCLOUD_PROBE_FAILS:-0}" ]; then
-          cat "$GCLOUD_FIXTURES/compute-ssh-refused.stderr" >&2
+          cat "$GCLOUD_FIXTURES/${GCLOUD_PROBE_STDERR:-compute-ssh-refused.stderr}" >&2
           exit 255
         fi
         if [ -n "$GCLOUD_VANISH_AFTER_PROBE" ]; then
@@ -1124,6 +1130,72 @@ fn stop_all_carries_on_past_a_failure_and_exits_non_zero() {
     ] {
         assert!(ran(&env, line), "log was: {:?}", gcloud_log(&env));
     }
+}
+
+/// gcloud's refusal of a stop from outside the network a project accepts
+/// requests from.
+const STOP_REFUSED: &str = "instances-stop-vpc-sc.stderr";
+
+#[test]
+fn a_refused_stop_explains_the_stanford_network() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    let output = hpds(&env)
+        .env("GCLOUD_POWER_FAIL", "alpha-workbench")
+        .env("GCLOUD_POWER_STDERR", STOP_REFUSED)
+        .args(["gcp", "stop", "alpha"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (_, stderr) = texts(&output);
+    for expected in [
+        "error: could not stop `alpha`",
+        "- Request is prohibited by organization's policy. This command is authenticated as alice-example@example.org",
+        "caused by: the Nero projects accept requests only from the Stanford network",
+        "hint: connect to the Stanford Full Traffic VPN (or run hpds from a Nero VM), then retry",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "{expected}; stderr was:\n{stderr}"
+        );
+    }
+    for gone in [
+        "vpcServiceControlsUniqueIdentifier",
+        "fix what gcloud reports",
+    ] {
+        assert!(!stderr.contains(gone), "{gone}; stderr was:\n{stderr}");
+    }
+}
+
+#[test]
+fn stop_all_explains_a_shared_refusal_once() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    let output = hpds(&env)
+        .env("GCLOUD_POWER_FAIL", "all")
+        .env("GCLOUD_POWER_STDERR", STOP_REFUSED)
+        .args(["gcp", "stop", "--all"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (_, stderr) = texts(&output);
+    assert!(
+        stderr.contains("could not stop 2 of 2 saved instances: `alpha`, `beta`"),
+        "stderr was:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("the Nero projects accept requests only from the Stanford network"),
+        "stderr was:\n{stderr}"
+    );
+    assert_eq!(stderr.matches("hint:").count(), 1, "stderr was:\n{stderr}");
+    assert!(
+        stderr.contains("hint: connect to the Stanford Full Traffic VPN (or run hpds from a Nero VM), then retry"),
+        "stderr was:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("vpcServiceControlsUniqueIdentifier"),
+        "stderr was:\n{stderr}"
+    );
 }
 
 #[test]
@@ -3287,4 +3359,34 @@ fn setup_whose_output_tallied_success_stands_over_a_log_without_a_tally() {
         .stdout(predicate::str::contains("[4/4] reboot ✓"))
         .stdout(predicate::str::contains("✓ `gamma` is ready"));
     assert!(read_log(&env), "log was: {:?}", gcloud_log(&env));
+}
+
+#[test]
+fn setup_stops_waiting_for_ssh_at_a_refusal_from_outside_the_stanford_network() {
+    let env = setup();
+    let output = setup_gamma(&env)
+        .env("GCLOUD_PROBE_FAILS", "30")
+        .env("GCLOUD_PROBE_STDERR", "compute-ssh-vpc-sc.stderr")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(probes(&env), 1, "log was: {:?}", gcloud_log(&env));
+    assert!(
+        stdout.contains("[2/4] wait for ssh ✗\n"),
+        "stdout was:\n{stdout}"
+    );
+    for expected in [
+        "caused by: the Nero projects accept requests only from the Stanford network",
+        "hint: connect to the Stanford Full Traffic VPN (or run hpds from a Nero VM), then retry",
+    ] {
+        assert!(
+            stderr.contains(expected),
+            "{expected}; stderr was:\n{stderr}"
+        );
+    }
+    assert!(
+        !stderr.contains("vpcServiceControlsUniqueIdentifier"),
+        "stderr was:\n{stderr}"
+    );
 }
