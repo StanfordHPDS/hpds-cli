@@ -9,7 +9,7 @@ use std::time::Duration;
 use crate::install::{CommandOutput, shell_word};
 use crate::ui::{HintExt, paint};
 
-use super::gcloud::complaint_lines;
+use super::gcloud::{complaint_lines, quoted_failure};
 use super::registry::SavedInstance;
 use super::remote::{LabScript, SETUP_LOG, script_failure};
 
@@ -112,13 +112,13 @@ pub(crate) fn machine_type_choices() -> Vec<MachineChoice> {
 pub(crate) const PROJECT_HELP: &str = "the Google Cloud project that owns and pays for the instance; type to filter, ↑↓ to move, Enter to choose";
 
 /// The help line of the instance name question.
-pub(crate) const INSTANCE_NAME_HELP: &str = "lowercase letters, digits, and hyphens; starts with a letter; at most 63 characters; for example <your-name>-<project>";
+pub(crate) const INSTANCE_NAME_HELP: &str = "lowercase letters, digits, and hyphens; starts with a letter; does not end with a hyphen; at most 63 characters; for example <your-name>-<project>";
 
 /// The help line of the zone question.
 pub(crate) const ZONE_HELP: &str = "where the VM runs; us-west1-c (Oregon) is closest to Stanford";
 
 /// The help line of the machine type list.
-pub(crate) const MACHINE_TYPE_HELP: &str = "how many CPUs and how much memory the VM has; larger types cost more per hour. ↑↓ to move, Enter to choose";
+pub(crate) const MACHINE_TYPE_HELP: &str = "how many CPUs and how much memory the VM has; larger types cost more per hour, and n2d types are not offered in every zone; type to filter, ↑↓ to move, Enter to choose";
 
 /// The help line of the typed machine type question.
 pub(crate) const OTHER_MACHINE_TYPE_HELP: &str = "a GCE machine type such as e2-standard-4; list a zone's types with `gcloud compute machine-types list --zones <ZONE>`";
@@ -557,22 +557,22 @@ pub(crate) fn missing_answers(
 }
 
 /// The error for a `gcloud compute instances create` of `new` that exited
-/// with the failure `code`, or by a signal when `code` is `None`. Nothing
-/// is saved before the create succeeds; an interrupted create may still
-/// finish on GCP's side, so its hint says how to check and save it.
+/// with the failure `code`, or by a signal when `code` is `None`, quoting
+/// gcloud's complaint from its captured `stderr`. Nothing is saved before
+/// the create succeeds; an interrupted create may still finish on GCP's
+/// side, so its hint says how to check and save it.
 pub(crate) fn create_failure(new: &NewInstance, code: Option<i32>, stderr: &str) -> anyhow::Error {
-    let _ = stderr;
     let how = match code {
         Some(code) => format!("exited with status {code}"),
         None => "was interrupted".to_string(),
     };
-    let message = format!(
+    let headline = format!(
         "could not create `{}` in {}, project {}: `gcloud compute instances create` {how}",
         new.instance, new.zone, new.project
     );
     let hint = match code {
-        Some(_) => "see gcloud's message above; nothing was saved. Fix what it reports \
-             (for example, choose another --instance name or --zone), then rerun `hpds gcp setup`"
+        Some(_) => "nothing was saved. Fix what gcloud reports (for example, choose another \
+             --instance name or --zone), then rerun `hpds gcp setup`"
             .to_string(),
         None => {
             let project = shell_word(&new.project);
@@ -586,7 +586,7 @@ pub(crate) fn create_failure(new: &NewInstance, code: Option<i32>, stderr: &str)
             )
         }
     };
-    Err::<(), _>(anyhow::anyhow!(message))
+    Err::<(), _>(quoted_failure(headline, stderr))
         .hint(hint)
         .unwrap_err()
 }

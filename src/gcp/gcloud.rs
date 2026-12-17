@@ -237,8 +237,13 @@ impl<'a> Gcloud<'a> {
         &self,
         args: &[&str],
     ) -> anyhow::Result<(std::process::ExitStatus, CommandOutput)> {
-        let _ = args;
-        todo!()
+        let output = self
+            .command(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .with_context(|| spawn_failure(args))
+            .hint(spawn_hint())?;
+        Ok((output.status, CommandOutput::from(&output)))
     }
 
     /// Run gcloud with `args`, handing its stdout and stderr to `on_output`
@@ -246,9 +251,11 @@ impl<'a> Gcloud<'a> {
     ///
     /// For a command the user watches while hpds reads its output too:
     /// `on_output` gets every chunk of each pipe in order, as soon as gcloud
-    /// writes it, and is expected to show it. Returns gcloud's exit status.
-    /// A failure to read the output stops the reading but still waits for
-    /// gcloud.
+    /// writes it, and is expected to show it. Each pipe is drained by its
+    /// own thread, so gcloud never blocks on a full pipe while the other
+    /// is read, and `on_output` runs on the calling thread. Returns gcloud's
+    /// exit status. A failure to read a pipe stops reading that pipe but
+    /// still waits for gcloud.
     pub(crate) fn run_watching(
         &self,
         args: &[&str],
@@ -257,24 +264,45 @@ impl<'a> Gcloud<'a> {
         let mut child = self
             .command(args)
             .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .with_context(|| spawn_failure(args))
             .hint(spawn_hint())?;
-        if let Some(mut stdout) = child.stdout.take() {
-            let mut buffer = [0u8; 8192];
-            loop {
-                match std::io::Read::read(&mut stdout, &mut buffer) {
-                    Ok(0) => break,
-                    Ok(read) => on_output(Pipe::Stdout, buffer.get(..read).unwrap_or_default()),
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(_) => break,
+        let mut pipes: Vec<(Pipe, Box<dyn std::io::Read + Send>)> = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            pipes.push((Pipe::Stdout, Box::new(stdout)));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            pipes.push((Pipe::Stderr, Box::new(stderr)));
+        }
+        let (sender, receiver) = std::sync::mpsc::channel::<(Pipe, Vec<u8>)>();
+        let started = std::thread::scope(|scope| -> std::io::Result<()> {
+            for (pipe, reader) in pipes {
+                let sender = sender.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("gcloud-output".into())
+                    .spawn_scoped(scope, move || forward(pipe, reader, &sender));
+                if let Err(err) = spawned {
+                    // Nobody would drain the remaining pipes, so gcloud
+                    // could block on one forever; stop it instead.
+                    let _ = child.kill();
+                    return Err(err);
                 }
             }
-        }
-        child
+            drop(sender);
+            for (pipe, chunk) in receiver.iter() {
+                on_output(pipe, &chunk);
+            }
+            Ok(())
+        });
+        let status = child
             .wait()
             .with_context(|| format!("could not wait for `gcloud {}`", args.join(" ")))
-            .hint("check whether the command finished on the instance, then retry")
+            .hint("check whether the command finished on the instance, then retry")?;
+        started
+            .with_context(|| format!("could not read the output of `gcloud {}`", args.join(" ")))
+            .hint("check whether the command finished on the instance, then retry")?;
+        Ok(status)
     }
 
     /// Probe gcloud's credentials: an active account must exist and be able
@@ -382,6 +410,41 @@ pub(crate) enum Pipe {
     Stdout,
     /// Its standard error.
     Stderr,
+}
+
+/// Send everything `reader` yields, chunk by chunk and tagged with
+/// `pipe`, until it ends, fails, or nobody is listening.
+fn forward(
+    pipe: Pipe,
+    mut reader: impl std::io::Read,
+    sender: &std::sync::mpsc::Sender<(Pipe, Vec<u8>)>,
+) {
+    let mut buffer = [0u8; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                let chunk = buffer.get(..read).unwrap_or_default().to_vec();
+                if sender.send((pipe, chunk)).is_err() {
+                    break;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}
+
+/// The error for a gcloud command that failed: `headline`, caused by the
+/// first lines of gcloud's complaint on `stderr` (see [`complaint_lines`]),
+/// when it made one.
+pub(crate) fn quoted_failure(headline: String, stderr: &str) -> anyhow::Error {
+    let detail = complaint_lines(stderr, 3);
+    if detail.is_empty() {
+        anyhow::anyhow!(headline)
+    } else {
+        anyhow::anyhow!(detail.join("\n")).context(headline)
+    }
 }
 
 /// The context for a gcloud with `args` that could not be started.

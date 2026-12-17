@@ -298,7 +298,8 @@ The `hpds gcp` commands need the Google Cloud CLI ([install it](https://cloud.go
 It asks for the project (from a list you can filter by typing), the instance name, the zone, the machine type (from a short list of sizes, or any other type you name), the disk size, and a nickname, offering the lab's defaults: Ubuntu 24.04 LTS on an n1-standard-8 (8 vCPUs, 30 GB of memory) with a 200 GB disk in us-west1-c, saved under the instance name.
 Each question explains itself below the prompt, and pressing Enter keeps the suggested answer.
 It then shows a short summary of the new instance and asks before creating it, since the instance is billed until you stop or delete it.
-Once the instance exists, hpds saves it, waits until it accepts ssh connections, and runs the lab's setup script on it, showing the script's output as it goes:
+Once the instance exists, hpds saves it, waits until it accepts ssh connections, and runs the lab's setup script on it.
+The run is shown as four numbered phases (create instance, wait for ssh, lab setup, reboot), each with a spinner while it runs and a ✓ or ✗ when it ends, and the setup script's own steps appear under the lab setup phase as they finish:
 
 ```console
 $ hpds gcp setup
@@ -311,6 +312,7 @@ Each question has a flag: `--project`, `--instance`, `--zone`, `--machine-type`,
 Outside an interactive terminal, `--project`, `--instance`, and `--yes` (or `--plan`) are required.
 The setup script takes several minutes, and its full log is `~/hpds-setup.log` on the instance.
 When the system updates need it, the script reboots the instance at the end; connect with `hpds gcp ssh` a minute or two later.
+gcloud's own output is shown only when something fails, quoted in the error; `--quiet` hides the phases and the steps that succeeded but still shows failures and the instance's next steps.
 If the setup does not finish, the instance is still saved: look at the log, then finish the setup with `hpds gcp update`.
 
 `hpds gcp add` saves an instance that already exists.
@@ -369,8 +371,8 @@ $ hpds gcp ssh alpha --no-ports
 $ hpds gcp ssh
 ```
 
-`hpds gcp update` updates the lab software on a saved instance: it runs the lab's update script there over ssh, showing the script's output as it goes.
-The full log is `~/hpds-setup.log` on the instance, and the script's next steps say whether a reboot is pending.
+`hpds gcp update` updates the lab software on a saved instance: it runs the lab's update script there over ssh as a numbered phase, showing the script's steps as they finish.
+The full log is `~/hpds-setup.log` on the instance, and the instance's next steps say whether a reboot is pending.
 As with `ssh`, a stopped instance is offered a start first, and the nickname can be left out to pick one:
 
 ```console

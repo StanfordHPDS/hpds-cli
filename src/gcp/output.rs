@@ -23,8 +23,16 @@ const INDENT: &str = "  ";
 
 /// `[n/total] title`: the label of phase `number` (counting from 1).
 pub(crate) fn phase_label(number: usize, total: usize, title: &str) -> String {
-    let _ = (number, total, title);
-    todo!()
+    format!("[{number}/{total}] {title}")
+}
+
+/// A green `✓` when `ok`, else a red `✗`, colored only with `use_color`.
+fn mark(ok: bool, use_color: bool) -> String {
+    if ok {
+        paint(SUCCESS_STYLE, "✓", use_color)
+    } else {
+        paint(ERROR_STYLE, "✗", use_color)
+    }
 }
 
 /// The line that closes phase `number`: its label followed by a `✓` when
@@ -36,8 +44,16 @@ pub(crate) fn phase_line(
     ok: bool,
     use_color: bool,
 ) -> String {
-    let _ = (number, total, title, ok, use_color);
-    todo!()
+    format!(
+        "{} {}",
+        phase_label(number, total, title),
+        mark(ok, use_color)
+    )
+}
+
+/// `"step"` or `"steps"` for `count` steps.
+fn steps_noun(count: usize) -> &'static str {
+    if count == 1 { "step" } else { "steps" }
 }
 
 /// Splits a stream of bytes into lines as the chunks arrive, holding a
@@ -51,14 +67,32 @@ pub(crate) struct LineSplitter {
 impl LineSplitter {
     /// The lines `chunk` completes, in order.
     pub(crate) fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
-        let _ = (chunk, &self.pending);
-        todo!()
+        self.pending.extend_from_slice(chunk);
+        let mut lines = Vec::new();
+        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+            let rest = self.pending.split_off(end + 1);
+            let mut line = std::mem::replace(&mut self.pending, rest);
+            line.pop();
+            lines.push(decode(line));
+        }
+        lines
     }
 
     /// The partial line left at the end of the stream, if any.
     pub(crate) fn finish(&mut self) -> Option<String> {
-        todo!()
+        if self.pending.is_empty() {
+            return None;
+        }
+        Some(decode(std::mem::take(&mut self.pending)))
     }
+}
+
+/// One line's bytes, without a trailing `\r`, as lossy UTF-8.
+fn decode(mut line: Vec<u8>) -> String {
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    String::from_utf8_lossy(&line).into_owned()
 }
 
 /// What one line of the remote lab script's output is.
@@ -108,8 +142,92 @@ pub(crate) enum RemoteLine<'a> {
 /// What kind of line `line` (without its line ending) of the remote
 /// output is.
 pub(crate) fn classify(line: &str) -> RemoteLine<'_> {
-    let _ = line;
-    todo!()
+    if line.trim().is_empty() {
+        return RemoteLine::Blank;
+    }
+    if line.contains(REBOOT_NOTICE) {
+        return RemoteLine::Reboot;
+    }
+    if line == "Next steps:" {
+        return RemoteLine::NextSteps;
+    }
+    if let Some(item) = line.strip_prefix("  - ") {
+        return RemoteLine::Bullet(item);
+    }
+    if let Some((steps, log)) = parse_header(line) {
+        return RemoteLine::Header { steps, log };
+    }
+    if let Some((title, ok)) = parse_step(line) {
+        return RemoteLine::Step { title, ok };
+    }
+    if let Some((succeeded, total)) = parse_tally(line) {
+        return RemoteLine::Tally { succeeded, total };
+    }
+    if let Some((label, ok)) = parse_labeled(line) {
+        return RemoteLine::Labeled { label, ok };
+    }
+    RemoteLine::Other(line)
+}
+
+/// `hpds setup --profile <name>: N step(s). ...`: the step count and the
+/// path after `Full log: `, if any.
+fn parse_header(line: &str) -> Option<(usize, Option<&str>)> {
+    let rest = line.strip_prefix("hpds setup --profile ")?;
+    let (_, rest) = rest.split_once(": ")?;
+    let (count, rest) = rest.split_once(' ')?;
+    let steps = count.parse().ok()?;
+    if !rest.starts_with("step") {
+        return None;
+    }
+    let log = rest
+        .split_once("Full log: ")
+        .map(|(_, path)| path.trim())
+        .filter(|path| !path.is_empty());
+    Some((steps, log))
+}
+
+/// `[i/N] title ✓` or `[i/N] title ✗`: the title and whether it passed.
+fn parse_step(line: &str) -> Option<(&str, bool)> {
+    let rest = line.strip_prefix('[')?;
+    let (count, rest) = rest.split_once("] ")?;
+    let (done, total) = count.split_once('/')?;
+    done.parse::<usize>().ok()?;
+    total.parse::<usize>().ok()?;
+    let (title, ok) = match (rest.strip_suffix(" ✓"), rest.strip_suffix(" ✗")) {
+        (Some(title), _) => (title, true),
+        (None, Some(title)) => (title, false),
+        (None, None) => return None,
+    };
+    (!title.trim().is_empty()).then_some((title, ok))
+}
+
+/// `All N step(s) succeeded. ...` or `k of N step(s) succeeded. ...`: how
+/// many succeeded and how many ran.
+fn parse_tally(line: &str) -> Option<(usize, usize)> {
+    let (count, _) = line.split_once(" succeeded.")?;
+    let count = count
+        .strip_suffix(" steps")
+        .or_else(|| count.strip_suffix(" step"))?;
+    if let Some(total) = count.strip_prefix("All ") {
+        let total = total.parse().ok()?;
+        return Some((total, total));
+    }
+    let (succeeded, total) = count.split_once(" of ")?;
+    Some((succeeded.parse().ok()?, total.parse().ok()?))
+}
+
+/// `<label>... done` or `<label>... failed`: the label and whether it
+/// passed.
+fn parse_labeled(line: &str) -> Option<(&str, bool)> {
+    let (label, ok) = match (
+        line.strip_suffix("... done"),
+        line.strip_suffix("... failed"),
+    ) {
+        (Some(label), _) => (label, true),
+        (None, Some(label)) => (label, false),
+        (None, None) => return None,
+    };
+    (!label.trim().is_empty() && !label.starts_with(char::is_whitespace)).then_some((label, ok))
 }
 
 /// One line to show for the remote output.
@@ -124,6 +242,12 @@ pub(crate) struct Shown {
 
 /// Re-renders the remote lab script's output one line at a time, and keeps
 /// count of the steps that have ended for the progress message.
+///
+/// The lab script's own steps and `hpds setup`'s steps become `✓`/`✗`
+/// lines indented under the phase; the opening line and the closing tally
+/// are styled; `Next steps:` becomes one `on the instance:` heading over
+/// its items; blank lines and the reboot notice (which the reboot phase
+/// reports) show nothing; and everything else passes through unchanged.
 #[derive(Debug)]
 pub(crate) struct RemoteRender {
     use_color: bool,
@@ -161,30 +285,105 @@ impl RemoteRender {
 
     /// The lines to show for the next `line` of remote output.
     pub(crate) fn line(&mut self, line: &str) -> Vec<Shown> {
-        let _ = (line, INDENT, HEADER_STYLE, PASSTHROUGH_STYLE);
-        let _ = (
-            ERROR_STYLE,
-            SUCCESS_STYLE,
-            WARN_STYLE,
-            paint(HEADER_STYLE, "", false),
-        );
-        todo!()
+        let kind = classify(line);
+        if self.in_next_steps {
+            if let RemoteLine::Bullet(item) = kind {
+                return vec![essential(format!("{INDENT}  - {item}"))];
+            }
+            self.in_next_steps = false;
+        }
+        match kind {
+            RemoteLine::Blank | RemoteLine::Reboot => Vec::new(),
+            RemoteLine::NextSteps => {
+                self.in_next_steps = true;
+                if self.heading_shown {
+                    Vec::new()
+                } else {
+                    self.heading_shown = true;
+                    vec![essential(format!("{INDENT}on the instance:"))]
+                }
+            }
+            RemoteLine::Header { steps, log } => {
+                self.total = Some(steps);
+                self.done = 0;
+                let name = paint(HEADER_STYLE, "hpds setup", self.use_color);
+                let count = format!("{steps} {}", steps_noun(steps));
+                let text = match log {
+                    Some(path) => format!("{INDENT}{name}: {count}; full log: {path}"),
+                    None => format!("{INDENT}{name}: {count}"),
+                };
+                vec![Shown {
+                    text,
+                    essential: false,
+                }]
+            }
+            RemoteLine::Step { title, ok } => {
+                self.done += 1;
+                vec![self.result(title, ok)]
+            }
+            RemoteLine::Labeled { label, ok } => vec![self.result(label, ok)],
+            RemoteLine::Tally { succeeded, total } => {
+                self.tallied = true;
+                let all = succeeded >= total;
+                self.failed |= !all;
+                let style = if all {
+                    SUCCESS_STYLE
+                } else if succeeded == 0 {
+                    ERROR_STYLE
+                } else {
+                    WARN_STYLE
+                };
+                let text = line.trim();
+                let (count, rest) = match text.split_once(" succeeded.") {
+                    Some((count, rest)) => (format!("{count} succeeded."), rest),
+                    None => (text.to_string(), ""),
+                };
+                vec![Shown {
+                    text: format!("{INDENT}{}{rest}", paint(style, &count, self.use_color)),
+                    essential: !all,
+                }]
+            }
+            RemoteLine::Bullet(_) | RemoteLine::Other(_) => {
+                vec![essential(paint(PASSTHROUGH_STYLE, line, self.use_color))]
+            }
+        }
+    }
+
+    /// The `✓`/`✗` line for a step called `title` that ended.
+    fn result(&mut self, title: &str, ok: bool) -> Shown {
+        self.failed |= !ok;
+        Shown {
+            text: format!("{INDENT}{} {title}", mark(ok, self.use_color)),
+            essential: !ok,
+        }
     }
 
     /// How far the run has got, for the spinner beside the phase.
     pub(crate) fn progress(&self) -> String {
-        todo!()
+        match self.total {
+            _ if self.tallied => "finishing up".to_string(),
+            Some(total) => format!("{} of {total} {} done", self.done, steps_noun(total)),
+            None => self.waiting.clone(),
+        }
     }
 
     /// Whether a step failed, or the tally counted a failure.
     pub(crate) fn failed(&self) -> bool {
-        todo!()
+        self.failed
+    }
+}
+
+/// A line that still shows under `--quiet`.
+fn essential(text: String) -> Shown {
+    Shown {
+        text,
+        essential: true,
     }
 }
 
 /// Filters gcloud's stderr line by line, dropping gcloud's own progress
-/// and warnings and its closing report that ssh exited with an error, so
-/// the lines left are real complaints.
+/// and warnings, its closing report that ssh exited with an error, and
+/// blank lines, so the lines left are real complaints.
 #[derive(Debug, Default)]
 pub(crate) struct StderrFilter {
     lines: LineSplitter,
@@ -193,16 +392,25 @@ pub(crate) struct StderrFilter {
 impl StderrFilter {
     /// The lines `chunk` completes that are worth showing.
     pub(crate) fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
-        let _ = (chunk, &self.lines, REBOOT_NOTICE);
-        let _ = (is_gcloud_chatter, is_ssh_exit_report);
-        todo!()
+        self.lines
+            .feed(chunk)
+            .into_iter()
+            .filter(|line| worth_showing(line))
+            .collect()
     }
 
     /// The partial line left at the end of the stream, if it is worth
     /// showing.
     pub(crate) fn finish(&mut self) -> Option<String> {
-        todo!()
+        self.lines.finish().filter(|line| worth_showing(line))
     }
+}
+
+/// Whether a line of gcloud's stderr says something beyond gcloud's own
+/// progress.
+fn worth_showing(line: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.is_empty() && !is_gcloud_chatter(trimmed) && !is_ssh_exit_report(trimmed)
 }
 
 #[cfg(test)]

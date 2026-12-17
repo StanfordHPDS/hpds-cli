@@ -9,8 +9,9 @@ use anyhow::Context;
 use rayon::prelude::*;
 
 use crate::gcp::create::{self, MachineChoice, NewInstance, RebootWatch, SetupEnd};
-use crate::gcp::gcloud::{self, Gcloud, GcloudState};
+use crate::gcp::gcloud::{self, Gcloud, GcloudState, Pipe};
 use crate::gcp::listing::{self, InstanceChoice};
+use crate::gcp::output::{self, LineSplitter, RemoteRender, Shown, StderrFilter};
 use crate::gcp::registry::{self, Registry, ReplaceStep, SavedInstance};
 use crate::gcp::remote::{self, Action, LabScript, Power, ReadyStep};
 use crate::gcp::table::{self, StatusRow};
@@ -34,16 +35,16 @@ pub enum GcpCommand {
     /// of memory, and a 200 GB disk in us-west1-c unless flags say
     /// otherwise), saves it under a nickname, waits until it accepts ssh
     /// connections, and runs the lab's setup script (`setup.sh` from the
-    /// StanfordHPDS/gcp_setup_script releases) on it, showing the script's
-    /// output as it goes. It shows a short summary of the new instance and
-    /// asks before creating anything, since the instance is billed until it
-    /// is stopped or deleted. Flags answer the matching questions; --yes
-    /// uses the defaults for the rest and skips the confirmation, --plan
-    /// prints the summary and the full `gcloud` create command and exits
-    /// without creating anything, and --verbose also shows the create
-    /// command before running it. Outside an
-    /// interactive terminal, --project, --instance, and --yes (or --plan)
-    /// are required. The instance is saved as soon as it exists, so a setup
+    /// StanfordHPDS/gcp_setup_script releases) on it, showing each of these
+    /// as a numbered phase and the script's steps as they finish. It shows
+    /// a short summary of the new instance and asks before creating
+    /// anything, since the instance is billed until it is stopped or
+    /// deleted. Flags answer the matching questions; --yes uses the
+    /// defaults for the rest and skips the confirmation, --plan prints the
+    /// summary and the full `gcloud` create command and exits without
+    /// creating anything, and --verbose also shows the create command
+    /// before running it. Outside an interactive terminal, --project,
+    /// --instance, and --yes (or --plan) are required. The instance is saved as soon as it exists, so a setup
     /// that does not finish can be finished with `hpds gcp update`. The
     /// script may reboot the instance at the end to finish the system
     /// updates; connect again with `hpds gcp ssh` a minute or two later.
@@ -103,9 +104,9 @@ pub enum GcpCommand {
     ///
     /// Runs the lab's update script (`update.sh` from the
     /// StanfordHPDS/gcp_setup_script releases) on the instance through
-    /// `gcloud compute ssh`, showing its output as it goes. The script's
-    /// full log is ~/hpds-setup.log on the instance, and its next steps say
-    /// whether a reboot is pending. A stopped instance is offered a start
+    /// `gcloud compute ssh`, showing the script's steps as they finish. The
+    /// script's full log is ~/hpds-setup.log on the instance, and the
+    /// instance's next steps say whether a reboot is pending. A stopped instance is offered a start
     /// first, and a suspended one a resume. Without a nickname, pick one of
     /// the saved instances.
     Update(UpdateArgs),
@@ -432,16 +433,29 @@ enum Readiness {
     Declined,
 }
 
+/// What a command that needs the instance running does after checking
+/// its status.
+#[derive(Debug, PartialEq, Eq)]
+enum Prepared {
+    /// The instance is up or on its way up: go ahead.
+    Ready,
+    /// Bring the instance up with this power change first.
+    PowerOn(Power),
+    /// The user declined to bring the instance up; stop without an error.
+    Declined,
+}
+
 /// Check that `entry` is running before `action` works on it, offering a
-/// start for a stopped instance and a resume for a suspended one; for
-/// `hpds gcp start`, start or resume it without asking (see
-/// [`remote::ready_step`]).
-fn bring_up(
+/// start for a stopped instance and a resume for a suspended one (see
+/// [`remote::ready_step`]). Nothing is changed yet: a start or resume the
+/// user agreed to, or one `hpds gcp start` makes without asking, comes back
+/// as [`Prepared::PowerOn`].
+fn prepare(
     gcloud: &Gcloud<'_>,
     action: Action,
     nickname: &str,
     entry: &SavedInstance,
-) -> anyhow::Result<Readiness> {
+) -> anyhow::Result<Prepared> {
     let step = remote::ready_step(
         action,
         nickname,
@@ -450,35 +464,80 @@ fn bring_up(
         ui::can_prompt(),
     )?;
     match step {
-        ReadyStep::Proceed => Ok(Readiness::Ready { brought_up: false }),
+        ReadyStep::Proceed => Ok(Prepared::Ready),
         ReadyStep::ProceedWithNote(note) => {
             ui::warn(&note);
-            Ok(Readiness::Ready { brought_up: false })
+            Ok(Prepared::Ready)
         }
         ReadyStep::OfferStart { status, power } => {
             let question = format!(
                 "`{nickname}` is {status}. {} it now?",
                 capitalized(power.verb())
             );
-            if !ui::confirm(&question, true)? {
+            if ui::confirm(&question, true)? {
+                Ok(Prepared::PowerOn(power))
+            } else {
                 ui::println(&format!(
                     "left `{nickname}` {status}; not {}",
                     action.gerund()
                 ));
-                return Ok(Readiness::Declined);
+                Ok(Prepared::Declined)
             }
-            change_power(gcloud, power, nickname, entry, Some(action))?;
-            Ok(Readiness::Ready { brought_up: true })
         }
-        ReadyStep::PowerOn(power) => {
-            change_power(gcloud, power, nickname, entry, Some(action))?;
-            Ok(Readiness::Ready { brought_up: true })
-        }
+        ReadyStep::PowerOn(power) => Ok(Prepared::PowerOn(power)),
         ReadyStep::AlreadyUp(line) => {
             ui::println(&line);
-            Ok(Readiness::Ready { brought_up: false })
+            Ok(Prepared::Ready)
         }
     }
+}
+
+/// Check that `entry` is running before `action` works on it, and bring it
+/// up with gcloud's own progress on the terminal when it needs to be (see
+/// [`prepare`]).
+fn bring_up(
+    gcloud: &Gcloud<'_>,
+    action: Action,
+    nickname: &str,
+    entry: &SavedInstance,
+) -> anyhow::Result<Readiness> {
+    match prepare(gcloud, action, nickname, entry)? {
+        Prepared::Ready => Ok(Readiness::Ready { brought_up: false }),
+        Prepared::PowerOn(power) => {
+            change_power(gcloud, power, nickname, entry, Some(action))?;
+            Ok(Readiness::Ready { brought_up: true })
+        }
+        Prepared::Declined => Ok(Readiness::Declined),
+    }
+}
+
+/// Run `gcloud compute instances start|resume` for `entry` with its output
+/// captured, for a phase whose spinner would otherwise fight gcloud's
+/// progress; a failure quotes gcloud's complaint. `offered_by` is the
+/// command that offered the change.
+fn change_power_captured(
+    gcloud: &Gcloud<'_>,
+    power: Power,
+    nickname: &str,
+    entry: &SavedInstance,
+    offered_by: Action,
+) -> anyhow::Result<()> {
+    let args = remote::power_args(power, entry);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (status, output) = gcloud.run_captured(&args)?;
+    if status.success() {
+        return Ok(());
+    }
+    let verb = power.verb();
+    let headline = format!(
+        "could not {verb} `{nickname}`: `gcloud compute instances {verb}` {}",
+        exit_how(&status)
+    );
+    Err(gcloud::quoted_failure(headline, &output.stderr)).hint(remote::power_failure_hint(
+        power,
+        nickname,
+        Some(offered_by),
+    ))
 }
 
 /// `hpds gcp ssh`: connect to a saved instance, starting it first when it
@@ -528,6 +587,8 @@ fn ssh(args: SshArgs) -> anyhow::Result<()> {
 
 /// `hpds gcp update`: run the lab update script on a saved instance over
 /// ssh, starting the instance first when it is stopped and the user agrees.
+/// Bringing the instance up, when it is needed, and the update are its
+/// numbered phases.
 fn update(args: UpdateArgs) -> anyhow::Result<()> {
     let (nickname, entry) = saved_entry(
         args.nickname.as_deref(),
@@ -537,31 +598,176 @@ fn update(args: UpdateArgs) -> anyhow::Result<()> {
     let runner = SystemRunner;
     let gcloud = Gcloud::from_env(&runner);
     preflight(&gcloud)?;
-    let brought_up = match bring_up(&gcloud, Action::Update, &nickname, &entry)? {
-        Readiness::Ready { brought_up } => brought_up,
-        Readiness::Declined => return Ok(()),
+    let power = match prepare(&gcloud, Action::Update, &nickname, &entry)? {
+        Prepared::Ready => None,
+        Prepared::PowerOn(power) => Some(power),
+        Prepared::Declined => return Ok(()),
     };
 
-    ui::println(&format!(
-        "running the lab update script on `{nickname}` ({entry})"
-    ));
-    let update_args = remote::script_args(LabScript::Update, &entry);
-    let update_args: Vec<&str> = update_args.iter().map(String::as_str).collect();
-    let status = gcloud.run_interactive(&update_args)?;
-    if !status.success() {
+    let phases = Phases::new(if power.is_some() { 2 } else { 1 });
+    let mut number = 1;
+    if let Some(power) = power {
+        let title = format!("{} instance", power.verb());
+        let spinner = phases.spinner(number, &title);
+        let started = change_power_captured(&gcloud, power, &nickname, &entry, Action::Update);
+        drop(spinner);
+        phases.done(number, &title, started.is_ok());
+        started?;
+        number += 1;
+    }
+
+    let run = run_lab_script(
+        &gcloud,
+        &phases,
+        number,
+        LabScript::Update,
+        &nickname,
+        &entry,
+    )?;
+    if !run.status.success() {
+        phases.done(number, LAB_UPDATE, false);
         return Err(remote::script_failure(
             LabScript::Update,
-            status.code(),
-            brought_up,
+            run.status.code(),
+            power.is_some(),
             &nickname,
         ));
     }
+    phases.done(number, LAB_UPDATE, !run.failed);
     ui::success(&format!("updated `{nickname}` ({entry})"));
     ui::println(&format!(
-        "the full log is in {} on the instance; if a reboot is pending, the script's next steps above say so",
+        "the full log is in {} on the instance; if a reboot is pending, the instance's next steps above say so",
         remote::SETUP_LOG
     ));
     Ok(())
+}
+
+/// The title of the phase that runs the lab setup script.
+const LAB_SETUP: &str = "lab setup";
+
+/// The title of the phase that runs the lab update script.
+const LAB_UPDATE: &str = "lab update";
+
+/// The numbered phases of `hpds gcp setup` or `hpds gcp update`, in the
+/// style of `hpds setup`: a spinner while a phase runs, then one `[n/N]
+/// title ✓`/`✗` line. A finished phase's line is human output, hidden by
+/// `--quiet` like the spinner; a failed phase's line always shows.
+struct Phases {
+    total: usize,
+    quiet: bool,
+    use_color: bool,
+}
+
+impl Phases {
+    /// `total` phases, styled for stdout.
+    fn new(total: usize) -> Self {
+        Phases {
+            total,
+            quiet: ui::is_quiet(),
+            use_color: ui::stdout_colors(),
+        }
+    }
+
+    /// `[number/total] title`.
+    fn label(&self, number: usize, title: &str) -> String {
+        output::phase_label(number, self.total, title)
+    }
+
+    /// A spinner marking phase `number` while it runs, unless `--quiet`.
+    fn spinner(&self, number: usize, title: &str) -> Option<ui::Spinner> {
+        (!self.quiet).then(|| ui::spinner(self.label(number, title)))
+    }
+
+    /// Close phase `number` with its `✓` (when `ok`) or `✗` line.
+    fn done(&self, number: usize, title: &str, ok: bool) {
+        let line = output::phase_line(number, self.total, title, ok, self.use_color);
+        if ok {
+            ui::println(&line);
+        } else {
+            ui::report(&line);
+        }
+    }
+}
+
+/// Show one re-rendered line of the remote output: an essential line
+/// always, any other line unless `--quiet`.
+fn show_remote(shown: Shown) {
+    if shown.essential {
+        ui::report(&shown.text);
+    } else {
+        ui::println(&shown.text);
+    }
+}
+
+/// How a run of a lab script went.
+struct ScriptRun {
+    /// The exit status of its `gcloud compute ssh`.
+    status: std::process::ExitStatus,
+    /// Whether the remote output reported a failed step.
+    failed: bool,
+    /// Whether the remote output announced a reboot.
+    reboot: bool,
+}
+
+/// Run `script` on `entry` over ssh as phase `number`, re-rendering its
+/// output line by line under the phase (see [`RemoteRender`]) while a
+/// spinner shows how many steps have ended, and passing on gcloud's stderr
+/// without its own chatter (see [`StderrFilter`]). The phase's closing line
+/// is left to the caller, which knows how the run ended. No terminal is
+/// allocated on the instance, so a dropped connection does not stop the
+/// script there.
+fn run_lab_script(
+    gcloud: &Gcloud<'_>,
+    phases: &Phases,
+    number: usize,
+    script: LabScript,
+    nickname: &str,
+    entry: &SavedInstance,
+) -> anyhow::Result<ScriptRun> {
+    let (title, waiting) = match script {
+        LabScript::Setup => (LAB_SETUP, "installing hpds"),
+        LabScript::Update => (LAB_UPDATE, "updating hpds"),
+    };
+    let label = phases.label(number, title);
+    ui::println(&format!(
+        "{label} on `{nickname}`; this takes several minutes, and the full log is {} on the instance",
+        remote::SETUP_LOG
+    ));
+    let mut render = RemoteRender::new(waiting, phases.use_color);
+    let spinner = (!phases.quiet).then(|| ui::spinner(format!("{label}: {}", render.progress())));
+    let mut lines = LineSplitter::default();
+    let mut complaints = StderrFilter::default();
+    let mut watch = RebootWatch::default();
+    let args = remote::script_args(script, entry);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let status = gcloud.run_watching(&args, |pipe, chunk| match pipe {
+        Pipe::Stdout => {
+            watch.feed(chunk);
+            for line in lines.feed(chunk) {
+                render.line(&line).into_iter().for_each(show_remote);
+            }
+            if let Some(spinner) = &spinner {
+                spinner.set_message(format!("{label}: {}", render.progress()));
+            }
+        }
+        Pipe::Stderr => {
+            for line in complaints.feed(chunk) {
+                ui::child_stderr(&line);
+            }
+        }
+    })?;
+    if let Some(line) = lines.finish() {
+        render.line(&line).into_iter().for_each(show_remote);
+    }
+    if let Some(line) = complaints.finish() {
+        ui::child_stderr(&line);
+    }
+    drop(spinner);
+    Ok(ScriptRun {
+        status,
+        failed: render.failed(),
+        reboot: watch.seen(),
+    })
 }
 
 /// `hpds gcp setup`: resolve the new instance's settings from flags and
@@ -624,13 +830,16 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
             || machine_type_flag.is_none()
             || args.disk_size.is_none()
             || name_flag.is_none());
-    if let Some(intro) = setup_intro(project_flag.is_none(), instance_flag.is_none(), suggested) {
-        ui::println(intro);
-    }
     let project = match project_flag {
         Some(project) => project,
         None => pick_project(&gcloud, Some(create::PROJECT_HELP))?,
     };
+    // Only once the project is known, so a failed or empty project listing
+    // is not announced as the start of the questions; the project picker
+    // explains itself.
+    if let Some(intro) = setup_intro(instance_flag.is_none(), suggested) {
+        ui::println(intro);
+    }
     let instance = match instance_flag {
         Some(instance) => instance,
         None => ask_until_valid("Instance name", None, create::INSTANCE_NAME_HELP, |raw| {
@@ -716,47 +925,50 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
 
     // Recovery guidance for a Ctrl-C mid-create, so --quiet does not hide it.
     ui::data(&create::interrupt_note(&new, &nickname));
+    let phases = Phases::new(4);
+    let spinner = phases.spinner(1, CREATE_INSTANCE);
     let create_refs: Vec<&str> = create_args.iter().map(String::as_str).collect();
-    let status = gcloud.run_interactive(&create_refs)?;
+    let created = gcloud.run_captured(&create_refs);
+    drop(spinner);
+    let (status, create_output) = match created {
+        Ok(created) => created,
+        Err(err) => {
+            phases.done(1, CREATE_INSTANCE, false);
+            return Err(err);
+        }
+    };
     if !status.success() {
-        return Err(create::create_failure(&new, status.code(), ""));
+        phases.done(1, CREATE_INSTANCE, false);
+        return Err(create::create_failure(
+            &new,
+            status.code(),
+            &create_output.stderr,
+        ));
     }
-    save_new_instance(&path, &nickname, &entry, replace_approved)?;
-    ui::success(&format!(
-        "created `{}` and saved it as `{nickname}` ({entry})",
+    let saved = save_new_instance(&path, &nickname, &entry, replace_approved);
+    phases.done(1, CREATE_INSTANCE, saved.is_ok());
+    saved?;
+    ui::println(&format!(
+        "  created `{}` and saved it as `{nickname}` ({entry})",
         new.instance
     ));
 
-    wait_for_ssh(&gcloud, &nickname, &entry)?;
-    ui::println(&format!(
-        "running the lab setup script on `{nickname}`; it takes several minutes, and its full log is {} on the instance",
-        remote::SETUP_LOG
-    ));
-    let setup_args = remote::script_args(LabScript::Setup, &entry);
-    let setup_refs: Vec<&str> = setup_args.iter().map(String::as_str).collect();
-    let mut watch = RebootWatch::default();
-    let status = gcloud.run_watching(&setup_refs, |pipe, chunk| {
-        if pipe == gcloud::Pipe::Stdout {
-            ui::passthrough(chunk);
-            watch.feed(chunk);
+    wait_for_ssh(&gcloud, &phases, &nickname, &entry)?;
+    let run = run_lab_script(&gcloud, &phases, 3, LabScript::Setup, &nickname, &entry)?;
+    let end = match create::setup_outcome(run.status.code(), run.reboot, &nickname) {
+        Ok(end) => {
+            phases.done(3, LAB_SETUP, !run.failed);
+            end
         }
-    })?;
+        Err(err) => {
+            phases.done(3, LAB_SETUP, false);
+            return Err(err);
+        }
+    };
+    reboot_phase(&phases, 4, end, &nickname);
+
     let nick = shell_word(&nickname);
-    match create::setup_outcome(status.code(), watch.seen(), &nickname)? {
-        SetupEnd::Finished => ui::success(&format!("set up `{nickname}` ({entry})")),
-        SetupEnd::FinishedRebooting => {
-            ui::success(&format!("set up `{nickname}` ({entry})"));
-            ui::println(&format!(
-                "`{nickname}` is rebooting to finish the system updates; give it a minute or two before connecting"
-            ));
-        }
-        SetupEnd::Rebooting => ui::println(&format!(
-            "`{nickname}` is rebooting to finish the system updates, which closed the connection; \
-             the setup script's steps above show whether each one finished, and its full log is {} on the instance. \
-             Give it a minute or two before connecting",
-            remote::SETUP_LOG
-        )),
-    }
+    ui::success(&format!("set up `{nickname}` ({entry})"));
     ui::println("next steps:");
     ui::println(&format!(
         "  connect with `hpds gcp ssh {nick}`, which opens RStudio Server at http://localhost:8787 and code-server at http://localhost:8080"
@@ -767,13 +979,41 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The line that opens `hpds gcp setup`'s questions, if any will be asked:
-/// `project` and `instance` say whether those two will be asked, and
-/// `suggested` whether any question offering a suggestion will be.
-fn setup_intro(project: bool, instance: bool, suggested: bool) -> Option<&'static str> {
+/// The title of the phase that creates the instance.
+const CREATE_INSTANCE: &str = "create instance";
+
+/// Report phase `number` of `hpds gcp setup`, the reboot the setup script
+/// makes when the system updates need one, from how the script's run
+/// `end`ed.
+fn reboot_phase(phases: &Phases, number: usize, end: SetupEnd, nickname: &str) {
+    match end {
+        SetupEnd::Finished => phases.done(number, "reboot not needed", true),
+        SetupEnd::FinishedRebooting => {
+            phases.done(number, "reboot", true);
+            ui::println(&format!(
+                "  `{nickname}` is rebooting to finish the system updates; give it a minute or two before connecting"
+            ));
+        }
+        SetupEnd::Rebooting => {
+            phases.done(number, "reboot", true);
+            ui::println(&format!(
+                "  `{nickname}` is rebooting to finish the system updates, which closed the connection; \
+                 the steps above show whether each one finished, and the full log is {} on the instance. \
+                 Give it a minute or two before connecting",
+                remote::SETUP_LOG
+            ));
+        }
+    }
+}
+
+/// The line that opens `hpds gcp setup`'s questions after the project is
+/// known, if any will be asked: `instance` says whether the instance name
+/// will be asked, and `suggested` whether any question offering a
+/// suggestion will be.
+fn setup_intro(instance: bool, suggested: bool) -> Option<&'static str> {
     if suggested {
         Some("A few questions about the new instance. Press Enter to keep the suggestion.")
-    } else if project || instance {
+    } else if instance {
         Some("A few questions about the new instance.")
     } else {
         None
@@ -913,17 +1153,27 @@ fn save_by_hand_hint(advice: Option<&str>, entry: &SavedInstance) -> String {
     }
 }
 
-/// Probe the new instance over ssh until it answers, showing progress, or
-/// fail with what the last probe said once the wait runs out (see
-/// [`create::ssh_wait`]).
-fn wait_for_ssh(gcloud: &Gcloud<'_>, nickname: &str, entry: &SavedInstance) -> anyhow::Result<()> {
+/// The title of the phase that waits for ssh on the new instance.
+const WAIT_FOR_SSH: &str = "wait for ssh";
+
+/// Probe the new instance over ssh until it answers, as phase 2 of
+/// `phases`, or fail with what the last probe said once the wait runs out
+/// (see [`create::ssh_wait`]).
+fn wait_for_ssh(
+    gcloud: &Gcloud<'_>,
+    phases: &Phases,
+    nickname: &str,
+    entry: &SavedInstance,
+) -> anyhow::Result<()> {
     let wait = create::ssh_wait();
-    ui::println(&format!(
-        "waiting for `{nickname}` to accept ssh connections; this can take a few minutes"
-    ));
+    let label = phases.label(2, WAIT_FOR_SSH);
     let probe = remote::probe_args(entry, !cfg!(windows));
     let probe: Vec<&str> = probe.iter().map(String::as_str).collect();
-    let spinner = ui::spinner(format!("waiting for ssh on `{nickname}`"));
+    let spinner = (!phases.quiet).then(|| {
+        ui::spinner(format!(
+            "{label} on `{nickname}`; this can take a few minutes"
+        ))
+    });
     let started = std::time::Instant::now();
     let mut attempts = 0;
     let last = loop {
@@ -931,23 +1181,34 @@ fn wait_for_ssh(gcloud: &Gcloud<'_>, nickname: &str, entry: &SavedInstance) -> a
         let output = gcloud.run(&probe).hint(format!(
             "check that the Google Cloud CLI works with `gcloud --version`, then run the lab setup with `hpds gcp update {}`",
             shell_word(nickname)
-        ))?;
+        ));
+        let output = match output {
+            Ok(output) => output,
+            Err(err) => {
+                drop(spinner);
+                phases.done(2, WAIT_FOR_SSH, false);
+                return Err(err);
+            }
+        };
         if output.success {
-            spinner.finish_and_clear();
-            ui::success(&format!("`{nickname}` accepts ssh connections"));
+            drop(spinner);
+            phases.done(2, WAIT_FOR_SSH, true);
             return Ok(());
         }
         if !wait.keep_trying(attempts, started.elapsed()) {
             break output;
         }
-        spinner.set_message(format!(
-            "waiting for ssh on `{nickname}` (try {} of {})",
-            attempts + 1,
-            wait.attempts
-        ));
+        if let Some(spinner) = &spinner {
+            spinner.set_message(format!(
+                "{label} on `{nickname}` (try {} of {})",
+                attempts + 1,
+                wait.attempts
+            ));
+        }
         std::thread::sleep(wait.delay);
     };
-    spinner.finish_and_clear();
+    drop(spinner);
+    phases.done(2, WAIT_FOR_SSH, false);
     Err(create::ssh_timeout_error(nickname, attempts, Some(&last)))
 }
 
@@ -1193,24 +1454,21 @@ mod tests {
 
     #[test]
     fn setup_asks_nothing_and_says_nothing_when_flags_answer_everything() {
-        assert_eq!(setup_intro(false, false, false), None);
+        assert_eq!(setup_intro(false, false), None);
     }
 
     #[test]
     fn setup_opens_its_questions_with_one_line() {
         let full =
             Some("A few questions about the new instance. Press Enter to keep the suggestion.");
-        assert_eq!(setup_intro(true, true, true), full);
-        assert_eq!(setup_intro(false, false, true), full);
-        assert_eq!(setup_intro(false, true, true), full);
+        assert_eq!(setup_intro(true, true), full);
+        assert_eq!(setup_intro(false, true), full);
     }
 
     #[test]
     fn setup_mentions_suggestions_only_when_a_question_offers_one() {
         let short = Some("A few questions about the new instance.");
-        assert_eq!(setup_intro(true, false, false), short);
-        assert_eq!(setup_intro(false, true, false), short);
-        assert_eq!(setup_intro(true, true, false), short);
+        assert_eq!(setup_intro(true, false), short);
     }
 
     #[test]
