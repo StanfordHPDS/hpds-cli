@@ -109,25 +109,26 @@ pub(crate) fn machine_type_choices() -> Vec<MachineChoice> {
 }
 
 /// The help line of the project question.
-pub(crate) const PROJECT_HELP: &str = "the Google Cloud project that owns and pays for the instance; type to filter, ↑↓ to move, Enter to choose";
+pub(crate) const PROJECT_EXPLANATION: &str = "the Google Cloud project that owns and pays for the instance; type to filter, ↑↓ to move, Enter to choose";
 
 /// The help line of the instance name question.
-pub(crate) const INSTANCE_NAME_HELP: &str = "lowercase letters, digits, and hyphens; starts with a letter; does not end with a hyphen; at most 63 characters; for example <your-name>-<project>";
+pub(crate) const INSTANCE_NAME_EXPLANATION: &str = "lowercase letters, digits, and hyphens; starts with a letter; does not end with a hyphen; at most 63 characters; for example <your-name>-<project>";
 
 /// The help line of the zone question.
-pub(crate) const ZONE_HELP: &str = "where the VM runs; us-west1-c (Oregon) is closest to Stanford";
+pub(crate) const ZONE_EXPLANATION: &str =
+    "where the VM runs; us-west1-c (Oregon) is closest to Stanford";
 
 /// The help line of the machine type list.
-pub(crate) const MACHINE_TYPE_HELP: &str = "how many CPUs and how much memory the VM has; larger types cost more per hour, and n2d types are not offered in every zone; type to filter, ↑↓ to move, Enter to choose";
+pub(crate) const MACHINE_TYPE_EXPLANATION: &str = "how many CPUs and how much memory the VM has; larger types cost more per hour, and n2d types are not offered in every zone; type to filter, ↑↓ to move, Enter to choose";
 
 /// The help line of the typed machine type question.
-pub(crate) const OTHER_MACHINE_TYPE_HELP: &str = "a GCE machine type such as e2-standard-4; list a zone's types with `gcloud compute machine-types list --zones <ZONE>`";
+pub(crate) const OTHER_MACHINE_TYPE_EXPLANATION: &str = "a GCE machine type such as e2-standard-4; list a zone's types with `gcloud compute machine-types list --zones <ZONE>`";
 
 /// The help line of the disk size question.
-pub(crate) const DISK_SIZE_HELP: &str = "storage for the boot disk, from 10 to 65536";
+pub(crate) const DISK_SIZE_EXPLANATION: &str = "storage for the boot disk, from 10 to 65536";
 
 /// The help line of the nickname question.
-pub(crate) const NICKNAME_HELP: &str =
+pub(crate) const NICKNAME_EXPLANATION: &str =
     "the short name you will use with `hpds gcp ssh <NICK>` and the other `hpds gcp` commands";
 
 /// The style of the label column of [`plan_summary`].
@@ -683,7 +684,8 @@ pub(crate) fn ssh_complaint(stderr: &str) -> Vec<String> {
 /// along with gcloud, so hpds cannot say it afterwards, and GCP may finish
 /// the create anyway. `hpds gcp add` without `--zone` looks the instance up,
 /// so it also says whether the instance exists.
-pub(crate) fn interrupt_note(new: &NewInstance, nickname: &str) -> String {
+pub(crate) fn interrupt_note(new: &NewInstance, nickname: &str, use_color: bool) -> String {
+    let _ = use_color;
     format!(
         "if this is interrupted, `hpds gcp add --project {} --instance {} --name {}` saves the \
          instance once it exists",
@@ -1173,18 +1175,28 @@ mod tests {
     }
 
     #[test]
-    fn the_create_announces_how_to_recover_from_an_interruption_in_one_line() {
-        let note = interrupt_note(&gamma(), "gamma");
+    fn the_create_announces_how_to_recover_from_an_interruption_in_one_dim_line() {
+        let note = interrupt_note(&gamma(), "gamma", false);
         assert_eq!(
             note,
-            "if this is interrupted, `hpds gcp add --project example-lab-analysis \
-             --instance gamma-box --name gamma` saves the instance once it exists"
+            "  if interrupted, save it with: hpds gcp add --project example-lab-analysis \
+             --instance gamma-box --name gamma"
         );
+        assert!(!note.contains('\n'));
+        let colored = interrupt_note(&gamma(), "gamma", true);
+        assert!(colored.contains("\x1b[2m"), "note was: {colored:?}");
+        assert_eq!(strip_ansi(&colored), note);
+    }
+
+    #[test]
+    fn the_interrupt_note_leaves_out_a_nickname_that_is_the_instance_name() {
+        let note = interrupt_note(&gamma(), "gamma-box", false);
+        assert!(note.ends_with("--instance gamma-box"), "note was: {note}");
     }
 
     #[test]
     fn the_interrupt_note_quotes_what_a_shell_would_split() {
-        let note = interrupt_note(&gamma(), "my box");
+        let note = interrupt_note(&gamma(), "my box", false);
         assert!(note.contains("--name 'my box'"), "note was: {note}");
     }
 
@@ -1203,11 +1215,11 @@ mod tests {
         assert_eq!(
             plan_summary(&demo("n2d-standard-32"), "demo", false),
             "new instance alice-demo\n\
-             \x20 project   demo-project\n\
-             \x20 zone      us-west1-c\n\
-             \x20 machine   n2d-standard-32 (32 vCPUs, 128 GB memory)\n\
-             \x20 disk      500 GB, Ubuntu 24.04 LTS\n\
-             \x20 nickname  demo\n\
+             \x20   project   demo-project\n\
+             \x20   zone      us-west1-c\n\
+             \x20   machine   n2d-standard-32 (32 vCPUs, 128 GB memory)\n\
+             \x20   disk      500 GB, Ubuntu 24.04 LTS\n\
+             \x20   nickname  demo\n\
              it is billed while it runs; stop it with `hpds gcp stop demo`"
         );
     }
@@ -1216,7 +1228,7 @@ mod tests {
     fn the_plan_summary_names_an_unknown_machine_type_alone() {
         let summary = plan_summary(&demo("e2-standard-4"), "demo", false);
         assert!(
-            summary.contains("\n  machine   e2-standard-4\n"),
+            summary.contains("\n    machine   e2-standard-4\n"),
             "summary was:\n{summary}"
         );
     }
@@ -1240,12 +1252,16 @@ mod tests {
     }
 
     #[test]
-    fn the_plan_summary_styles_its_labels_only_with_color() {
+    fn the_plan_summary_dims_its_keys_only_with_color() {
         let plain = plan_summary(&demo("n1-standard-8"), "demo", false);
         assert!(!plain.contains('\x1b'), "summary was: {plain:?}");
         let colored = plan_summary(&demo("n1-standard-8"), "demo", true);
         assert!(
-            colored.contains(&crate::ui::paint(PLAN_LABEL_STYLE, "project", true)),
+            colored.contains(&crate::ui::paint(
+                super::super::layout::DIM_STYLE,
+                "project",
+                true
+            )),
             "summary was: {colored:?}"
         );
         assert_eq!(strip_ansi(&colored), plain);
@@ -1296,18 +1312,28 @@ mod tests {
     }
 
     #[test]
-    fn every_setup_question_explains_itself() {
-        for help in [
-            PROJECT_HELP,
-            INSTANCE_NAME_HELP,
-            ZONE_HELP,
-            MACHINE_TYPE_HELP,
-            OTHER_MACHINE_TYPE_HELP,
-            DISK_SIZE_HELP,
-            NICKNAME_HELP,
+    fn every_setup_question_explains_itself_in_a_full_sentence() {
+        for explanation in [
+            PROJECT_EXPLANATION,
+            INSTANCE_NAME_EXPLANATION,
+            ZONE_EXPLANATION,
+            MACHINE_TYPE_EXPLANATION,
+            OTHER_MACHINE_TYPE_EXPLANATION,
+            DISK_SIZE_EXPLANATION,
+            NICKNAME_EXPLANATION,
         ] {
-            assert!(!help.is_empty());
-            assert!(!help.contains('\n'), "help was: {help}");
+            assert!(!explanation.contains('\n'), "{explanation}");
+            assert!(
+                explanation.starts_with(|c: char| c.is_ascii_uppercase()),
+                "must start with a capital letter: {explanation}"
+            );
+            assert!(
+                explanation.ends_with('.'),
+                "must end with a period: {explanation}"
+            );
+            // inquire's own key hints say how to move and filter.
+            assert!(!explanation.contains("type to filter"), "{explanation}");
+            assert!(!explanation.contains("Enter to choose"), "{explanation}");
         }
         for rule in [
             "lowercase letters, digits, and hyphens",
@@ -1316,32 +1342,31 @@ mod tests {
             "does not end with a hyphen",
         ] {
             assert!(
-                INSTANCE_NAME_HELP.contains(rule),
-                "{rule}: {INSTANCE_NAME_HELP}"
+                INSTANCE_NAME_EXPLANATION.contains(rule),
+                "{rule}: {INSTANCE_NAME_EXPLANATION}"
             );
         }
-        assert!(INSTANCE_NAME_HELP.contains("<your-name>-<project>"));
+        assert!(INSTANCE_NAME_EXPLANATION.contains("<your-name>-<project>"));
         assert!(
-            MACHINE_TYPE_HELP.contains("type to filter, ↑↓ to move, Enter to choose"),
-            "{MACHINE_TYPE_HELP}"
+            MACHINE_TYPE_EXPLANATION.contains("n2d types are not offered in every zone"),
+            "{MACHINE_TYPE_EXPLANATION}"
+        );
+        assert_eq!(
+            ZONE_EXPLANATION,
+            "Where the VM runs; us-west1-c (Oregon) is closest to Stanford."
+        );
+        assert!(ZONE_EXPLANATION.contains(DEFAULT_ZONE));
+        assert!(
+            DISK_SIZE_EXPLANATION.contains(&format!("{MIN_DISK_SIZE_GB} to {MAX_DISK_SIZE_GB}")),
+            "{DISK_SIZE_EXPLANATION}"
         );
         assert!(
-            MACHINE_TYPE_HELP.contains("n2d types are not offered in every zone"),
-            "{MACHINE_TYPE_HELP}"
-        );
-        assert!(ZONE_HELP.contains(DEFAULT_ZONE), "{ZONE_HELP}");
-        assert!(ZONE_HELP.contains("Stanford"), "{ZONE_HELP}");
-        assert!(
-            DISK_SIZE_HELP.contains(&format!("{MIN_DISK_SIZE_GB} to {MAX_DISK_SIZE_GB}")),
-            "{DISK_SIZE_HELP}"
+            NICKNAME_EXPLANATION.contains("hpds gcp ssh <NICK>"),
+            "{NICKNAME_EXPLANATION}"
         );
         assert!(
-            NICKNAME_HELP.contains("hpds gcp ssh <NICK>"),
-            "{NICKNAME_HELP}"
-        );
-        assert!(
-            OTHER_MACHINE_TYPE_HELP.contains("gcloud compute machine-types list"),
-            "{OTHER_MACHINE_TYPE_HELP}"
+            OTHER_MACHINE_TYPE_EXPLANATION.contains("gcloud compute machine-types list"),
+            "{OTHER_MACHINE_TYPE_EXPLANATION}"
         );
     }
 

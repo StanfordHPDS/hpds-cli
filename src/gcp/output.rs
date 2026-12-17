@@ -10,6 +10,8 @@
 
 use crate::ui::{ERROR_STYLE, SUCCESS_STYLE, WARN_STYLE, paint};
 
+use super::layout::DIM_STYLE;
+
 use super::create::{REBOOT_NOTICE, is_gcloud_chatter, is_ssh_exit_report};
 
 /// The style of the remote run's opening line.
@@ -383,6 +385,11 @@ impl RemoteRender {
         }
     }
 
+    /// How many steps ended and failed, for the phase line.
+    pub(crate) fn summary(&self) -> Option<String> {
+        None
+    }
+
     /// Whether the run's opening line arrived.
     pub(crate) fn opened(&self) -> bool {
         self.total.is_some()
@@ -691,33 +698,32 @@ mod tests {
                 &tally,
             ]),
             [
-                shown("  ✓ Installing hpds", false),
-                shown(&format!("  hpds setup: 3 steps; full log: {LOG}"), false),
-                shown("  ✓ system updates (apt upgrade)", false),
-                shown("  ✗ git defaults", true),
+                shown("    ✓ install hpds", false),
+                shown("    ✓ system updates (apt upgrade)", false),
+                shown("    ✗ git defaults", true),
                 shown("        user.name is not set", true),
-                shown("  ✓ Quarto", false),
-                shown(&format!("  2 of 3 steps succeeded. Details: {LOG}"), true),
+                shown("    ✓ Quarto", false),
+                shown("    2 of 3 steps succeeded.", true),
             ]
         );
     }
 
     #[test]
-    fn a_header_without_a_log_says_only_the_count() {
-        assert_eq!(
-            render_all(&["hpds setup --profile server: 1 step. No log file."]),
-            [shown("  hpds setup: 1 step", false)]
+    fn the_remote_header_shows_nothing_and_feeds_the_progress() {
+        let mut render = RemoteRender::new("starting", false);
+        assert!(
+            render
+                .line("hpds setup --profile server: 1 step. No log file.")
+                .is_empty()
         );
+        assert_eq!(render.progress(), "0 of 1 step");
     }
 
     #[test]
-    fn a_full_tally_is_not_essential_and_a_failed_label_is() {
+    fn a_full_tally_shows_nothing_and_a_failed_label_is_essential() {
         assert_eq!(
             render_all(&["All 2 steps succeeded.", "Updating hpds... failed"]),
-            [
-                shown("  All 2 steps succeeded.", false),
-                shown("  ✗ Updating hpds", true),
-            ]
+            [shown("    ✗ update hpds", true)]
         );
     }
 
@@ -733,10 +739,10 @@ mod tests {
                 "  - reboot later",
             ]),
             [
-                shown("  on the instance:", true),
-                shown("    - run `gh auth login`", true),
-                shown("    - log out and back in", true),
-                shown("    - reboot later", true),
+                shown("    on the instance:", true),
+                shown("      - run `gh auth login`", true),
+                shown("      - log out and back in", true),
+                shown("      - reboot later", true),
             ]
         );
     }
@@ -750,8 +756,8 @@ mod tests {
         assert_eq!(
             render_all(&["Next steps:", "  - one", "Other text", "  - two"]),
             [
-                shown("  on the instance:", true),
-                shown("    - one", true),
+                shown("    on the instance:", true),
+                shown("      - one", true),
                 shown("Other text", true),
                 shown("  - two", true),
             ]
@@ -777,8 +783,8 @@ mod tests {
     }
 
     #[test]
-    fn error_detail_under_a_failed_step_is_not_dimmed() {
-        let mut render = RemoteRender::new("installing hpds", true);
+    fn error_detail_under_a_failed_step_is_re_indented_and_not_dimmed() {
+        let mut render = RemoteRender::new("starting", true);
         let lines: Vec<Shown> = [
             "[1/2] git defaults ✗",
             "        user.name is not set",
@@ -800,20 +806,19 @@ mod tests {
         );
         assert_eq!(
             texts[6],
-            "  curl: (22) The requested URL returned error: 404"
+            "        curl: (22) The requested URL returned error: 404"
         );
     }
 
     #[test]
-    fn colors_style_marks_tallies_and_passthrough() {
-        let mut render = RemoteRender::new("installing hpds", true);
+    fn colors_style_marks_tallies_headings_and_passthrough() {
+        let mut render = RemoteRender::new("starting", true);
         let lines: Vec<Shown> = [
             "hpds setup --profile server: 2 steps.",
             "[1/2] R (rig) ✓",
             "[2/2] Quarto ✗",
             "1 of 2 steps succeeded.",
-            "All 2 steps succeeded.",
-            "0 of 2 steps succeeded.",
+            "Next steps:",
             "odd line",
         ]
         .iter()
@@ -821,40 +826,30 @@ mod tests {
         .collect();
         let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
         assert!(
-            texts[0].contains(&paint(HEADER_STYLE, "hpds setup", true)),
+            texts[0].contains(&paint(SUCCESS_STYLE, "✓", true)),
             "{texts:?}"
         );
         assert!(
-            texts[1].contains(&paint(SUCCESS_STYLE, "✓", true)),
+            texts[1].contains(&paint(ERROR_STYLE, "✗", true)),
             "{texts:?}"
         );
         assert!(
-            texts[2].contains(&paint(ERROR_STYLE, "✗", true)),
+            texts[2].contains(&paint(DIM_STYLE, "1 of 2 steps succeeded.", true)),
             "{texts:?}"
         );
         assert!(
-            texts[3].contains(&paint(WARN_STYLE, "1 of 2 steps succeeded.", true)),
+            texts[3].contains(&paint(DIM_STYLE, "on the instance:", true)),
             "{texts:?}"
         );
-        assert!(
-            texts[4].contains(&paint(SUCCESS_STYLE, "All 2 steps succeeded.", true)),
-            "{texts:?}"
-        );
-        assert!(
-            texts[5].contains(&paint(ERROR_STYLE, "0 of 2 steps succeeded.", true)),
-            "{texts:?}"
-        );
-        assert_eq!(texts[6], paint(PASSTHROUGH_STYLE, "odd line", true));
+        assert_eq!(texts[4], paint(PASSTHROUGH_STYLE, "odd line", true));
         let plain: Vec<String> = texts.iter().map(|text| strip_ansi(text)).collect();
         assert_eq!(
             plain,
             [
-                "  hpds setup: 2 steps",
-                "  ✓ R (rig)",
-                "  ✗ Quarto",
-                "  1 of 2 steps succeeded.",
-                "  All 2 steps succeeded.",
-                "  0 of 2 steps succeeded.",
+                "    ✓ R (rig)",
+                "    ✗ Quarto",
+                "    1 of 2 steps succeeded.",
+                "    on the instance:",
                 "odd line",
             ]
         );
@@ -876,26 +871,42 @@ mod tests {
 
     #[test]
     fn progress_counts_the_steps_that_ended() {
-        let mut render = RemoteRender::new("installing hpds", false);
-        assert_eq!(render.progress(), "installing hpds");
+        let mut render = RemoteRender::new("starting", false);
+        assert_eq!(render.progress(), "starting");
         render.line("Installing hpds... done");
-        assert_eq!(render.progress(), "installing hpds");
+        assert_eq!(render.progress(), "starting");
         render.line("hpds setup --profile server: 16 steps.");
-        assert_eq!(render.progress(), "0 of 16 steps done");
+        assert_eq!(render.progress(), "0 of 16 steps");
         render.line("[1/16] system updates (apt upgrade) ✓");
         render.line("[2/16] R (rig) ✓");
         render.line("        an error line");
         render.line("[3/16] Quarto ✗");
-        assert_eq!(render.progress(), "3 of 16 steps done");
+        assert_eq!(render.progress(), "3 of 16 steps");
         render.line("2 of 16 steps succeeded.");
         assert_eq!(render.progress(), "finishing up");
     }
 
     #[test]
     fn progress_of_a_one_step_run_is_singular() {
-        let mut render = RemoteRender::new("updating hpds", false);
+        let mut render = RemoteRender::new("starting", false);
         render.line("hpds setup --profile server: 1 step.");
-        assert_eq!(render.progress(), "0 of 1 step done");
+        assert_eq!(render.progress(), "0 of 1 step");
+    }
+
+    #[test]
+    fn the_summary_counts_the_steps_that_ended_and_failed() {
+        let mut render = RemoteRender::new("starting", false);
+        assert_eq!(render.summary(), None);
+        render.line("hpds setup --profile server: 3 steps.");
+        render.line("[1/3] R (rig) ✓");
+        render.line("[2/3] Quarto ✓");
+        render.line("[3/3] git defaults ✓");
+        assert_eq!(render.summary().as_deref(), Some("3 of 3 steps"));
+        let mut render = RemoteRender::new("starting", false);
+        render.line("hpds setup --profile server: 16 steps.");
+        render.line("[1/16] R (rig) ✓");
+        render.line("[2/16] Quarto ✗");
+        assert_eq!(render.summary().as_deref(), Some("2 of 16 steps, 1 failed"));
     }
 
     #[test]

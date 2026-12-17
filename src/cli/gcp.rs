@@ -1090,7 +1090,7 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
             || name_flag.is_none());
     let project = match project_flag {
         Some(project) => project,
-        None => pick_project(&gcloud, Some(create::PROJECT_HELP))?,
+        None => pick_project(&gcloud, Some(create::PROJECT_EXPLANATION))?,
     };
     // Only once the project is known, so a failed or empty project listing
     // is not announced as the start of the questions; the project picker
@@ -1100,16 +1100,19 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
     }
     let instance = match instance_flag {
         Some(instance) => instance,
-        None => ask_until_valid("Instance name", None, create::INSTANCE_NAME_HELP, |raw| {
-            create::validate_instance_name("the instance name", raw)
-        })?,
+        None => ask_until_valid(
+            "Instance name",
+            None,
+            create::INSTANCE_NAME_EXPLANATION,
+            |raw| create::validate_instance_name("the instance name", raw),
+        )?,
     };
     let zone = match zone_flag {
         Some(zone) => zone,
         None if ask => ask_until_valid(
             "Zone",
             Some(create::DEFAULT_ZONE),
-            create::ZONE_HELP,
+            create::ZONE_EXPLANATION,
             |raw| create::validate_zone("the zone", raw),
         )?,
         None => create::DEFAULT_ZONE.to_string(),
@@ -1124,7 +1127,7 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
         None if ask => ask_until_valid(
             "Disk size in GB",
             Some(&create::DEFAULT_DISK_SIZE_GB.to_string()),
-            create::DISK_SIZE_HELP,
+            create::DISK_SIZE_EXPLANATION,
             |raw| {
                 create::parse_disk_size(raw)
                     .map_err(|reason| anyhow::anyhow!("the disk size {:?} {reason}", raw.trim()))
@@ -1138,7 +1141,7 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
         None if ask => ask_until_valid(
             "Nickname",
             Some(&instance),
-            create::NICKNAME_HELP,
+            create::NICKNAME_EXPLANATION,
             registry::validate_nickname,
         )?,
         None => instance.clone(),
@@ -1182,7 +1185,11 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
     }
 
     // Recovery guidance for a Ctrl-C mid-create, so --quiet does not hide it.
-    ui::data(&create::interrupt_note(&new, &nickname));
+    ui::data(&create::interrupt_note(
+        &new,
+        &nickname,
+        ui::stdout_colors(),
+    ));
     let phases = Phases::new(4);
     let spinner = phases.spinner(1, CREATE_INSTANCE);
     let create_refs: Vec<&str> = create_args.iter().map(String::as_str).collect();
@@ -1371,20 +1378,38 @@ fn ask_until_valid<T>(
     }
 }
 
+/// What a re-asked question starts with after `rejected` was refused.
+fn next_prefill(suggestion: Option<&str>, rejected: &str) -> Option<String> {
+    let _ = (suggestion, rejected);
+    todo!()
+}
+
+/// The rows under the line saying a new instance is ready.
+fn ready_rows(nickname: &str) -> Vec<(&'static str, String)> {
+    let _ = nickname;
+    Vec::new()
+}
+
+/// The rows under the line saying an instance was updated.
+fn update_rows(nickname: &str, reboot: Option<&str>) -> Vec<(&'static str, String)> {
+    let _ = (nickname, reboot);
+    Vec::new()
+}
+
 /// Pick the machine type from the known ones, the default first, or type
 /// another, which is asked until it passes the machine type check.
 fn ask_machine_type() -> anyhow::Result<String> {
     let choice = ui::select_with_help(
         "Machine type",
         create::machine_type_choices(),
-        create::MACHINE_TYPE_HELP,
+        create::MACHINE_TYPE_EXPLANATION,
     )?;
     match choice {
         MachineChoice::Known(known) => Ok(known.name.to_string()),
         MachineChoice::Other => ask_until_valid(
             "Machine type",
             None,
-            create::OTHER_MACHINE_TYPE_HELP,
+            create::OTHER_MACHINE_TYPE_EXPLANATION,
             |raw| create::validate_machine_type("the machine type", raw),
         ),
     }
@@ -1897,10 +1922,69 @@ mod tests {
 
     #[test]
     fn setup_opens_its_questions_with_one_line() {
-        let full =
-            Some("A few questions about the new instance. Press Enter to keep the suggestion.");
+        let full = Some(
+            "A few questions about the new instance. Press Enter to keep each suggested answer, or edit it.",
+        );
         assert_eq!(setup_intro(true, true), full);
         assert_eq!(setup_intro(false, true), full);
+    }
+
+    #[test]
+    fn a_re_asked_question_offers_the_suggestion_again_after_an_empty_answer() {
+        assert_eq!(
+            next_prefill(Some("us-west1-c"), "").as_deref(),
+            Some("us-west1-c")
+        );
+        assert_eq!(
+            next_prefill(Some("us-west1-c"), "   ").as_deref(),
+            Some("us-west1-c")
+        );
+        assert_eq!(next_prefill(None, ""), None);
+    }
+
+    #[test]
+    fn a_re_asked_question_keeps_a_refused_answer_for_editing() {
+        assert_eq!(
+            next_prefill(Some("gamma"), "Gamma_Box").as_deref(),
+            Some("Gamma_Box")
+        );
+        assert_eq!(next_prefill(None, "My-VM").as_deref(), Some("My-VM"));
+    }
+
+    #[test]
+    fn the_ready_block_lists_where_things_are_in_aligned_rows() {
+        let rows = crate::gcp::layout::key_values(&ready_rows("gamma"), false);
+        assert_eq!(
+            rows,
+            [
+                "    RStudio      http://localhost:8787",
+                "    code-server  http://localhost:8080",
+                "    connect      hpds gcp ssh gamma",
+                "    stop         hpds gcp stop gamma",
+                "    setup log    ~/hpds-setup.log on the instance",
+            ]
+        );
+        let quoted = ready_rows("my box");
+        assert!(
+            quoted
+                .iter()
+                .any(|(_, value)| value == "hpds gcp ssh 'my box'")
+        );
+    }
+
+    #[test]
+    fn the_update_block_says_how_the_reboot_went_when_there_was_one() {
+        let rows = crate::gcp::layout::key_values(&update_rows("alpha", Some("back up")), false);
+        assert_eq!(
+            rows,
+            [
+                "    reboot     back up",
+                "    connect    hpds gcp ssh alpha",
+                "    setup log  ~/hpds-setup.log on the instance",
+            ]
+        );
+        let rows = update_rows("alpha", None);
+        assert!(rows.iter().all(|(key, _)| *key != "reboot"), "{rows:?}");
     }
 
     #[test]

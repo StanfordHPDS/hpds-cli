@@ -40,8 +40,8 @@ pub(crate) use progress::bar_is_live;
 pub use progress::progress_bar;
 pub use progress::{Spinner, spinner};
 pub use prompt::{
-    can_prompt, confirm, multiselect_all, multiselect_with_defaults, select, select_with_help,
-    set_non_interactive, text, text_with_help,
+    can_prompt, confirm, multiselect_all, multiselect_with_defaults, select, select_explained,
+    select_with_help, set_non_interactive, text, text_explained, text_with_help,
 };
 
 use std::io::IsTerminal;

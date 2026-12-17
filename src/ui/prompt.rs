@@ -105,6 +105,19 @@ pub fn text_with_help(prompt: &str, default: Option<&str>, help: &str) -> anyhow
     .with_context(|| format!("could not read an answer to \"{prompt}\""))
 }
 
+/// Ask `prompt` with `explanation`, when given, printed on its own line
+/// above the question, and the answer prefilled with `prefill`, which the
+/// user keeps with Enter or edits in place. Without a prefill the answer
+/// starts empty.
+pub fn text_explained(
+    prompt: &str,
+    prefill: Option<&str>,
+    explanation: Option<&str>,
+) -> anyhow::Result<String> {
+    let _ = (prompt, prefill, explanation);
+    todo!()
+}
+
 /// Ask a yes/no question. `default` is used as the highlighted answer.
 pub fn confirm(prompt: &str, default: bool) -> anyhow::Result<bool> {
     ensure_interactive(prompt)?;
@@ -134,6 +147,24 @@ pub fn select_with_help<T: Display>(
             .prompt()
     })
     .with_context(|| format!("could not read an answer to \"{prompt}\""))
+}
+
+/// Ask the user to pick exactly one of `options`, with `explanation`
+/// printed on its own line above the question and inquire's own key hints
+/// below the list. The first option starts highlighted.
+pub fn select_explained<T: Display>(
+    prompt: &str,
+    options: Vec<T>,
+    explanation: &str,
+) -> anyhow::Result<T> {
+    let _ = (prompt, options, explanation);
+    todo!()
+}
+
+/// The explanation line printed above a question: dim when `use_color`.
+fn render_explanation(explanation: &str, use_color: bool) -> String {
+    let _ = use_color;
+    explanation.to_string()
 }
 
 /// Ask the user to pick any number of `options`, with the ones at
@@ -188,15 +219,30 @@ mod tests {
     }
 
     #[test]
-    fn prompts_with_help_refuse_while_capturing() {
-        let (result, _) =
-            crate::ui::capture(|| text_with_help("Zone", Some("us-west1-c"), "where it runs"));
+    fn explained_prompts_refuse_while_capturing() {
+        let (result, transcript) = crate::ui::capture(|| {
+            text_explained("Zone", Some("us-west1-c"), Some("Where the VM runs."))
+        });
         let out = render_error(&result.unwrap_err(), false);
-        assert!(out.contains("Zone"), "out was: {out}");
-        let (result, _) =
-            crate::ui::capture(|| select_with_help("Machine type", vec!["a", "b"], "pick one"));
+        assert!(out.contains("\"Zone\""), "out was: {out}");
+        assert!(out.contains("in the background"), "out was: {out}");
+        assert!(transcript.is_empty());
+        let (result, transcript) = crate::ui::capture(|| {
+            select_explained("Machine type", vec!["a", "b"], "How big the VM is.")
+        });
         let out = render_error(&result.unwrap_err(), false);
-        assert!(out.contains("Machine type"), "out was: {out}");
+        assert!(out.contains("\"Machine type\""), "out was: {out}");
+        assert!(transcript.is_empty());
+    }
+
+    #[test]
+    fn the_explanation_is_dim_with_color_and_plain_without() {
+        let explanation = "Where the VM runs; us-west1-c (Oregon) is closest to Stanford.";
+        assert_eq!(render_explanation(explanation, false), explanation);
+        assert_eq!(
+            render_explanation(explanation, true),
+            format!("\x1b[2m{explanation}\x1b[0m")
+        );
     }
 
     #[test]
