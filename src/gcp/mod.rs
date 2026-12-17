@@ -3,7 +3,8 @@
 //! ([`listing`]), the saved-instance registry in `gcp.toml`
 //! ([`registry`]), the per-instance gcloud commands and statuses
 //! ([`remote`]), creating a new instance for `hpds gcp setup`
-//! ([`create`]), the phase lines and re-rendered remote output of `hpds
+//! ([`create`]), the mark-first line layout those commands share
+//! ([`layout`]), the phase lines and re-rendered remote output of `hpds
 //! gcp setup` and `hpds gcp update` ([`output`]), the verdict after a
 //! reboot ([`verdict`]), and the `hpds gcp list` rendering ([`table`]).
 //!
@@ -13,6 +14,7 @@
 
 pub(crate) mod create;
 pub(crate) mod gcloud;
+pub(crate) mod layout;
 pub(crate) mod listing;
 pub(crate) mod output;
 pub(crate) mod registry;

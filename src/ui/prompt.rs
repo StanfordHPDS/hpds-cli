@@ -90,16 +90,25 @@ pub fn text(prompt: &str, default: &str) -> anyhow::Result<String> {
         .with_context(|| format!("could not read an answer to \"{prompt}\""))
 }
 
-/// Ask for a line of text with `help` shown below the prompt; `default`,
-/// when given, is offered and used when the user just hits enter, and
-/// otherwise pressing enter answers with the empty string.
-pub fn text_with_help(prompt: &str, default: Option<&str>, help: &str) -> anyhow::Result<String> {
+/// Ask `prompt` with `explanation`, when given, printed on its own line
+/// above the question, and the answer prefilled with `prefill`, which the
+/// user keeps with Enter or edits in place. Without a prefill the answer
+/// starts empty. The question shows as `prompt:`.
+pub fn text_explained(
+    prompt: &str,
+    prefill: Option<&str>,
+    explanation: Option<&str>,
+) -> anyhow::Result<String> {
     ensure_interactive(prompt)?;
+    let question = format!("{prompt}:");
     with_prompt(|| {
-        let question = inquire::Text::new(prompt).with_help_message(help);
-        match default {
-            Some(default) => question.with_default(default).prompt(),
-            None => question.prompt(),
+        if let Some(explanation) = explanation {
+            show_explanation(explanation);
+        }
+        let text = inquire::Text::new(&question);
+        match prefill {
+            Some(prefill) => text.with_initial_value(prefill).prompt(),
+            None => text.prompt(),
         }
     })
     .with_context(|| format!("could not read an answer to \"{prompt}\""))
@@ -112,6 +121,25 @@ pub fn confirm(prompt: &str, default: bool) -> anyhow::Result<bool> {
         .with_context(|| format!("could not read an answer to \"{prompt}\""))
 }
 
+/// Ask a yes/no question that Esc answers with no instead of failing, for
+/// an offer that is safe to decline once the work it follows has finished.
+/// `default` is used as the highlighted answer.
+pub fn confirm_or_decline(prompt: &str, default: bool) -> anyhow::Result<bool> {
+    ensure_interactive(prompt)?;
+    let answer = with_prompt(|| inquire::Confirm::new(prompt).with_default(default).prompt());
+    declined_on_escape(answer).with_context(|| format!("could not read an answer to \"{prompt}\""))
+}
+
+/// `answer`, with Esc taken as no. Ctrl-C still ends the run.
+fn declined_on_escape(
+    answer: Result<bool, inquire::InquireError>,
+) -> Result<bool, inquire::InquireError> {
+    match answer {
+        Err(inquire::InquireError::OperationCanceled) => Ok(false),
+        other => other,
+    }
+}
+
 /// Ask the user to pick exactly one of `options`.
 pub fn select<T: Display>(prompt: &str, options: Vec<T>) -> anyhow::Result<T> {
     ensure_interactive(prompt)?;
@@ -119,22 +147,41 @@ pub fn select<T: Display>(prompt: &str, options: Vec<T>) -> anyhow::Result<T> {
         .with_context(|| format!("could not read an answer to \"{prompt}\""))
 }
 
-/// Ask the user to pick exactly one of `options`, with `help` shown below
-/// the list in place of inquire's own key hints. The first option starts
-/// highlighted.
-pub fn select_with_help<T: Display>(
+/// Ask the user to pick exactly one of `options`, with `explanation`
+/// printed on its own line above the question and inquire's own key hints
+/// below the list. The first option starts highlighted. The question shows
+/// as `prompt:`.
+pub fn select_explained<T: Display>(
     prompt: &str,
     options: Vec<T>,
-    help: &str,
+    explanation: &str,
 ) -> anyhow::Result<T> {
     ensure_interactive(prompt)?;
+    let question = format!("{prompt}:");
     with_prompt(|| {
-        inquire::Select::new(prompt, options)
-            .with_help_message(help)
-            .prompt()
+        show_explanation(explanation);
+        inquire::Select::new(&question, options).prompt()
     })
     .with_context(|| format!("could not read an answer to \"{prompt}\""))
 }
+
+/// Print `explanation` above a question, on stderr where inquire draws the
+/// question itself. Like the question, it is part of the prompt: it is not
+/// logged, and `--quiet` does not hide it.
+fn show_explanation(explanation: &str) {
+    eprintln!(
+        "{}",
+        render_explanation(explanation, super::stderr_colors())
+    );
+}
+
+/// The explanation line printed above a question: dim when `use_color`.
+fn render_explanation(explanation: &str, use_color: bool) -> String {
+    super::paint(EXPLANATION_STYLE, explanation, use_color)
+}
+
+/// The style of the explanation printed above a question.
+const EXPLANATION_STYLE: anstyle::Style = anstyle::Style::new().dimmed();
 
 /// Ask the user to pick any number of `options`, with the ones at
 /// `default_indices` pre-selected: an opt-out checklist over a subset.
@@ -167,6 +214,18 @@ pub fn multiselect_all<T: Display>(prompt: &str, options: Vec<T>) -> anyhow::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_declines_a_question_that_allows_it() {
+        use inquire::InquireError;
+        assert!(!declined_on_escape(Err(InquireError::OperationCanceled)).unwrap());
+        assert!(declined_on_escape(Ok(true)).unwrap());
+        assert!(!declined_on_escape(Ok(false)).unwrap());
+        assert!(matches!(
+            declined_on_escape(Err(InquireError::OperationInterrupted)),
+            Err(InquireError::OperationInterrupted)
+        ));
+    }
     use crate::ui::render_error;
 
     #[test]
@@ -188,15 +247,30 @@ mod tests {
     }
 
     #[test]
-    fn prompts_with_help_refuse_while_capturing() {
-        let (result, _) =
-            crate::ui::capture(|| text_with_help("Zone", Some("us-west1-c"), "where it runs"));
+    fn explained_prompts_refuse_while_capturing() {
+        let (result, transcript) = crate::ui::capture(|| {
+            text_explained("Zone", Some("us-west1-c"), Some("Where the VM runs."))
+        });
         let out = render_error(&result.unwrap_err(), false);
-        assert!(out.contains("Zone"), "out was: {out}");
-        let (result, _) =
-            crate::ui::capture(|| select_with_help("Machine type", vec!["a", "b"], "pick one"));
+        assert!(out.contains("\"Zone\""), "out was: {out}");
+        assert!(out.contains("in the background"), "out was: {out}");
+        assert!(transcript.is_empty());
+        let (result, transcript) = crate::ui::capture(|| {
+            select_explained("Machine type", vec!["a", "b"], "How big the VM is.")
+        });
         let out = render_error(&result.unwrap_err(), false);
-        assert!(out.contains("Machine type"), "out was: {out}");
+        assert!(out.contains("\"Machine type\""), "out was: {out}");
+        assert!(transcript.is_empty());
+    }
+
+    #[test]
+    fn the_explanation_is_dim_with_color_and_plain_without() {
+        let explanation = "Where the VM runs; us-west1-c (Oregon) is closest to Stanford.";
+        assert_eq!(render_explanation(explanation, false), explanation);
+        assert_eq!(
+            render_explanation(explanation, true),
+            format!("\x1b[2m{explanation}\x1b[0m")
+        );
     }
 
     #[test]

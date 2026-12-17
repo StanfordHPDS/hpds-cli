@@ -220,6 +220,22 @@ pub(crate) fn reboot_timeout_error(
         .unwrap_err()
 }
 
+/// The error for a reboot of `nickname` that `hpds gcp update` made once
+/// the user asked for it, when the instance did not answer from a new boot
+/// after `attempts` probes. The update itself had finished.
+pub(crate) fn requested_reboot_timeout_error(nickname: &str, attempts: u32) -> anyhow::Error {
+    let nick = shell_word(nickname);
+    let tries = if attempts == 1 { "try" } else { "tries" };
+    Err::<(), _>(anyhow::anyhow!(
+        "`{nickname}` did not come back from its reboot after {attempts} {tries}; the update \
+         itself finished"
+    ))
+    .hint(format!(
+        "give it a few more minutes, then connect with `hpds gcp ssh {nick}`"
+    ))
+    .unwrap_err()
+}
+
 /// The error for a run of `script` on `nickname` whose output a reboot cut
 /// short of saying how its steps ended, when the reboot is not watched.
 pub(crate) fn cut_short_error(script: LabScript, nickname: &str) -> anyhow::Error {

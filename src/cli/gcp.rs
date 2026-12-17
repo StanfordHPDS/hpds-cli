@@ -10,6 +10,7 @@ use rayon::prelude::*;
 
 use crate::gcp::create::{self, MachineChoice, NewInstance, RebootWatch, SetupEnd};
 use crate::gcp::gcloud::{self, Gcloud, GcloudState, Pipe};
+use crate::gcp::layout;
 use crate::gcp::listing::{self, InstanceChoice};
 use crate::gcp::output::{self, LineSplitter, RemoteRender, Shown, StderrFilter};
 use crate::gcp::registry::{self, Registry, ReplaceStep, SavedInstance};
@@ -29,7 +30,7 @@ pub struct GcpArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum GcpCommand {
-    /// Create a new lab VM instance and run the lab setup on it
+    /// Create a new lab VM instance and install the lab software on it
     ///
     /// Creates a VM instance with `gcloud compute instances create` from the
     /// lab's recipe (Ubuntu 24.04 LTS; n1-standard-8, with 8 vCPUs and 30 GB
@@ -114,7 +115,11 @@ pub enum GcpCommand {
     /// script's full log is ~/hpds-setup.log on the instance. When the
     /// script reboots the instance to finish the system updates, hpds waits
     /// for it to come back and reads that log to say whether every step
-    /// succeeded. A stopped instance is offered a start first, and a suspended one a resume. Without a nickname, pick one of
+    /// succeeded. When the update instead leaves a reboot pending, hpds
+    /// asks whether to reboot now, defaulting to no because a reboot
+    /// interrupts anything running on the instance; without a terminal to
+    /// ask in, it never reboots. A stopped instance is offered a start
+    /// first, and a suspended one a resume. Without a nickname, pick one of
     /// the saved instances.
     Update(UpdateArgs),
 }
@@ -433,15 +438,20 @@ fn change_power(
     offered_by: Option<Action>,
 ) -> anyhow::Result<()> {
     let spinner = (!ui::is_quiet()).then(|| {
-        ui::spinner(format!(
-            "{} `{nickname}` ({entry}); gcloud can take a minute",
-            power.gerund()
+        ui::spinner(layout::action_text(
+            &format!("{} `{nickname}`", power.gerund()),
+            Some("gcloud can take a minute"),
+            ui::stderr_colors(),
         ))
     });
     let changed = change_power_captured(gcloud, power, nickname, entry, offered_by);
     drop(spinner);
     changed?;
-    ui::success(&format!("{} `{nickname}` ({entry})", power.past()));
+    ui::success(&layout::action_text(
+        &format!("{} `{nickname}`", power.past()),
+        Some(&format!("{} in {}", entry.instance, entry.zone)),
+        ui::stdout_colors(),
+    ));
     Ok(())
 }
 
@@ -616,7 +626,10 @@ fn ssh(args: SshArgs) -> anyhow::Result<()> {
 /// `hpds gcp update`: run the lab update script on a saved instance over
 /// ssh, starting the instance first when it is stopped and the user agrees.
 /// Bringing the instance up, when it is needed, and the update are its
-/// numbered phases.
+/// counted phases. When the update leaves a reboot pending, the user is
+/// asked whether to reboot now; a yes adds a reboot phase past the counted
+/// ones, since nobody knows it will be needed when the first phase line
+/// shows.
 fn update(args: UpdateArgs) -> anyhow::Result<()> {
     let (nickname, entry) = saved_entry(
         args.nickname.as_deref(),
@@ -632,122 +645,227 @@ fn update(args: UpdateArgs) -> anyhow::Result<()> {
         Prepared::Declined => return Ok(()),
     };
 
-    let phases = Phases::new(if power.is_some() { 2 } else { 1 });
-    let mut number = 1;
-    if let Some(power) = power {
-        let title = format!("{} instance", power.verb());
-        let spinner = phases.spinner(number, &title);
-        let started =
-            change_power_captured(&gcloud, power, &nickname, &entry, Some(Action::Update));
-        drop(spinner);
-        phases.done(number, &title, started.is_ok());
-        started?;
-        number += 1;
-    }
+    // The run's next steps, once its outcome says which still apply. They
+    // close the final block, or come just before the error.
+    let mut held: Vec<String> = Vec::new();
+    // A blank line sets the block or error that closes the run apart from
+    // the phases.
+    let ran = (|| -> anyhow::Result<()> {
+        let power_title = power.map(|power| format!("{} instance", power.verb()));
+        let names: Vec<&str> = power_title
+            .iter()
+            .map(String::as_str)
+            .chain([UPDATE_SOFTWARE])
+            .collect();
+        let phases = Phases::new(&names);
+        let watch = ScriptWatch {
+            gcloud: &gcloud,
+            script: LabScript::Update,
+            nickname: &nickname,
+            entry: &entry,
+            wait: create::ssh_wait(),
+        };
+        let mut number = 1;
+        if let (Some(power), Some(title)) = (power, &power_title) {
+            let spinner = phases.spinner(number, title, Some("gcloud can take a minute"));
+            let started =
+                change_power_captured(&gcloud, power, &nickname, &entry, Some(Action::Update));
+            drop(spinner);
+            phases.done(number, title, started.is_ok());
+            started?;
+            number += 1;
+        }
 
-    let boot = match probe_before_update(&gcloud, &phases, number, &nickname, &entry) {
-        Ok(output) if output.success => verdict::parse_boot_id(&output.stdout),
-        Ok(output) => {
-            phases.done(number, LAB_UPDATE, false);
-            return Err(remote::probe_failure(
-                &nickname,
-                power.is_some(),
-                &output.stderr,
-            ));
-        }
-        Err(err) => {
-            phases.done(number, LAB_UPDATE, false);
-            return Err(err);
-        }
-    };
-
-    let run = run_lab_script(
-        &gcloud,
-        &phases,
-        number,
-        LabScript::Update,
-        &nickname,
-        &entry,
-    );
-    let run = match run {
-        Ok(run) => run,
-        Err(err) => {
-            phases.done(number, LAB_UPDATE, false);
-            return Err(err);
-        }
-    };
-    let end = create::script_outcome(
-        LabScript::Update,
-        run.status.code(),
-        run.reboot,
-        power.is_some(),
-        &nickname,
-    );
-    let end = match end {
-        Ok(end) => end,
-        Err(err) => {
-            phases.done(number, LAB_UPDATE, false);
-            return Err(err);
-        }
-    };
-    let watched = match (end, boot) {
-        (SetupEnd::Finished, _) | (_, None) => false,
-        (_, Some(old)) => {
-            let label = phases.label(number, LAB_UPDATE);
-            let watch = ScriptWatch {
-                gcloud: &gcloud,
-                script: LabScript::Update,
-                nickname: &nickname,
-                entry: &entry,
-            };
-            let verdict = match watch.after_reboot(&label, phases.quiet, &run, &old) {
-                Ok(verdict) => verdict,
-                Err(err) => {
-                    phases.done(number, LAB_UPDATE, false);
-                    return Err(err);
-                }
-            };
-            phases.done(number, LAB_UPDATE, verdict == Verdict::Succeeded);
-            if let Some(err) = verdict::verdict_error(LabScript::Update, &nickname, &verdict) {
+        let boot = match probe_before_update(&gcloud, &phases, number, &nickname, &entry) {
+            Ok(output) if output.success => verdict::parse_boot_id(&output.stdout),
+            Ok(output) => {
+                phases.done(number, UPDATE_SOFTWARE, false);
+                return Err(remote::probe_failure(
+                    &nickname,
+                    power.is_some(),
+                    &output.stderr,
+                ));
+            }
+            Err(err) => {
+                phases.done(number, UPDATE_SOFTWARE, false);
                 return Err(err);
             }
-            true
-        }
-    };
-    if !watched {
-        // Without a watch, only the output can say how the steps ended.
-        if end != SetupEnd::Finished && !run.failed && !run.finished {
-            phases.done(number, LAB_UPDATE, false);
-            return Err(verdict::cut_short_error(LabScript::Update, &nickname));
-        }
-        phases.done(number, LAB_UPDATE, !run.failed);
-        if run.failed {
-            return Err(remote::steps_failed(
-                LabScript::Update,
-                &nickname,
-                end != SetupEnd::Finished,
-            ));
-        }
+        };
+
+        let run = run_lab_script(&gcloud, &phases, number, LabScript::Update, &entry);
+        let run = match run {
+            Ok(run) => run,
+            Err(err) => {
+                phases.done(number, UPDATE_SOFTWARE, false);
+                return Err(err);
+            }
+        };
+        let tail = UpdateTail {
+            watch,
+            phases,
+            number,
+            brought_up: power.is_some(),
+        };
+        tail.finish(&run, boot.as_deref(), &mut held, ask_to_reboot)
+    })();
+    if ran.is_err() {
+        show_next_steps(&held);
+        ui::println("");
     }
-    ui::success(&format!("updated `{nickname}` ({entry})"));
-    if watched {
-        ui::println(&format!(
-            "  `{nickname}` rebooted to finish the system updates and is back up; the full log is {} on the instance",
-            remote::SETUP_LOG
-        ));
-    } else if end != SetupEnd::Finished {
-        ui::println(&format!(
-            "  `{nickname}` is rebooting to finish the system updates; give it a minute or two before connecting, \
-             and the full log is {} on the instance",
-            remote::SETUP_LOG
-        ));
-    } else {
-        ui::println(&format!(
-            "the full log is in {} on the instance; if a reboot is pending, the instance's next steps above say so",
-            remote::SETUP_LOG
-        ));
+    ran
+}
+
+/// The answer the reboot offer after an update starts on: no, since a
+/// reboot interrupts whatever runs on the instance.
+const OFFER_REBOOT_DEFAULT: bool = false;
+
+/// Ask `question`, whether to reboot the instance after an update,
+/// starting on [`OFFER_REBOOT_DEFAULT`]. Without a terminal to ask in the
+/// answer is no, and Esc answers no too: the update itself has finished.
+fn ask_to_reboot(question: &str) -> anyhow::Result<bool> {
+    if !ui::can_prompt() {
+        return Ok(false);
     }
-    Ok(())
+    ui::confirm_or_decline(question, OFFER_REBOOT_DEFAULT)
+}
+
+/// The update phase of `hpds gcp update` once its script has run: phase
+/// `number` among `phases`, on the instance `watch` follows. `brought_up`
+/// says whether hpds just started or resumed the instance.
+struct UpdateTail<'a> {
+    watch: ScriptWatch<'a>,
+    phases: Phases,
+    number: usize,
+    brought_up: bool,
+}
+
+impl UpdateTail<'_> {
+    /// Decide how `run` ended and close the update phase, following a
+    /// reboot the script made from the boot `boot` the instance was on, or
+    /// offering one it left pending (see [`ScriptWatch::reboot_on_request`],
+    /// answered by `ask`), then show the closing block. `held` gets the next
+    /// steps that still apply as soon as each outcome is known, so the
+    /// caller can show them before an error: those a reboot did are left
+    /// out only once the instance came back from a new boot.
+    fn finish(
+        &self,
+        run: &ScriptRun,
+        boot: Option<&str>,
+        held: &mut Vec<String>,
+        ask: impl FnOnce(&str) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<()> {
+        let UpdateTail {
+            watch,
+            phases,
+            number,
+            brought_up,
+        } = self;
+        let (phases, number) = (phases, *number);
+        let nickname = watch.nickname;
+        *held = run.next_steps_block(false);
+        let end = create::script_outcome(
+            LabScript::Update,
+            run.status.code(),
+            run.reboot,
+            *brought_up,
+            nickname,
+        );
+        let end = match end {
+            Ok(end) => end,
+            Err(err) => {
+                phases.done_with(number, UPDATE_SOFTWARE, run.summary.as_deref(), false);
+                return Err(err);
+            }
+        };
+        let watched = match (end, boot) {
+            (SetupEnd::Finished, _) | (_, None) => false,
+            (_, Some(old)) => {
+                let verdict = match watch.after_reboot(phases, number, UPDATE_SOFTWARE, run, old) {
+                    Ok(verdict) => verdict,
+                    Err(err) => {
+                        phases.done_with(number, UPDATE_SOFTWARE, run.summary.as_deref(), false);
+                        return Err(err);
+                    }
+                };
+                // The instance came back from a new boot: the reboot did
+                // the steps that needed one.
+                *held = run.next_steps_block(true);
+                phases.done_with(
+                    number,
+                    UPDATE_SOFTWARE,
+                    run.detail_after(&verdict),
+                    verdict == Verdict::Succeeded,
+                );
+                if let Some(err) = verdict::verdict_error(LabScript::Update, nickname, &verdict) {
+                    return Err(err);
+                }
+                true
+            }
+        };
+        if !watched {
+            // Without a watch, only the output can say how the steps ended.
+            if end != SetupEnd::Finished && !run.failed && !run.finished {
+                phases.done_with(number, UPDATE_SOFTWARE, run.summary.as_deref(), false);
+                return Err(verdict::cut_short_error(LabScript::Update, nickname));
+            }
+            phases.done_with(number, UPDATE_SOFTWARE, run.summary.as_deref(), !run.failed);
+            if run.failed {
+                return Err(remote::steps_failed(
+                    LabScript::Update,
+                    nickname,
+                    end != SetupEnd::Finished,
+                ));
+            }
+        }
+        // A reboot the run left pending, made only on an explicit yes. Its
+        // own phase line says how it went, so the block below repeats
+        // nothing about it.
+        let asked = end == SetupEnd::Finished
+            && watch.reboot_on_request(phases, number + 1, run, boot, ask)?;
+        if asked {
+            // The instance came back from a new boot.
+            *held = run.next_steps_block(true);
+        }
+        let reboot = if watched {
+            Some(BACK_UP)
+        } else if end != SetupEnd::Finished {
+            Some(REBOOTING)
+        } else {
+            None
+        };
+        ui::println("");
+        ui::success(&format!("updated `{nickname}`"));
+        for row in layout::key_values(&update_rows(nickname, reboot), ui::stdout_colors()) {
+            ui::println(&row);
+        }
+        show_next_steps(held);
+        Ok(())
+    }
+}
+
+/// Show the next steps left for the user on the instance (see
+/// [`ScriptRun::next_steps_block`]). Like a failure they show even under
+/// `--quiet`.
+fn show_next_steps(lines: &[String]) {
+    for line in lines {
+        ui::report(line);
+    }
+}
+
+/// The rows under the line saying the instance saved as `nickname` was
+/// updated: how its `reboot` went, when it rebooted, how to connect, and
+/// where the log is.
+fn update_rows(nickname: &str, reboot: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut rows = Vec::new();
+    if let Some(reboot) = reboot {
+        rows.push(("reboot", reboot.to_string()));
+    }
+    rows.push(("connect", format!("hpds gcp ssh {}", shell_word(nickname))));
+    rows.push((
+        "setup log",
+        format!("{} on the instance", remote::SETUP_LOG),
+    ));
+    rows
 }
 
 /// Probe `entry` over ssh once before `hpds gcp update` runs its script,
@@ -763,10 +881,7 @@ fn probe_before_update(
     let probe = remote::probe_args(entry, !cfg!(windows));
     let probe: Vec<&str> = probe.iter().map(String::as_str).collect();
     // A plain line, not a spinner: ssh may ask for the key's passphrase.
-    ui::println(&format!(
-        "{}: connecting to `{nickname}` over ssh",
-        phases.label(number, LAB_UPDATE)
-    ));
+    phases.pending(number, UPDATE_SOFTWARE, Some("connecting over ssh"));
     gcloud.run(&probe).hint(format!(
         "check that the Google Cloud CLI works with `gcloud --version`, then rerun `hpds gcp update {}`",
         shell_word(nickname)
@@ -774,12 +889,14 @@ fn probe_before_update(
 }
 
 /// A lab script run on an instance, for following it through the reboot
-/// it announced.
+/// it announced, or one the user asked for once it ended.
 struct ScriptWatch<'a> {
     gcloud: &'a Gcloud<'a>,
     script: LabScript,
     nickname: &'a str,
     entry: &'a SavedInstance,
+    /// How long to keep probing for the instance's new boot.
+    wait: create::SshWait,
 }
 
 impl ScriptWatch<'_> {
@@ -787,51 +904,30 @@ impl ScriptWatch<'_> {
     /// probing it over ssh until it answers from a boot other than
     /// `old_boot`, then decide how `run` ended from its output and, unless
     /// that showed a failure or never opened, the setup log on the instance (see
-    /// [`verdict::decide`]). A spinner reading `label: ...` shows meanwhile,
-    /// unless `quiet`. The error says the instance did not come back in
-    /// time (see [`create::ssh_wait`]), or that gcloud could not run.
+    /// [`verdict::decide`]). The spinner of phase `number`, called `title`,
+    /// says what it is waiting for meanwhile. The error says the instance
+    /// did not come back in time (see [`create::ssh_wait`]), or that gcloud
+    /// could not run.
     fn after_reboot(
         &self,
-        label: &str,
-        quiet: bool,
+        phases: &Phases,
+        number: usize,
+        title: &str,
         run: &ScriptRun,
         old_boot: &str,
     ) -> anyhow::Result<Verdict> {
         let nickname = self.nickname;
-        let waiting = format!("{label}: waiting for `{nickname}` to come back from its reboot");
-        let spinner = (!quiet).then(|| ui::spinner(waiting.clone()));
-        let wait = create::ssh_wait();
-        let probe = remote::probe_args(self.entry, !cfg!(windows));
-        let probe: Vec<&str> = probe.iter().map(String::as_str).collect();
-        let started = std::time::Instant::now();
-        let mut attempts = 0;
-        loop {
-            // The instance takes a while to shut down and start again.
-            std::thread::sleep(wait.delay);
-            attempts += 1;
-            let output = self.gcloud.run(&probe).hint(format!(
-                "check that the Google Cloud CLI works with `gcloud --version`, then check on the instance with `hpds gcp ssh {}`",
-                shell_word(nickname)
-            ))?;
-            if output.success && verdict::is_new_boot(old_boot, &output.stdout) {
-                break;
-            }
-            if !wait.keep_trying(attempts, started.elapsed()) {
-                drop(spinner);
-                return Err(verdict::reboot_timeout_error(
-                    self.script,
-                    nickname,
-                    attempts,
-                    run.failed,
-                ));
-            }
-            if let Some(spinner) = &spinner {
-                spinner.set_message(format!(
-                    "{waiting} (try {} of {})",
-                    attempts + 1,
-                    wait.attempts
-                ));
-            }
+        let spinner = phases.spinner(number, title, Some(WAITING_FOR_REBOOT));
+        if let Some(attempts) =
+            self.wait_for_new_boot(phases, number, title, spinner.as_ref(), old_boot)?
+        {
+            drop(spinner);
+            return Err(verdict::reboot_timeout_error(
+                self.script,
+                nickname,
+                attempts,
+                run.failed,
+            ));
         }
         if run.failed {
             return Ok(Verdict::Failed(Vec::new()));
@@ -847,10 +943,7 @@ impl ScriptWatch<'_> {
             });
         }
         if let Some(spinner) = &spinner {
-            spinner.set_message(format!(
-                "{label}: reading {} on `{nickname}`",
-                remote::SETUP_LOG
-            ));
+            spinner.set_message(phases.text(number, title, Some("reading the setup log")));
         }
         let log = remote::log_args(self.entry);
         let log: Vec<&str> = log.iter().map(String::as_str).collect();
@@ -861,47 +954,199 @@ impl ScriptWatch<'_> {
         drop(spinner);
         Ok(verdict::decide(run.failed, run.finished, log))
     }
-}
 
-/// The title of the phase that runs the lab setup script.
-const LAB_SETUP: &str = "lab setup";
-
-/// The title of the phase that runs the lab update script.
-const LAB_UPDATE: &str = "lab update";
-
-/// The numbered phases of `hpds gcp setup` or `hpds gcp update`, in the
-/// style of `hpds setup`: a spinner while a phase runs, then one `[n/N]
-/// title ✓`/`✗` line. A finished phase's line is human output, hidden by
-/// `--quiet` like the spinner; a failed phase's line always shows.
-struct Phases {
-    total: usize,
-    quiet: bool,
-    use_color: bool,
-}
-
-impl Phases {
-    /// `total` phases, styled for stdout.
-    fn new(total: usize) -> Self {
-        Phases {
-            total,
-            quiet: ui::is_quiet(),
-            use_color: ui::stdout_colors(),
+    /// Probe the instance over ssh until it answers from a boot other than
+    /// `old_boot`, updating `spinner`, the spinner of phase `number` called
+    /// `title`, with each try. `None` once it has; otherwise how many probes
+    /// ran before the wait gave up. The error says gcloud could not run.
+    fn wait_for_new_boot(
+        &self,
+        phases: &Phases,
+        number: usize,
+        title: &str,
+        spinner: Option<&ui::Spinner>,
+        old_boot: &str,
+    ) -> anyhow::Result<Option<u32>> {
+        let wait = self.wait;
+        let probe = remote::probe_args(self.entry, !cfg!(windows));
+        let probe: Vec<&str> = probe.iter().map(String::as_str).collect();
+        let started = std::time::Instant::now();
+        let mut attempts = 0;
+        loop {
+            // The instance takes a while to shut down and start again.
+            std::thread::sleep(wait.delay);
+            attempts += 1;
+            let output = self.gcloud.run(&probe).hint(format!(
+                "check that the Google Cloud CLI works with `gcloud --version`, then check on the instance with `hpds gcp ssh {}`",
+                shell_word(self.nickname)
+            ))?;
+            if output.success && verdict::is_new_boot(old_boot, &output.stdout) {
+                return Ok(None);
+            }
+            if !wait.keep_trying(attempts, started.elapsed()) {
+                return Ok(Some(attempts));
+            }
+            if let Some(spinner) = spinner {
+                spinner.set_message(phases.text(
+                    number,
+                    title,
+                    Some(&format!(
+                        "{WAITING_FOR_REBOOT}, try {} of {}",
+                        attempts + 1,
+                        wait.attempts
+                    )),
+                ));
+            }
         }
     }
 
-    /// `[number/total] title`.
-    fn label(&self, number: usize, title: &str) -> String {
-        output::phase_label(number, self.total, title)
+    /// Offer to reboot the instance when `run`, which finished without a
+    /// reboot of its own, left one pending to finish the system updates,
+    /// and reboot it only when `ask` answers yes to the question. The
+    /// reboot is phase `number`, past the counted ones, and is watched
+    /// until the instance answers from a boot other than `old_boot`. Without
+    /// a known boot a reboot could not be confirmed, so none is offered.
+    /// `true` once the instance came back from the reboot; `false` when
+    /// none was pending, offered, or wanted. The error says the instance
+    /// refused the reboot, did not come back in time, or that gcloud could
+    /// not run.
+    fn reboot_on_request(
+        &self,
+        phases: &Phases,
+        number: usize,
+        run: &ScriptRun,
+        old_boot: Option<&str>,
+        ask: impl FnOnce(&str) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<bool> {
+        let nickname = self.nickname;
+        let pending = run
+            .next_steps
+            .iter()
+            .any(|item| output::reboot_pending(item));
+        let Some(old_boot) = old_boot.filter(|_| pending && !run.failed) else {
+            return Ok(false);
+        };
+        if !ask(&format!(
+            "Reboot `{nickname}` now to finish the system updates?"
+        ))? {
+            return Ok(false);
+        }
+        // A plain line, not a spinner: ssh may ask for the key's passphrase.
+        phases.pending(number, REBOOT, Some("connecting over ssh"));
+        let args = remote::reboot_args(self.entry, !cfg!(windows));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let sent = self.gcloud.run(&args).hint(format!(
+            "check that the Google Cloud CLI works with `gcloud --version`, then connect with `hpds gcp ssh {}` and run `sudo reboot` there",
+            shell_word(nickname)
+        ));
+        let sent = match sent {
+            Ok(sent) => sent,
+            Err(err) => {
+                phases.done(number, REBOOT, false);
+                return Err(err);
+            }
+        };
+        // The instance closing the connection as it goes down is expected;
+        // anything else it said means the reboot did not start.
+        let mut filter = output::StderrFilter::default();
+        let mut complaint = filter.feed(sent.stderr.as_bytes());
+        complaint.extend(filter.finish());
+        if !sent.success && !complaint.is_empty() {
+            phases.done(number, REBOOT, false);
+            return Err(remote::reboot_failure(nickname, &complaint, &sent.stderr));
+        }
+        let spinner = phases.spinner(number, REBOOT, Some(WAITING_FOR_REBOOT));
+        let late = self.wait_for_new_boot(phases, number, REBOOT, spinner.as_ref(), old_boot);
+        drop(spinner);
+        match late {
+            Ok(None) => {
+                phases.done_with(number, REBOOT, Some(BACK_UP), true);
+                Ok(true)
+            }
+            Ok(Some(attempts)) => {
+                phases.done(number, REBOOT, false);
+                Err(verdict::requested_reboot_timeout_error(nickname, attempts))
+            }
+            Err(err) => {
+                phases.done(number, REBOOT, false);
+                Err(err)
+            }
+        }
+    }
+}
+
+/// The detail of a reboot phase while it waits for the instance's new
+/// boot.
+const WAITING_FOR_REBOOT: &str = "waiting for the reboot";
+
+/// The detail of a reboot phase once the instance answered from its new
+/// boot.
+const BACK_UP: &str = "back up";
+
+/// The title of the phase that runs the lab setup script.
+const INSTALL_SOFTWARE: &str = "install software";
+
+/// The title of the phase that runs the lab update script.
+const UPDATE_SOFTWARE: &str = "update software";
+
+/// The phases of `hpds gcp setup` or `hpds gcp update` (see [`layout`]):
+/// a spinner while a phase runs, showing `n/N name  detail` beside its
+/// frame, then the phase's `✓`/`✗` line in the same columns. A finished
+/// phase's line is human output, hidden by `--quiet` like the spinner; a
+/// failed phase's line always shows.
+#[derive(Clone, Copy)]
+struct Phases {
+    columns: layout::Columns,
+    quiet: bool,
+    /// Whether stdout, where finished lines go, is styled.
+    use_color: bool,
+    /// Whether stderr, where spinners draw, is styled.
+    spinner_color: bool,
+}
+
+impl Phases {
+    /// The phases called `names`, styled as stdout and stderr allow.
+    fn new(names: &[&str]) -> Self {
+        Phases {
+            columns: layout::Columns::new(names),
+            quiet: ui::is_quiet(),
+            use_color: ui::stdout_colors(),
+            spinner_color: ui::stderr_colors(),
+        }
+    }
+
+    /// The text beside the spinner of phase `number` while it runs.
+    fn text(&self, number: usize, title: &str, detail: Option<&str>) -> String {
+        layout::phase_text(self.columns, number, title, detail, self.spinner_color)
     }
 
     /// A spinner marking phase `number` while it runs, unless `--quiet`.
-    fn spinner(&self, number: usize, title: &str) -> Option<ui::Spinner> {
-        (!self.quiet).then(|| ui::spinner(self.label(number, title)))
+    fn spinner(&self, number: usize, title: &str, detail: Option<&str>) -> Option<ui::Spinner> {
+        (!self.quiet).then(|| ui::spinner(self.text(number, title, detail)))
+    }
+
+    /// A line for phase `number` with a blank mark column: a header over
+    /// the phase's child lines, with a note printed before its spinner can
+    /// start, if any.
+    fn pending(&self, number: usize, title: &str, detail: Option<&str>) {
+        ui::println(&layout::pending_line(
+            self.columns,
+            number,
+            title,
+            detail,
+            self.use_color,
+        ));
     }
 
     /// Close phase `number` with its `✓` (when `ok`) or `✗` line.
     fn done(&self, number: usize, title: &str, ok: bool) {
-        let line = output::phase_line(number, self.total, title, ok, self.use_color);
+        self.done_with(number, title, None, ok);
+    }
+
+    /// Close phase `number` with its `✓` (when `ok`) or `✗` line, followed
+    /// by a short `detail`.
+    fn done_with(&self, number: usize, title: &str, detail: Option<&str>, ok: bool) {
+        let line = layout::phase_line(self.columns, number, title, detail, ok, self.use_color);
         if ok {
             ui::println(&line);
         } else {
@@ -914,27 +1159,31 @@ impl Phases {
 /// remote output begins, so it never draws over a prompt ssh shows first,
 /// such as a passphrase prompt for the ssh key.
 struct LabSpinner {
-    label: String,
-    show: bool,
+    phases: Phases,
+    number: usize,
+    title: &'static str,
     spinner: Option<ui::Spinner>,
 }
 
 impl LabSpinner {
-    /// A spinner for the phase labeled `label`, drawn only when `show`.
-    fn new(label: String, show: bool) -> Self {
+    /// A spinner for phase `number`, called `title`, drawn unless the
+    /// phases are quiet.
+    fn new(phases: Phases, number: usize, title: &'static str) -> Self {
         LabSpinner {
-            label,
-            show,
+            phases,
+            number,
+            title,
             spinner: None,
         }
     }
 
-    /// Show `progress` beside the label, starting the spinner if needed.
+    /// Show `progress` as the phase's detail, starting the spinner if
+    /// needed.
     fn update(&mut self, progress: &str) {
-        if !self.show {
+        if self.phases.quiet {
             return;
         }
-        let message = format!("{}: {progress}", self.label);
+        let message = self.phases.text(self.number, self.title, Some(progress));
         match &self.spinner {
             Some(spinner) => spinner.set_message(message),
             None => self.spinner = Some(ui::spinner(message)),
@@ -965,6 +1214,32 @@ struct ScriptRun {
     finished: bool,
     /// Whether the remote output announced a reboot.
     reboot: bool,
+    /// How many steps ended and failed, once the run's opening line
+    /// arrived (see [`RemoteRender::summary`]).
+    summary: Option<String>,
+    /// The items of the run's `Next steps:` lists, held until the run's
+    /// outcome is known (see [`ScriptRun::next_steps_block`]).
+    next_steps: Vec<String>,
+}
+
+impl ScriptRun {
+    /// The run's next steps as lines to show, leaving out those a reboot
+    /// did when `rebooted` (see [`output::next_steps_block`]).
+    fn next_steps_block(&self, rebooted: bool) -> Vec<String> {
+        output::next_steps_block(&self.next_steps, rebooted, ui::stdout_colors())
+    }
+
+    /// The detail of the phase line that closes this run once `verdict`
+    /// decided how it ended: when the output was cut before it said and
+    /// the log decided, that the log was read; otherwise the step counts
+    /// from the output.
+    fn detail_after(&self, verdict: &Verdict) -> Option<&str> {
+        let cut = !self.finished && !self.failed;
+        match verdict {
+            Verdict::Succeeded | Verdict::Failed(_) if cut => Some("checked in the setup log"),
+            _ => self.summary.as_deref(),
+        }
+    }
 }
 
 /// Run `script` on `entry` over ssh as phase `number`, re-rendering its
@@ -979,20 +1254,14 @@ fn run_lab_script(
     phases: &Phases,
     number: usize,
     script: LabScript,
-    nickname: &str,
     entry: &SavedInstance,
 ) -> anyhow::Result<ScriptRun> {
-    let (title, waiting) = match script {
-        LabScript::Setup => (LAB_SETUP, "installing hpds"),
-        LabScript::Update => (LAB_UPDATE, "updating hpds"),
+    let title = match script {
+        LabScript::Setup => INSTALL_SOFTWARE,
+        LabScript::Update => UPDATE_SOFTWARE,
     };
-    let label = phases.label(number, title);
-    ui::println(&format!(
-        "{label} on `{nickname}`; this takes several minutes, and the full log is {} on the instance",
-        remote::SETUP_LOG
-    ));
-    let mut render = RemoteRender::new(waiting, phases.use_color);
-    let mut spinner = LabSpinner::new(label, !phases.quiet);
+    let mut render = RemoteRender::new("starting", phases.use_color);
+    let mut spinner = LabSpinner::new(*phases, number, title);
     let mut lines = LineSplitter::default();
     let mut complaints = StderrFilter::default();
     let mut watch = RebootWatch::default();
@@ -1025,6 +1294,8 @@ fn run_lab_script(
         opened: render.opened(),
         finished: status.success() || render.tallied(),
         reboot: watch.seen(),
+        summary: render.summary(),
+        next_steps: render.next_steps().to_vec(),
     })
 }
 
@@ -1090,33 +1361,38 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
             || name_flag.is_none());
     let project = match project_flag {
         Some(project) => project,
-        None => pick_project(&gcloud, Some(create::PROJECT_HELP))?,
+        None => pick_project(&gcloud, Some(create::PROJECT_EXPLANATION))?,
     };
     // Only once the project is known, so a failed or empty project listing
     // is not announced as the start of the questions; the project picker
-    // explains itself.
+    // has its own explanation.
     if let Some(intro) = setup_intro(instance_flag.is_none(), suggested) {
         ui::println(intro);
     }
     let instance = match instance_flag {
         Some(instance) => instance,
-        None => ask_until_valid("Instance name", None, create::INSTANCE_NAME_HELP, |raw| {
-            create::validate_instance_name("the instance name", raw)
-        })?,
+        None => ask_until_valid(
+            "Instance name",
+            None,
+            create::INSTANCE_NAME_EXPLANATION,
+            Some(create::INSTANCE_NAME_RULES),
+            |raw| create::validate_instance_name("the instance name", raw),
+        )?,
     };
     let zone = match zone_flag {
         Some(zone) => zone,
         None if ask => ask_until_valid(
             "Zone",
             Some(create::DEFAULT_ZONE),
-            create::ZONE_HELP,
+            create::ZONE_EXPLANATION,
+            Some(create::ZONE_GUIDANCE),
             |raw| create::validate_zone("the zone", raw),
         )?,
         None => create::DEFAULT_ZONE.to_string(),
     };
     let machine_type = match machine_type_flag {
         Some(machine_type) => machine_type,
-        None if ask => ask_machine_type()?,
+        None if ask => ask_machine_type(&zone)?,
         None => create::DEFAULT_MACHINE_TYPE.to_string(),
     };
     let disk_size_gb = match args.disk_size {
@@ -1124,7 +1400,9 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
         None if ask => ask_until_valid(
             "Disk size in GB",
             Some(&create::DEFAULT_DISK_SIZE_GB.to_string()),
-            create::DISK_SIZE_HELP,
+            create::DISK_SIZE_EXPLANATION,
+            // The warning already gives the allowed range.
+            None,
             |raw| {
                 create::parse_disk_size(raw)
                     .map_err(|reason| anyhow::anyhow!("the disk size {:?} {reason}", raw.trim()))
@@ -1138,7 +1416,8 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
         None if ask => ask_until_valid(
             "Nickname",
             Some(&instance),
-            create::NICKNAME_HELP,
+            create::NICKNAME_EXPLANATION,
+            Some(create::NICKNAME_GUIDANCE),
             registry::validate_nickname,
         )?,
         None => instance.clone(),
@@ -1171,142 +1450,183 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
     // The confirmation needs the plan on screen, even under --quiet.
     let print: fn(&str) = if args.yes { ui::println } else { ui::data };
     show_plan(&new, &nickname, verbose.then_some(&create_args[..]), print);
-    if !args.yes
-        && !ui::confirm(
-            "Create this instance now? It is billed until you stop or delete it",
-            true,
-        )?
-    {
+    if !args.yes && !ui::confirm("Create this instance now?", true)? {
         ui::println("nothing was created");
         return Ok(());
     }
 
     // Recovery guidance for a Ctrl-C mid-create, so --quiet does not hide it.
-    ui::data(&create::interrupt_note(&new, &nickname));
-    let phases = Phases::new(4);
-    let spinner = phases.spinner(1, CREATE_INSTANCE);
-    let create_refs: Vec<&str> = create_args.iter().map(String::as_str).collect();
-    let created = gcloud.run_captured(&create_refs);
-    drop(spinner);
-    let (status, create_output) = match created {
-        Ok(created) => created,
-        Err(err) => {
-            phases.done(1, CREATE_INSTANCE, false);
-            return Err(err);
-        }
-    };
-    if !status.success() {
-        phases.done(1, CREATE_INSTANCE, false);
-        return Err(create::create_failure(
-            &new,
-            status.code(),
-            &create_output.stderr,
-        ));
-    }
-    let saved = save_new_instance(&path, &nickname, &entry, replace_approved);
-    phases.done(1, CREATE_INSTANCE, saved.is_ok());
-    saved?;
-    ui::println(&format!(
-        "  created `{}` and saved it as `{nickname}` ({entry})",
-        new.instance
+    ui::data(&create::interrupt_note(
+        &new,
+        &nickname,
+        ui::stdout_colors(),
     ));
-
-    let boot = wait_for_ssh(&gcloud, &phases, &nickname, &entry)?;
-    let run = match run_lab_script(&gcloud, &phases, 3, LabScript::Setup, &nickname, &entry) {
-        Ok(run) => run,
-        Err(err) => {
-            phases.done(3, LAB_SETUP, false);
-            return Err(err);
-        }
-    };
-    let end = match create::setup_outcome(run.status.code(), run.reboot, &nickname) {
-        Ok(end) => end,
-        Err(err) => {
-            phases.done(3, LAB_SETUP, false);
-            return Err(err);
-        }
-    };
-    // When the reboot cut the output before it said how the steps ended,
-    // only the log can tell, so the phase closes once it has been read.
-    let cut = end == SetupEnd::Rebooting && !run.finished && !run.failed;
-    if !cut {
-        phases.done(3, LAB_SETUP, !run.failed);
-    }
-    let Some(old_boot) = boot.filter(|_| end != SetupEnd::Finished) else {
-        if cut {
-            // Without a watch there is no log to read.
-            phases.done(3, LAB_SETUP, false);
-            phases.done(4, REBOOT, true);
-            return Err(verdict::cut_short_error(LabScript::Setup, &nickname));
-        }
-        reboot_phase(&phases, 4, end, &nickname);
-        // The failed steps are on screen already; the error says how to finish.
-        if run.failed {
-            return Err(remote::steps_failed(
-                LabScript::Setup,
-                &nickname,
-                end != SetupEnd::Finished,
-            ));
-        }
-        if end == SetupEnd::Finished {
-            say_ready(&nickname, &entry);
-        } else {
-            let nick = shell_word(&nickname);
-            ui::success(&format!("set up `{nickname}` ({entry})"));
-            ui::println("next steps:");
-            ui::println(&format!(
-                "  connect with `hpds gcp ssh {nick}`, which opens RStudio Server at http://localhost:8787 and code-server at http://localhost:8080"
-            ));
-            ui::println(&format!(
-                "  stop the instance with `hpds gcp stop {nick}` when you are not using it, to save costs"
-            ));
-        }
-        return Ok(());
-    };
-
-    let watch = ScriptWatch {
-        gcloud: &gcloud,
-        script: LabScript::Setup,
-        nickname: &nickname,
-        entry: &entry,
-    };
-    let verdict = match watch.after_reboot(&phases.label(4, REBOOT), phases.quiet, &run, &old_boot)
-    {
-        Ok(verdict) => verdict,
-        Err(err) => {
-            if cut {
-                phases.done(3, LAB_SETUP, false);
+    // The phases stand apart from the summary above and from the block or
+    // error that closes the run.
+    ui::println("");
+    // The lab script's next steps, once the reboot's outcome says which
+    // still apply. They close the final block, or come just before the
+    // error.
+    let mut held: Vec<String> = Vec::new();
+    let ran = (|| -> anyhow::Result<()> {
+        let phases = Phases::new(&[CREATE_INSTANCE, WAIT_FOR_SSH, INSTALL_SOFTWARE, REBOOT]);
+        let spinner = phases.spinner(1, CREATE_INSTANCE, Some(&new.instance));
+        let create_refs: Vec<&str> = create_args.iter().map(String::as_str).collect();
+        let created = gcloud.run_captured(&create_refs);
+        drop(spinner);
+        let (status, create_output) = match created {
+            Ok(created) => created,
+            Err(err) => {
+                phases.done(1, CREATE_INSTANCE, false);
+                return Err(err);
             }
-            phases.done(4, REBOOT, false);
+        };
+        if !status.success() {
+            phases.done(1, CREATE_INSTANCE, false);
+            return Err(create::create_failure(
+                &new,
+                status.code(),
+                &create_output.stderr,
+            ));
+        }
+        let saved = save_new_instance(&path, &nickname, &entry, replace_approved);
+        let created = if nickname == new.instance {
+            format!("saved as {nickname}")
+        } else {
+            format!("{}, saved as {nickname}", new.instance)
+        };
+        phases.done_with(
+            1,
+            CREATE_INSTANCE,
+            saved.is_ok().then_some(created.as_str()),
+            saved.is_ok(),
+        );
+        saved?;
+
+        let boot = wait_for_ssh(&gcloud, &phases, &nickname, &entry)?;
+        // A header, so the remote steps below read as this phase's.
+        phases.pending(3, INSTALL_SOFTWARE, None);
+        let run = match run_lab_script(&gcloud, &phases, 3, LabScript::Setup, &entry) {
+            Ok(run) => run,
+            Err(err) => {
+                phases.done(3, INSTALL_SOFTWARE, false);
+                return Err(err);
+            }
+        };
+        held = run.next_steps_block(false);
+        let end = match create::setup_outcome(run.status.code(), run.reboot, &nickname) {
+            Ok(end) => end,
+            Err(err) => {
+                phases.done_with(3, INSTALL_SOFTWARE, run.summary.as_deref(), false);
+                return Err(err);
+            }
+        };
+        // When the reboot cut the output before it said how the steps ended,
+        // only the log can tell, so the phase closes once it has been read.
+        let cut = end == SetupEnd::Rebooting && !run.finished && !run.failed;
+        if !cut {
+            phases.done_with(3, INSTALL_SOFTWARE, run.summary.as_deref(), !run.failed);
+        }
+        let Some(old_boot) = boot.filter(|_| end != SetupEnd::Finished) else {
+            if cut {
+                // Without a watch there is no log to read.
+                phases.done_with(3, INSTALL_SOFTWARE, run.summary.as_deref(), false);
+                phases.done_with(4, REBOOT, Some(REBOOTING), true);
+                return Err(verdict::cut_short_error(LabScript::Setup, &nickname));
+            }
+            reboot_phase(&phases, 4, end);
+            // The failed steps are on screen already; the error says how to finish.
+            if run.failed {
+                return Err(remote::steps_failed(
+                    LabScript::Setup,
+                    &nickname,
+                    end != SetupEnd::Finished,
+                ));
+            }
+            // Unless the run finished, the instance is still rebooting.
+            let state = if end == SetupEnd::Finished {
+                "is ready"
+            } else {
+                "is set up"
+            };
+            say_ready(&nickname, state, &held);
+            return Ok(());
+        };
+
+        let watch = ScriptWatch {
+            gcloud: &gcloud,
+            script: LabScript::Setup,
+            nickname: &nickname,
+            entry: &entry,
+            wait: create::ssh_wait(),
+        };
+        let verdict = match watch.after_reboot(&phases, 4, REBOOT, &run, &old_boot) {
+            Ok(verdict) => verdict,
+            Err(err) => {
+                if cut {
+                    phases.done_with(3, INSTALL_SOFTWARE, run.summary.as_deref(), false);
+                }
+                phases.done(4, REBOOT, false);
+                return Err(err);
+            }
+        };
+        // The instance came back from a new boot: the reboot did the steps
+        // that needed one.
+        held = run.next_steps_block(true);
+        if cut {
+            phases.done_with(
+                3,
+                INSTALL_SOFTWARE,
+                run.detail_after(&verdict),
+                verdict == Verdict::Succeeded,
+            );
+        }
+        phases.done_with(4, REBOOT, Some(BACK_UP), true);
+        if let Some(err) = verdict::verdict_error(LabScript::Setup, &nickname, &verdict) {
             return Err(err);
         }
-    };
-    if cut {
-        phases.done(3, LAB_SETUP, verdict == Verdict::Succeeded);
+        say_ready(&nickname, "is ready", &held);
+        Ok(())
+    })();
+    if ran.is_err() {
+        show_next_steps(&held);
+        ui::println("");
     }
-    phases.done(4, REBOOT, true);
-    ui::println(&format!(
-        "  `{nickname}` rebooted to finish the system updates and is back up"
-    ));
-    if let Some(err) = verdict::verdict_error(LabScript::Setup, &nickname, &verdict) {
-        return Err(err);
-    }
-    say_ready(&nickname, &entry);
-    Ok(())
+    ran
 }
 
-/// Say that the instance saved as `nickname` is set up and ready, how to
-/// connect to it, and how to stop it.
-fn say_ready(nickname: &str, entry: &SavedInstance) {
-    let nick = shell_word(nickname);
-    ui::success(&format!("`{nickname}` is ready ({entry})"));
-    ui::println(&format!(
-        "  connect with `hpds gcp ssh {nick}`, which opens RStudio Server at http://localhost:8787 and code-server at http://localhost:8080"
-    ));
-    ui::println(&format!(
-        "  stop it with `hpds gcp stop {nick}` when you are not using it, to save costs"
-    ));
+/// Say, after a blank line, that the instance saved as `nickname` is in
+/// `state` (`is ready`, or `is set up` while it still reboots), then list
+/// how to reach it in aligned rows (see [`ready_rows`]), and last the
+/// `next_steps` left on the instance (see [`show_next_steps`]).
+fn say_ready(nickname: &str, state: &str, next_steps: &[String]) {
+    ui::println("");
+    ui::success(&format!("`{nickname}` {state}"));
+    for row in layout::key_values(&ready_rows(nickname), ui::stdout_colors()) {
+        ui::println(&row);
+    }
+    show_next_steps(next_steps);
 }
+
+/// The rows under the line saying the new instance saved as `nickname` is
+/// ready: where RStudio Server and code-server open once `hpds gcp ssh`
+/// forwards their ports, how to connect and stop it, and where the log is.
+fn ready_rows(nickname: &str) -> Vec<(&'static str, String)> {
+    let nick = shell_word(nickname);
+    vec![
+        ("RStudio", "http://localhost:8787".to_string()),
+        ("code-server", "http://localhost:8080".to_string()),
+        ("connect", format!("hpds gcp ssh {nick}")),
+        ("stop", format!("hpds gcp stop {nick}")),
+        (
+            "setup log",
+            format!("{} on the instance", remote::SETUP_LOG),
+        ),
+    ]
+}
+
+/// The detail of the reboot phase while the instance is still rebooting.
+const REBOOTING: &str = "rebooting, give it a minute";
 
 /// The title of the phase that follows the reboot the setup script makes
 /// when the system updates need one.
@@ -1319,25 +1639,12 @@ const CREATE_INSTANCE: &str = "create instance";
 /// makes when the system updates need one, from how the script's run
 /// `end`ed, when the reboot is not watched: none was needed, or the
 /// instance's boot could not be told apart.
-fn reboot_phase(phases: &Phases, number: usize, end: SetupEnd, nickname: &str) {
-    match end {
-        SetupEnd::Finished => phases.done(number, "reboot not needed", true),
-        SetupEnd::FinishedRebooting => {
-            phases.done(number, REBOOT, true);
-            ui::println(&format!(
-                "  `{nickname}` is rebooting to finish the system updates; give it a minute or two before connecting"
-            ));
-        }
-        SetupEnd::Rebooting => {
-            phases.done(number, REBOOT, true);
-            ui::println(&format!(
-                "  `{nickname}` is rebooting to finish the system updates, which closed the connection; \
-                 the steps above show whether each one finished, and the full log is {} on the instance. \
-                 Give it a minute or two before connecting",
-                remote::SETUP_LOG
-            ));
-        }
-    }
+fn reboot_phase(phases: &Phases, number: usize, end: SetupEnd) {
+    let detail = match end {
+        SetupEnd::Finished => "not needed",
+        SetupEnd::FinishedRebooting | SetupEnd::Rebooting => REBOOTING,
+    };
+    phases.done_with(number, REBOOT, Some(detail), true);
 }
 
 /// The line that opens `hpds gcp setup`'s questions after the project is
@@ -1346,7 +1653,9 @@ fn reboot_phase(phases: &Phases, number: usize, end: SetupEnd, nickname: &str) {
 /// suggestion will be.
 fn setup_intro(instance: bool, suggested: bool) -> Option<&'static str> {
     if suggested {
-        Some("A few questions about the new instance. Press Enter to keep the suggestion.")
+        Some(
+            "A few questions about the new instance. Press Enter to keep each suggested answer, or edit it.",
+        )
     } else if instance {
         Some("A few questions about the new instance.")
     } else {
@@ -1354,37 +1663,85 @@ fn setup_intro(instance: bool, suggested: bool) -> Option<&'static str> {
     }
 }
 
-/// Ask `prompt` (offering `default`, if any, and showing `help`) until
-/// `check` accepts the answer, warning about each answer it refuses.
+/// Ask `prompt` until `check` accepts the answer (see [`keep_asking`]).
 fn ask_until_valid<T>(
     prompt: &str,
-    default: Option<&str>,
-    help: &str,
+    suggestion: Option<&str>,
+    explanation: &str,
+    guidance: Option<&str>,
     check: impl Fn(&str) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    keep_asking(
+        prompt,
+        suggestion,
+        explanation,
+        guidance,
+        check,
+        ui::text_explained,
+    )
+}
+
+/// Ask `prompt` through `ask` until `check` accepts the answer.
+/// `explanation` is printed above the question the first time it is
+/// asked; the answer starts as `suggestion`, if any, and a re-asked
+/// question starts as [`next_prefill`] says.
+///
+/// Each refused answer gets a warning with what was wrong, then
+/// `guidance`, when given, as a hint worded for the prompt. The checks are
+/// shared with the flags, whose hints name a flag to pass, so their hints
+/// are not shown here.
+fn keep_asking<T>(
+    prompt: &str,
+    suggestion: Option<&str>,
+    explanation: &str,
+    guidance: Option<&str>,
+    check: impl Fn(&str) -> anyhow::Result<T>,
+    mut ask: impl FnMut(&str, Option<&str>, Option<&str>) -> anyhow::Result<String>,
+) -> anyhow::Result<T> {
+    let mut prefill = suggestion.map(str::to_string);
+    let mut explanation = Some(explanation);
     loop {
-        let answer = ui::text_with_help(prompt, default, help)?;
+        let answer = ask(prompt, prefill.as_deref(), explanation.take())?;
         match check(&answer) {
             Ok(value) => return Ok(value),
-            Err(err) => ui::warn(&format!("{err:#}")),
+            Err(err) => {
+                ui::warn(&format!("{err:#}"));
+                if let Some(guidance) = guidance {
+                    ui::hint_line(guidance);
+                }
+                prefill = next_prefill(suggestion, &answer);
+            }
         }
     }
 }
 
+/// What a re-asked question starts with after `rejected` was refused: the
+/// `suggestion` again when the answer was left empty, otherwise the refused
+/// answer as typed, to fix in place.
+fn next_prefill(suggestion: Option<&str>, rejected: &str) -> Option<String> {
+    if rejected.trim().is_empty() {
+        suggestion.map(str::to_string)
+    } else {
+        Some(rejected.to_string())
+    }
+}
+
 /// Pick the machine type from the known ones, the default first, or type
-/// another, which is asked until it passes the machine type check.
-fn ask_machine_type() -> anyhow::Result<String> {
-    let choice = ui::select_with_help(
+/// another, which is asked until it passes the machine type check; a
+/// refused one is told how to list the types in `zone`.
+fn ask_machine_type(zone: &str) -> anyhow::Result<String> {
+    let choice = ui::select_explained(
         "Machine type",
         create::machine_type_choices(),
-        create::MACHINE_TYPE_HELP,
+        create::MACHINE_TYPE_EXPLANATION,
     )?;
     match choice {
         MachineChoice::Known(known) => Ok(known.name.to_string()),
         MachineChoice::Other => ask_until_valid(
             "Machine type",
             None,
-            create::OTHER_MACHINE_TYPE_HELP,
+            create::OTHER_MACHINE_TYPE_EXPLANATION,
+            Some(&create::machine_type_guidance(zone)),
             |raw| create::validate_machine_type("the machine type", raw),
         ),
     }
@@ -1501,20 +1858,15 @@ fn wait_for_ssh(
     entry: &SavedInstance,
 ) -> anyhow::Result<Option<String>> {
     let wait = create::ssh_wait();
-    let label = phases.label(2, WAIT_FOR_SSH);
     let probe = remote::probe_args(entry, !cfg!(windows));
     let probe: Vec<&str> = probe.iter().map(String::as_str).collect();
-    let spinner = (!phases.quiet).then(|| {
-        ui::spinner(format!(
-            "{label} on `{nickname}`; this can take a few minutes"
-        ))
-    });
+    let spinner = phases.spinner(2, WAIT_FOR_SSH, Some("can take a few minutes"));
     let started = std::time::Instant::now();
     let mut attempts = 0;
     let last = loop {
         attempts += 1;
         let output = gcloud.run(&probe).hint(format!(
-            "check that the Google Cloud CLI works with `gcloud --version`, then run the lab setup with `hpds gcp update {}`",
+            "check that the Google Cloud CLI works with `gcloud --version`, then install the software with `hpds gcp update {}`",
             shell_word(nickname)
         ));
         let output = match output {
@@ -1536,10 +1888,10 @@ fn wait_for_ssh(
             break output;
         }
         if let Some(spinner) = &spinner {
-            spinner.set_message(format!(
-                "{label} on `{nickname}` (try {} of {})",
-                attempts + 1,
-                wait.attempts
+            spinner.set_message(phases.text(
+                2,
+                WAIT_FOR_SSH,
+                Some(&format!("try {} of {}", attempts + 1, wait.attempts)),
             ));
         }
         std::thread::sleep(wait.delay);
@@ -1712,9 +2064,9 @@ fn login(gcloud: &Gcloud<'_>) -> anyhow::Result<()> {
         .hint("run `gcloud auth login`, then retry")
 }
 
-/// Pick a project from every project the account can see, showing `help`
-/// (when given) below the list.
-fn pick_project(gcloud: &Gcloud<'_>, help: Option<&str>) -> anyhow::Result<String> {
+/// Pick a project from every project the account can see, with
+/// `explanation` (when given) printed above the question.
+fn pick_project(gcloud: &Gcloud<'_>, explanation: Option<&str>) -> anyhow::Result<String> {
     let projects = gcloud.projects()?;
     if projects.is_empty() {
         return Err(anyhow::anyhow!(
@@ -1722,8 +2074,8 @@ fn pick_project(gcloud: &Gcloud<'_>, help: Option<&str>) -> anyhow::Result<Strin
         ))
         .hint("ask for access to the lab's project, or check the account with `gcloud auth list`");
     }
-    let project = match help {
-        Some(help) => ui::select_with_help("Project", projects, help)?,
+    let project = match explanation {
+        Some(explanation) => ui::select_explained("Project", projects, explanation)?,
         None => ui::select("Project", projects)?,
     };
     Ok(project.id)
@@ -1794,9 +2146,10 @@ mod tests {
         };
         let gcloud = Gcloud::new("gcloud", &spy);
         let phases = Phases {
-            total: 1,
+            columns: layout::Columns::new(&[UPDATE_SOFTWARE]),
             quiet: false,
             use_color: false,
+            spinner_color: false,
         };
         let output = probe_before_update(&gcloud, &phases, 1, "alpha", &gamma_entry()).unwrap();
         assert!(output.success);
@@ -1834,28 +2187,500 @@ mod tests {
         assert!(!hint.contains("retry"), "hint was: {hint}");
     }
 
+    fn phases(total: usize, quiet: bool) -> Phases {
+        let names = [CREATE_INSTANCE, WAIT_FOR_SSH, INSTALL_SOFTWARE, REBOOT];
+        let names = if total == 1 {
+            &[UPDATE_SOFTWARE][..]
+        } else {
+            &names[..total]
+        };
+        Phases {
+            columns: layout::Columns::new(names),
+            quiet,
+            use_color: false,
+            spinner_color: false,
+        }
+    }
+
     #[test]
     fn the_lab_spinner_waits_for_the_remote_output() {
-        let mut spinner = LabSpinner::new("[3/4] lab setup".into(), true);
+        let mut spinner = LabSpinner::new(phases(4, false), 3, INSTALL_SOFTWARE);
         assert_eq!(ui::active_spinner_message(), None);
-        spinner.update("installing hpds");
+        spinner.update("starting");
         assert_eq!(
             ui::active_spinner_message().as_deref(),
-            Some("[3/4] lab setup: installing hpds")
+            Some("3/4 install software  starting")
         );
-        spinner.update("1 of 4 steps done");
+        spinner.update("1 of 4 steps");
         assert_eq!(
             ui::active_spinner_message().as_deref(),
-            Some("[3/4] lab setup: 1 of 4 steps done")
+            Some("3/4 install software  1 of 4 steps")
         );
         drop(spinner);
         assert_eq!(ui::active_spinner_message(), None);
     }
 
+    const OLD_BOOT: &str = "0f5c3a1e-7d2b-4c8e-9a6f-1b2c3d4e5f60";
+    const NEW_BOOT: &str = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
+    const PENDING: &str =
+        "a reboot is pending to finish the system updates; run `sudo reboot` when convenient";
+
+    /// A gcloud for an instance asked to reboot: the reboot command gets
+    /// `reboot`, and each boot id probe the next of `boots` (the last one
+    /// once they run out). Every command's last argument is noted.
+    struct RebootingInstance {
+        reboot: crate::install::CommandOutput,
+        boots: std::sync::Mutex<Vec<&'static str>>,
+        commands: std::sync::Mutex<Vec<String>>,
+        /// The spinner shown while each command ran.
+        spinners: std::sync::Mutex<Vec<Option<String>>>,
+    }
+
+    impl RebootingInstance {
+        fn new(boots: &[&'static str]) -> Self {
+            RebootingInstance {
+                reboot: crate::install::CommandOutput {
+                    success: false,
+                    stdout: String::new(),
+                    stderr: "Connection to 203.0.113.7 closed by remote host.\n\
+                             ERROR: (gcloud.compute.ssh) [/usr/bin/ssh] exited with return code [255].\n"
+                        .into(),
+                },
+                boots: std::sync::Mutex::new(boots.iter().rev().copied().collect()),
+                commands: std::sync::Mutex::new(Vec::new()),
+                spinners: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn commands(&self) -> Vec<String> {
+            self.commands.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::install::CommandRunner for RebootingInstance {
+        fn which(&self, _program: &str) -> Option<std::path::PathBuf> {
+            None
+        }
+
+        fn run(
+            &self,
+            _program: &str,
+            args: &[&str],
+        ) -> anyhow::Result<crate::install::CommandOutput> {
+            let command = args.last().unwrap().to_string();
+            self.commands.lock().unwrap().push(command.clone());
+            self.spinners
+                .lock()
+                .unwrap()
+                .push(ui::active_spinner_message());
+            if command == remote::REBOOT_COMMAND {
+                return Ok(self.reboot.clone());
+            }
+            let mut boots = self.boots.lock().unwrap();
+            let boot = if boots.len() > 1 {
+                boots.pop().unwrap()
+            } else {
+                boots[0]
+            };
+            Ok(crate::install::CommandOutput {
+                success: true,
+                stdout: format!("{boot}\n"),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    /// A finished update run whose next steps are `next_steps`.
+    fn finished_update(next_steps: &[&str]) -> ScriptRun {
+        ScriptRun {
+            status: std::process::ExitStatus::default(),
+            failed: false,
+            opened: true,
+            finished: true,
+            reboot: false,
+            summary: Some("2 of 2 steps".into()),
+            next_steps: next_steps.iter().map(|item| item.to_string()).collect(),
+        }
+    }
+
+    /// A watch on `gamma` through `gcloud` that gives up after 3 probes.
+    fn quick_watch<'a>(gcloud: &'a Gcloud<'a>, entry: &'a SavedInstance) -> ScriptWatch<'a> {
+        ScriptWatch {
+            gcloud,
+            script: LabScript::Update,
+            nickname: "gamma",
+            entry,
+            wait: create::SshWait {
+                attempts: 3,
+                delay: std::time::Duration::ZERO,
+                limit: std::time::Duration::from_secs(60),
+            },
+        }
+    }
+
+    /// Offer the reboot after `run` on `instance`, phase 2 past the single
+    /// counted one, with `answer` as the user's answer; the question asked,
+    /// if any, the result, and the lines shown.
+    fn offer(
+        instance: &RebootingInstance,
+        run: &ScriptRun,
+        old_boot: Option<&str>,
+        answer: bool,
+    ) -> (Option<String>, anyhow::Result<bool>, Vec<String>) {
+        let gcloud = Gcloud::new("gcloud", instance);
+        let entry = gamma_entry();
+        let watch = ScriptWatch {
+            gcloud: &gcloud,
+            script: LabScript::Update,
+            nickname: "gamma",
+            entry: &entry,
+            wait: create::SshWait {
+                attempts: 3,
+                delay: std::time::Duration::ZERO,
+                limit: std::time::Duration::from_secs(60),
+            },
+        };
+        let mut asked = None;
+        let (result, transcript) = ui::capture(|| {
+            watch.reboot_on_request(&phases(1, false), 2, run, old_boot, |question| {
+                asked = Some(question.to_string());
+                Ok(answer)
+            })
+        });
+        let lines = transcript
+            .lines()
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect();
+        (asked, result, lines)
+    }
+
     #[test]
-    fn a_hidden_lab_spinner_never_starts() {
-        let mut spinner = LabSpinner::new("[1/1] lab update".into(), false);
-        spinner.update("updating hpds");
+    fn a_yes_reboots_the_instance_and_waits_for_its_new_boot() {
+        let instance = RebootingInstance::new(&[OLD_BOOT, NEW_BOOT]);
+        let run = finished_update(&["set your git identity", PENDING]);
+        let (asked, result, lines) = offer(&instance, &run, Some(OLD_BOOT), true);
+        assert_eq!(
+            asked.as_deref(),
+            Some("Reboot `gamma` now to finish the system updates?")
+        );
+        assert!(result.unwrap());
+        assert_eq!(
+            lines,
+            [
+                "  reboot           connecting over ssh",
+                "✓ reboot           back up"
+            ]
+        );
+        assert_eq!(
+            instance.commands(),
+            [
+                remote::REBOOT_COMMAND,
+                remote::BOOT_ID_COMMAND,
+                remote::BOOT_ID_COMMAND
+            ]
+        );
+        assert_eq!(
+            run.next_steps_block(true),
+            ["    on the instance:", "      - set your git identity"]
+        );
+    }
+
+    #[test]
+    fn a_no_leaves_the_instance_and_its_pending_reboot_alone() {
+        let instance = RebootingInstance::new(&[NEW_BOOT]);
+        let run = finished_update(&[PENDING]);
+        let (asked, result, lines) = offer(&instance, &run, Some(OLD_BOOT), false);
+        assert!(asked.is_some());
+        assert!(!result.unwrap());
+        assert!(lines.is_empty(), "{lines:?}");
+        assert!(instance.commands().is_empty());
+    }
+
+    #[test]
+    fn without_a_pending_reboot_or_a_known_boot_nothing_is_asked() {
+        let instance = RebootingInstance::new(&[NEW_BOOT]);
+        for (run, boot) in [
+            (finished_update(&["set your git identity"]), Some(OLD_BOOT)),
+            (finished_update(&[]), Some(OLD_BOOT)),
+            (finished_update(&[PENDING]), None),
+        ] {
+            let (asked, result, lines) = offer(&instance, &run, boot, true);
+            assert_eq!(asked, None);
+            assert!(!result.unwrap());
+            assert!(lines.is_empty(), "{lines:?}");
+        }
+        let mut failed = finished_update(&[PENDING]);
+        failed.failed = true;
+        let (asked, result, _) = offer(&instance, &failed, Some(OLD_BOOT), true);
+        assert_eq!(asked, None);
+        assert!(!result.unwrap());
+        assert!(instance.commands().is_empty());
+    }
+
+    #[test]
+    fn a_reboot_that_never_comes_back_after_a_yes_is_an_error() {
+        let instance = RebootingInstance::new(&[OLD_BOOT]);
+        let run = finished_update(&[PENDING]);
+        let (_, result, lines) = offer(&instance, &run, Some(OLD_BOOT), true);
+        let err = result.unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "`gamma` did not come back from its reboot after 3 tries; the update itself finished"
+        );
+        assert_eq!(
+            crate::ui::hint_of(&err).as_deref(),
+            Some("give it a few more minutes, then connect with `hpds gcp ssh gamma`")
+        );
+        assert_eq!(
+            lines,
+            ["  reboot           connecting over ssh", "✗ reboot"]
+        );
+        assert_eq!(
+            run.next_steps_block(false),
+            [
+                "    on the instance:".to_string(),
+                format!("      - {PENDING}")
+            ]
+        );
+    }
+
+    #[test]
+    fn a_refused_reboot_quotes_the_instance_and_is_not_watched() {
+        let mut instance = RebootingInstance::new(&[NEW_BOOT]);
+        instance.reboot.stderr = "sudo: a password is required\n".into();
+        let run = finished_update(&[PENDING]);
+        let (_, result, lines) = offer(&instance, &run, Some(OLD_BOOT), true);
+        let err = result.unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(
+            chain.starts_with("could not reboot `gamma`; the update itself finished"),
+            "{chain}"
+        );
+        assert!(chain.contains("sudo: a password is required"), "{chain}");
+        assert_eq!(
+            lines,
+            ["  reboot           connecting over ssh", "✗ reboot"]
+        );
+        assert_eq!(instance.commands(), [remote::REBOOT_COMMAND]);
+    }
+
+    #[test]
+    fn the_reboot_command_runs_without_a_spinner() {
+        let instance = RebootingInstance::new(&[OLD_BOOT, NEW_BOOT]);
+        let run = finished_update(&[PENDING]);
+        let (_, result, _) = offer(&instance, &run, Some(OLD_BOOT), true);
+        assert!(result.unwrap());
+        let spinners = instance.spinners.lock().unwrap().clone();
+        assert_eq!(
+            spinners.first(),
+            Some(&None),
+            "a spinner would draw over a passphrase prompt; spinners were {spinners:?}"
+        );
+        assert_eq!(
+            spinners[1..],
+            [
+                Some("reboot           waiting for the reboot".to_string()),
+                Some("reboot           waiting for the reboot, try 2 of 3".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn the_reboot_offer_defaults_to_no() {
+        // Checked when the tests compile: a default of yes fails the build.
+        const { assert!(!OFFER_REBOOT_DEFAULT) };
+    }
+
+    /// Finish an update run on `instance` with `answer` as the answer to the
+    /// reboot offer: the result, the next steps held for an error, and the
+    /// lines shown.
+    fn finish_update(
+        instance: &RebootingInstance,
+        run: &ScriptRun,
+        answer: bool,
+    ) -> (anyhow::Result<()>, Vec<String>, Vec<String>) {
+        let gcloud = Gcloud::new("gcloud", instance);
+        let entry = gamma_entry();
+        let tail = UpdateTail {
+            watch: quick_watch(&gcloud, &entry),
+            phases: phases(1, true),
+            number: 1,
+            brought_up: false,
+        };
+        let mut held = Vec::new();
+        let (result, transcript) =
+            ui::capture(|| tail.finish(run, Some(OLD_BOOT), &mut held, |_| Ok(answer)));
+        let lines = transcript
+            .lines()
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect();
+        (result, held, lines)
+    }
+
+    #[test]
+    fn a_confirmed_reboot_after_an_update_drops_the_steps_it_did() {
+        let instance = RebootingInstance::new(&[OLD_BOOT, NEW_BOOT]);
+        let run = finished_update(&["set your git identity", PENDING]);
+        let (result, held, lines) = finish_update(&instance, &run, true);
+        result.unwrap();
+        let left = ["    on the instance:", "      - set your git identity"];
+        assert_eq!(held, left);
+        assert_eq!(
+            lines,
+            [
+                "✓ update software  2 of 2 steps",
+                "  reboot           connecting over ssh",
+                "✓ reboot           back up",
+                "",
+                "✓ updated `gamma`",
+                "    connect    hpds gcp ssh gamma",
+                "    setup log  ~/hpds-setup.log on the instance",
+                left[0],
+                left[1],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_declined_reboot_after_an_update_keeps_every_step() {
+        let instance = RebootingInstance::new(&[NEW_BOOT]);
+        let run = finished_update(&["set your git identity", PENDING]);
+        let (result, held, lines) = finish_update(&instance, &run, false);
+        result.unwrap();
+        let kept = [
+            "    on the instance:".to_string(),
+            "      - set your git identity".to_string(),
+            format!("      - {PENDING}"),
+        ];
+        assert_eq!(held, kept);
+        assert!(lines.ends_with(&kept), "{lines:?}");
+        assert!(
+            !lines.iter().any(|line| line.contains("reboot  ")),
+            "{lines:?}"
+        );
+        assert!(instance.commands().is_empty());
+    }
+
+    #[test]
+    fn a_reboot_that_times_out_after_an_update_keeps_every_step() {
+        let instance = RebootingInstance::new(&[OLD_BOOT]);
+        let run = finished_update(&["set your git identity", PENDING]);
+        let (result, held, lines) = finish_update(&instance, &run, true);
+        assert!(result.is_err());
+        assert_eq!(
+            held,
+            [
+                "    on the instance:".to_string(),
+                "      - set your git identity".to_string(),
+                format!("      - {PENDING}"),
+            ]
+        );
+        assert_eq!(lines.last().map(String::as_str), Some("✗ reboot"));
+    }
+
+    /// The prefill and explanation one ask of a question was given.
+    type Asked = (Option<String>, Option<String>);
+
+    /// Ask the instance name question with `answers` typed in turn: the
+    /// accepted value, each prefill and explanation the prompt was given,
+    /// and the lines shown.
+    fn ask_with_answers<T>(
+        guidance: Option<&str>,
+        answers: &[&str],
+        check: impl Fn(&str) -> anyhow::Result<T>,
+    ) -> (T, Vec<Asked>, Vec<String>) {
+        let mut answers = answers.iter();
+        let mut asked = Vec::new();
+        let (value, transcript) = ui::capture(|| {
+            keep_asking(
+                "Question",
+                Some("suggested"),
+                "The explanation.",
+                guidance,
+                check,
+                |_, prefill, explanation| {
+                    asked.push((prefill.map(str::to_string), explanation.map(str::to_string)));
+                    Ok(answers.next().unwrap().to_string())
+                },
+            )
+        });
+        let lines = transcript
+            .lines()
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect();
+        (value.unwrap(), asked, lines)
+    }
+
+    #[test]
+    fn a_refused_instance_name_shows_the_naming_rules_worded_for_the_prompt() {
+        let (name, asked, lines) = ask_with_answers(
+            Some(create::INSTANCE_NAME_RULES),
+            &["my-box-", "my-box"],
+            |raw| create::validate_instance_name("the instance name", raw),
+        );
+        assert_eq!(name, "my-box");
+        assert_eq!(
+            asked,
+            [
+                (Some("suggested".into()), Some("The explanation.".into())),
+                (Some("my-box-".into()), None),
+            ]
+        );
+        assert_eq!(
+            lines,
+            [
+                "warning: the instance name \"my-box-\" must not end with a hyphen".to_string(),
+                format!("hint: {}", create::INSTANCE_NAME_RULES),
+            ]
+        );
+        for rule in ["lowercase letter", "63", "do not end with a hyphen"] {
+            assert!(lines[1].contains(rule), "{rule}: {lines:?}");
+        }
+        assert!(
+            !lines.iter().any(|line| line.contains("--instance")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_machine_type_says_how_to_list_the_zones_types() {
+        let guidance = create::machine_type_guidance("us-west1-c");
+        let (machine, _, lines) =
+            ask_with_answers(Some(&guidance), &["E2", "e2-standard-4"], |raw| {
+                create::validate_machine_type("the machine type", raw)
+            });
+        assert_eq!(machine, "e2-standard-4");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(
+            lines[1].contains("`gcloud compute machine-types list --zones us-west1-c`"),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("--machine-type")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_refused_answer_without_guidance_shows_only_the_warning() {
+        let (size, _, lines) = ask_with_answers(None, &["5", "50"], |raw| {
+            create::parse_disk_size(raw)
+                .map_err(|reason| anyhow::anyhow!("the disk size {raw:?} {reason}"))
+        });
+        assert_eq!(size, 50);
+        assert_eq!(
+            lines,
+            ["warning: the disk size \"5\" must be a whole number of GB from 10 to 65536"]
+        );
+    }
+
+    #[test]
+    fn a_quiet_lab_spinner_never_starts() {
+        let mut spinner = LabSpinner::new(phases(1, true), 1, UPDATE_SOFTWARE);
+        spinner.update("starting");
         assert_eq!(ui::active_spinner_message(), None);
     }
 
@@ -1897,10 +2722,69 @@ mod tests {
 
     #[test]
     fn setup_opens_its_questions_with_one_line() {
-        let full =
-            Some("A few questions about the new instance. Press Enter to keep the suggestion.");
+        let full = Some(
+            "A few questions about the new instance. Press Enter to keep each suggested answer, or edit it.",
+        );
         assert_eq!(setup_intro(true, true), full);
         assert_eq!(setup_intro(false, true), full);
+    }
+
+    #[test]
+    fn a_re_asked_question_offers_the_suggestion_again_after_an_empty_answer() {
+        assert_eq!(
+            next_prefill(Some("us-west1-c"), "").as_deref(),
+            Some("us-west1-c")
+        );
+        assert_eq!(
+            next_prefill(Some("us-west1-c"), "   ").as_deref(),
+            Some("us-west1-c")
+        );
+        assert_eq!(next_prefill(None, ""), None);
+    }
+
+    #[test]
+    fn a_re_asked_question_keeps_a_refused_answer_for_editing() {
+        assert_eq!(
+            next_prefill(Some("gamma"), "Gamma_Box").as_deref(),
+            Some("Gamma_Box")
+        );
+        assert_eq!(next_prefill(None, "My-VM").as_deref(), Some("My-VM"));
+    }
+
+    #[test]
+    fn the_ready_block_lists_where_things_are_in_aligned_rows() {
+        let rows = crate::gcp::layout::key_values(&ready_rows("gamma"), false);
+        assert_eq!(
+            rows,
+            [
+                "    RStudio      http://localhost:8787",
+                "    code-server  http://localhost:8080",
+                "    connect      hpds gcp ssh gamma",
+                "    stop         hpds gcp stop gamma",
+                "    setup log    ~/hpds-setup.log on the instance",
+            ]
+        );
+        let quoted = ready_rows("my box");
+        assert!(
+            quoted
+                .iter()
+                .any(|(_, value)| value == "hpds gcp ssh 'my box'")
+        );
+    }
+
+    #[test]
+    fn the_update_block_says_how_the_reboot_went_when_there_was_one() {
+        let rows = crate::gcp::layout::key_values(&update_rows("alpha", Some(BACK_UP)), false);
+        assert_eq!(
+            rows,
+            [
+                "    reboot     back up",
+                "    connect    hpds gcp ssh alpha",
+                "    setup log  ~/hpds-setup.log on the instance",
+            ]
+        );
+        let rows = update_rows("alpha", None);
+        assert!(rows.iter().all(|(key, _)| *key != "reboot"), "{rows:?}");
     }
 
     #[test]

@@ -124,8 +124,8 @@ pub enum Command {
     /// Manage lab GCP VM instances by nickname
     ///
     /// Saves short nicknames for the lab's Google Cloud VM instances.
-    /// `setup` creates a new instance, saves it, and runs the lab setup on
-    /// it; `add` picks an existing project and instance through `gcloud`
+    /// `setup` creates a new instance, saves it, and installs the lab
+    /// software on it; `add` picks an existing project and instance through `gcloud`
     /// and saves it; `remove` forgets a saved nickname without touching the
     /// VM. `list`
     /// shows each saved instance's status, `start` and `stop` change it,
