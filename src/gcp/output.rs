@@ -247,7 +247,9 @@ pub(crate) struct Shown {
 /// lines indented under the phase; the opening line and the closing tally
 /// are styled; `Next steps:` becomes one `on the instance:` heading over
 /// its items; blank lines and the reboot notice (which the reboot phase
-/// reports) show nothing; and everything else passes through unchanged.
+/// reports) show nothing; and everything else passes through unchanged,
+/// dimmed when colors are on, except a failed step's indented error
+/// detail, which is never dimmed.
 #[derive(Debug)]
 pub(crate) struct RemoteRender {
     use_color: bool,
@@ -265,6 +267,9 @@ pub(crate) struct RemoteRender {
     in_next_steps: bool,
     /// Whether the `on the instance:` heading has been shown.
     heading_shown: bool,
+    /// Whether the last recognized line was a failed step, whose indented
+    /// error detail follows it.
+    after_failure: bool,
 }
 
 impl RemoteRender {
@@ -280,12 +285,14 @@ impl RemoteRender {
             tallied: false,
             in_next_steps: false,
             heading_shown: false,
+            after_failure: false,
         }
     }
 
     /// The lines to show for the next `line` of remote output.
     pub(crate) fn line(&mut self, line: &str) -> Vec<Shown> {
         let kind = classify(line);
+        let after_failure = std::mem::take(&mut self.after_failure);
         if self.in_next_steps {
             if let RemoteLine::Bullet(item) = kind {
                 return vec![essential(format!("{INDENT}  - {item}"))];
@@ -343,6 +350,14 @@ impl RemoteRender {
                     essential: !all,
                 }]
             }
+            RemoteLine::Bullet(_) | RemoteLine::Other(_)
+                if after_failure && line.starts_with(char::is_whitespace) =>
+            {
+                // A failed step's error detail stays as bright as the
+                // step line above it.
+                self.after_failure = true;
+                vec![essential(line.to_string())]
+            }
             RemoteLine::Bullet(_) | RemoteLine::Other(_) => {
                 vec![essential(paint(PASSTHROUGH_STYLE, line, self.use_color))]
             }
@@ -352,6 +367,7 @@ impl RemoteRender {
     /// The `✓`/`✗` line for a step called `title` that ended.
     fn result(&mut self, title: &str, ok: bool) -> Shown {
         self.failed |= !ok;
+        self.after_failure = !ok;
         Shown {
             text: format!("{INDENT}{} {title}", mark(ok, self.use_color)),
             essential: !ok,
@@ -407,10 +423,23 @@ impl StderrFilter {
 }
 
 /// Whether a line of gcloud's stderr says something beyond gcloud's own
-/// progress.
+/// progress. gcloud never indents its chatter, so the line is matched as it
+/// came: an indented line is someone else's, such as the lab script's
+/// quoted output.
 fn worth_showing(line: &str) -> bool {
-    let trimmed = line.trim();
-    !trimmed.is_empty() && !is_gcloud_chatter(trimmed) && !is_ssh_exit_report(trimmed)
+    !line.trim().is_empty()
+        && !is_gcloud_chatter(line)
+        && !is_ssh_exit_report(line)
+        && !is_iap_tunnel_notice(line)
+}
+
+/// Whether `line` continues gcloud's `WARNING:` that the IAP tunnel would
+/// be faster with NumPy installed, which it prints on every IAP connection.
+fn is_iap_tunnel_notice(line: &str) -> bool {
+    line.starts_with("To increase the performance of the tunnel, consider installing NumPy")
+        || line.starts_with(
+            "please see https://cloud.google.com/iap/docs/using-tcp-forwarding#increasing_the_tcp_upload_bandwidth",
+        )
 }
 
 #[cfg(test)]

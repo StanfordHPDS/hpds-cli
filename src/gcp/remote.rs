@@ -186,9 +186,13 @@ pub(crate) fn script_command(script: LabScript) -> String {
     )
 }
 
-/// `gcloud compute ssh` for `entry`, running [`script_command`].
+/// `gcloud compute ssh` for `entry`, running [`script_command`]. `--quiet`
+/// keeps gcloud from asking anything on a stderr hpds reads through a
+/// pipe; like the probe, it creates a missing ssh key without a
+/// passphrase.
 pub(crate) fn script_args(script: LabScript, entry: &SavedInstance) -> Vec<String> {
     let mut args = command(&["compute", "ssh"], entry);
+    args.push("--quiet".into());
     args.push("--command".into());
     args.push(script_command(script));
     args
@@ -277,8 +281,29 @@ pub(crate) fn script_failure(
 /// reported a failed step, which the output already showed; `rebooting`
 /// says whether the script is rebooting the instance.
 pub(crate) fn steps_failed(script: LabScript, nickname: &str, rebooting: bool) -> anyhow::Error {
-    let _ = (script, nickname, rebooting);
-    anyhow::anyhow!("not yet")
+    let nick = shell_word(nickname);
+    let noun = script.noun();
+    let next = match script {
+        LabScript::Update => format!("rerun `hpds gcp update {nick}`"),
+        LabScript::Setup => format!("finish the setup with `hpds gcp update {nick}`"),
+    };
+    let check_log =
+        format!("check {SETUP_LOG} on the instance (connect with `hpds gcp ssh {nick}`)");
+    let hint = if rebooting {
+        format!("wait a minute or two for it to come back, {check_log}, then {next}")
+    } else {
+        format!("{check_log}, then {next}")
+    };
+    let rebooting = if rebooting {
+        ", and the script is rebooting the instance"
+    } else {
+        ""
+    };
+    Err::<(), _>(anyhow::anyhow!(
+        "the {noun} of `{nickname}` did not finish: a step failed on the instance (marked ✗ above){rebooting}"
+    ))
+    .hint(hint)
+    .unwrap_err()
 }
 
 /// What gcloud says about a saved instance.
@@ -532,14 +557,14 @@ pub(crate) fn power_failure_hint(
         // offers it again, and `hpds gcp start` resumes a suspended
         // instance.
         (Power::Resume, Some(action @ (Action::Ssh | Action::Update))) => format!(
-            "see gcloud's message above, then retry with `hpds gcp {} {nick}`, which offers the resume again",
+            "fix what gcloud reports, then retry with `hpds gcp {} {nick}`, which offers the resume again",
             action.subcommand()
         ),
         (Power::Resume, Some(Action::Start) | None) => {
-            format!("see gcloud's message above, then retry with `hpds gcp start {nick}`")
+            format!("fix what gcloud reports, then retry with `hpds gcp start {nick}`")
         }
         (Power::Start | Power::Stop, _) => format!(
-            "see gcloud's message above, then retry with `hpds gcp {} {nick}`",
+            "fix what gcloud reports, then retry with `hpds gcp {} {nick}`",
             power.verb()
         ),
     }

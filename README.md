@@ -299,7 +299,7 @@ It asks for the project (from a list you can filter by typing), the instance nam
 Each question explains itself below the prompt, and pressing Enter keeps the suggested answer.
 It then shows a short summary of the new instance and asks before creating it, since the instance is billed until you stop or delete it.
 Once the instance exists, hpds saves it, waits until it accepts ssh connections, and runs the lab's setup script on it.
-The run is shown as four numbered phases (create instance, wait for ssh, lab setup, reboot), each with a spinner while it runs and a ✓ or ✗ when it ends, and the setup script's own steps appear under the lab setup phase as they finish:
+The run is shown as four numbered phases (create instance, wait for ssh, lab setup, reboot), each ending with a ✓ or ✗; a spinner shows progress while hpds waits on gcloud or the instance, and the setup script's own steps appear under the lab setup phase as they finish:
 
 ```console
 $ hpds gcp setup
@@ -313,7 +313,7 @@ Outside an interactive terminal, `--project`, `--instance`, and `--yes` (or `--p
 The setup script takes several minutes, and its full log is `~/hpds-setup.log` on the instance.
 When the system updates need it, the script reboots the instance at the end; connect with `hpds gcp ssh` a minute or two later.
 gcloud's own output is shown only when something fails, quoted in the error; `--quiet` hides the phases and the steps that succeeded but still shows failures and the instance's next steps.
-If the setup does not finish, the instance is still saved: look at the log, then finish the setup with `hpds gcp update`.
+If the setup does not finish, or one of its steps fails, the instance is still saved and hpds exits with an error: look at the log, then finish the setup with `hpds gcp update`.
 
 `hpds gcp add` saves an instance that already exists.
 It asks which project and instance to save, with a list you can filter by typing, then asks for a nickname, offering the instance name:

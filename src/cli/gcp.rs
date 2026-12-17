@@ -623,7 +623,14 @@ fn update(args: UpdateArgs) -> anyhow::Result<()> {
         LabScript::Update,
         &nickname,
         &entry,
-    )?;
+    );
+    let run = match run {
+        Ok(run) => run,
+        Err(err) => {
+            phases.done(number, LAB_UPDATE, false);
+            return Err(err);
+        }
+    };
     if !run.status.success() {
         phases.done(number, LAB_UPDATE, false);
         return Err(remote::script_failure(
@@ -634,6 +641,9 @@ fn update(args: UpdateArgs) -> anyhow::Result<()> {
         ));
     }
     phases.done(number, LAB_UPDATE, !run.failed);
+    if run.failed {
+        return Err(remote::steps_failed(LabScript::Update, &nickname, false));
+    }
     ui::success(&format!("updated `{nickname}` ({entry})"));
     ui::println(&format!(
         "the full log is in {} on the instance; if a reboot is pending, the instance's next steps above say so",
@@ -710,7 +720,14 @@ impl LabSpinner {
 
     /// Show `progress` beside the label, starting the spinner if needed.
     fn update(&mut self, progress: &str) {
-        let _ = (progress, &self.label, self.show, &self.spinner);
+        if !self.show {
+            return;
+        }
+        let message = format!("{}: {progress}", self.label);
+        match &self.spinner {
+            Some(spinner) => spinner.set_message(message),
+            None => self.spinner = Some(ui::spinner(message)),
+        }
     }
 }
 
@@ -759,7 +776,7 @@ fn run_lab_script(
         remote::SETUP_LOG
     ));
     let mut render = RemoteRender::new(waiting, phases.use_color);
-    let spinner = (!phases.quiet).then(|| ui::spinner(format!("{label}: {}", render.progress())));
+    let mut spinner = LabSpinner::new(label, !phases.quiet);
     let mut lines = LineSplitter::default();
     let mut complaints = StderrFilter::default();
     let mut watch = RebootWatch::default();
@@ -771,9 +788,7 @@ fn run_lab_script(
             for line in lines.feed(chunk) {
                 render.line(&line).into_iter().for_each(show_remote);
             }
-            if let Some(spinner) = &spinner {
-                spinner.set_message(format!("{label}: {}", render.progress()));
-            }
+            spinner.update(&render.progress());
         }
         Pipe::Stderr => {
             for line in complaints.feed(chunk) {
@@ -979,7 +994,13 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
     ));
 
     wait_for_ssh(&gcloud, &phases, &nickname, &entry)?;
-    let run = run_lab_script(&gcloud, &phases, 3, LabScript::Setup, &nickname, &entry)?;
+    let run = match run_lab_script(&gcloud, &phases, 3, LabScript::Setup, &nickname, &entry) {
+        Ok(run) => run,
+        Err(err) => {
+            phases.done(3, LAB_SETUP, false);
+            return Err(err);
+        }
+    };
     let end = match create::setup_outcome(run.status.code(), run.reboot, &nickname) {
         Ok(end) => {
             phases.done(3, LAB_SETUP, !run.failed);
@@ -991,6 +1012,14 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
         }
     };
     reboot_phase(&phases, 4, end, &nickname);
+    // The failed steps are on screen already; the error says how to finish.
+    if run.failed {
+        return Err(remote::steps_failed(
+            LabScript::Setup,
+            &nickname,
+            end != SetupEnd::Finished,
+        ));
+    }
 
     let nick = shell_word(&nickname);
     ui::success(&format!("set up `{nickname}` ({entry})"));
