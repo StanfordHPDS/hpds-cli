@@ -383,6 +383,11 @@ impl RemoteRender {
         }
     }
 
+    /// Whether the run's opening line arrived.
+    pub(crate) fn opened(&self) -> bool {
+        self.total.is_some()
+    }
+
     /// Whether the run's closing tally arrived.
     pub(crate) fn tallied(&self) -> bool {
         self.tallied

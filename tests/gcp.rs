@@ -1945,10 +1945,7 @@ fn setup_plan_describes_a_known_machine_type() {
 fn setup_that_reboots_the_instance_waits_for_it_and_says_it_is_ready() {
     let env = setup();
     setup_gamma(&env)
-        .env(
-            "GCLOUD_SSH_OUTPUT",
-            "Installing hpds... done\n\nRebooting to finish the system updates. Reconnect in a minute or two.",
-        )
+        .env("GCLOUD_SSH_OUTPUT", CUT_BY_REBOOT)
         .env("GCLOUD_SSH_EXIT", "255")
         .env("GCLOUD_BOOT_IDS", format!("{OLD_BOOT} {NEW_BOOT}"))
         .env("GCLOUD_LOG", "hpds-setup-log-succeeded.txt")

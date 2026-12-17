@@ -689,6 +689,11 @@ fn update(args: UpdateArgs) -> anyhow::Result<()> {
         }
     };
     if !watched {
+        // Without a watch, only the output can say how the steps ended.
+        if end != SetupEnd::Finished && !run.failed && !run.finished {
+            phases.done(number, LAB_UPDATE, false);
+            return Err(verdict::cut_short_error(LabScript::Update, &nickname));
+        }
         phases.done(number, LAB_UPDATE, !run.failed);
         if run.failed {
             return Err(remote::steps_failed(
@@ -720,7 +725,7 @@ fn update(args: UpdateArgs) -> anyhow::Result<()> {
 }
 
 /// Probe `entry` over ssh once before `hpds gcp update` runs its script,
-/// under a spinner beside phase `number`, to learn whether it accepts ssh
+/// announced under phase `number`, to learn whether it accepts ssh
 /// and which boot it is on (see [`remote::probe_args`]).
 fn probe_before_update(
     gcloud: &Gcloud<'_>,
@@ -731,18 +736,15 @@ fn probe_before_update(
 ) -> anyhow::Result<crate::install::CommandOutput> {
     let probe = remote::probe_args(entry, !cfg!(windows));
     let probe: Vec<&str> = probe.iter().map(String::as_str).collect();
-    let spinner = (!phases.quiet).then(|| {
-        ui::spinner(format!(
-            "{}: connecting to `{nickname}`",
-            phases.label(number, LAB_UPDATE)
-        ))
-    });
-    let output = gcloud.run(&probe).hint(format!(
+    // A plain line, not a spinner: ssh may ask for the key's passphrase.
+    ui::println(&format!(
+        "{}: connecting to `{nickname}` over ssh",
+        phases.label(number, LAB_UPDATE)
+    ));
+    gcloud.run(&probe).hint(format!(
         "check that the Google Cloud CLI works with `gcloud --version`, then rerun `hpds gcp update {}`",
         shell_word(nickname)
-    ));
-    drop(spinner);
-    output
+    ))
 }
 
 /// A lab script run on an instance, for following it through the reboot
@@ -758,7 +760,7 @@ impl ScriptWatch<'_> {
     /// Wait for the instance to come back from the reboot `run` announced,
     /// probing it over ssh until it answers from a boot other than
     /// `old_boot`, then decide how `run` ended from its output and, unless
-    /// that showed a failure, the setup log on the instance (see
+    /// that showed a failure or never opened, the setup log on the instance (see
     /// [`verdict::decide`]). A spinner reading `label: ...` shows meanwhile,
     /// unless `quiet`. The error says the instance did not come back in
     /// time (see [`create::ssh_wait`]), or that gcloud could not run.
@@ -807,6 +809,12 @@ impl ScriptWatch<'_> {
         }
         if run.failed {
             return Ok(Verdict::Failed(Vec::new()));
+        }
+        // Without this run's opening line in the output, the last run in
+        // the log may be an earlier one.
+        if !run.opened {
+            drop(spinner);
+            return Ok(verdict::decide(run.failed, run.finished, None));
         }
         if let Some(spinner) = &spinner {
             spinner.set_message(format!(
@@ -920,6 +928,8 @@ struct ScriptRun {
     status: std::process::ExitStatus,
     /// Whether the remote output reported a failed step.
     failed: bool,
+    /// Whether the run's opening line appeared in its output.
+    opened: bool,
     /// Whether the run reported its end: a zero exit status, or the
     /// closing tally in its output.
     finished: bool,
@@ -982,6 +992,7 @@ fn run_lab_script(
     Ok(ScriptRun {
         status,
         failed: render.failed(),
+        opened: render.opened(),
         finished: status.success() || render.tallied(),
         reboot: watch.seen(),
     })

@@ -206,7 +206,7 @@ pub(crate) const BOOT_ID_COMMAND: &str = "cat /proc/sys/kernel/random/boot_id";
 /// The command that prints the lines of the setup log that tell how its
 /// runs went: each run's opening line, its step lines, and its tally, the
 /// last 400 of them. A missing log prints nothing.
-pub(crate) const LOG_COMMAND: &str = "grep -E '^(hpds setup --profile |\\[[0-9]+/[0-9]+\\] |All [0-9]+ step|[0-9]+ of [0-9]+ step)' ~/hpds-setup.log | tail -n 400";
+pub(crate) const LOG_COMMAND: &str = "grep -a -E '^(hpds setup --profile |\\[[0-9]+/[0-9]+\\] |All [0-9]+ step|[0-9]+ of [0-9]+ step)' ~/hpds-setup.log | tail -n 400";
 
 /// `gcloud compute ssh` for `entry` running [`LOG_COMMAND`], with
 /// `--quiet` so gcloud asks nothing.

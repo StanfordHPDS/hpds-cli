@@ -97,10 +97,11 @@ pub(crate) enum Verdict {
 }
 
 /// The verdict of a run whose output showed a failure when
-/// `stream_failed`, and finished (a zero exit or a tally with no failures)
-/// when `stream_finished`, given what its log says, if it could be read
-/// (see [`log_verdict`]). A failure the output showed stands; otherwise the
-/// log wins over output a reboot may have cut short.
+/// `stream_failed`, and finished (a zero exit or its closing tally) when
+/// `stream_finished`, given what its log says, if it could be read (see
+/// [`log_verdict`]). A failure the output showed stands, and a failure or
+/// success in the log wins. A log without a tally leaves the run
+/// unconfirmed only when its output was cut short too.
 pub(crate) fn decide(
     stream_failed: bool,
     stream_finished: bool,
@@ -110,6 +111,7 @@ pub(crate) fn decide(
         Some(LogVerdict::Failed { failed, .. }) => Verdict::Failed(failed),
         _ if stream_failed => Verdict::Failed(Vec::new()),
         Some(LogVerdict::Succeeded) => Verdict::Succeeded,
+        Some(LogVerdict::Unfinished) if stream_finished => Verdict::Succeeded,
         Some(LogVerdict::Unfinished) => Verdict::Unconfirmed,
         None if stream_finished => Verdict::Succeeded,
         None => Verdict::Unconfirmed,
@@ -176,22 +178,48 @@ pub(crate) fn verdict_error(
 }
 
 /// The error for `nickname`, whose `script` run announced a reboot, when
-/// it had not come back after `attempts` probes.
+/// it had not come back after `attempts` probes. `step_failed` says whether
+/// the run's output already showed a failed step.
 pub(crate) fn reboot_timeout_error(
     script: LabScript,
     nickname: &str,
     attempts: u32,
     step_failed: bool,
 ) -> anyhow::Error {
-    let _ = step_failed;
+    let noun = script.noun();
     let (check_log, next) = log_and_next(script, nickname);
     let tries = if attempts == 1 { "try" } else { "tries" };
+    let late = format!("`{nickname}` did not come back from its reboot after {attempts} {tries}");
+    let (message, then) = if step_failed {
+        (
+            format!(
+                "the {noun} of `{nickname}` did not finish: a step failed on the instance \
+                 (marked ✗ above), and {late}"
+            ),
+            next,
+        )
+    } else {
+        (late, format!("{next} if the {noun} did not finish"))
+    };
+    Err::<(), _>(anyhow::anyhow!(message))
+        .hint(format!(
+            "give it a few more minutes, {check_log}, then {then}"
+        ))
+        .unwrap_err()
+}
+
+/// The error for a run of `script` on `nickname` whose output a reboot cut
+/// short of saying how its steps ended, when the reboot is not watched.
+pub(crate) fn cut_short_error(script: LabScript, nickname: &str) -> anyhow::Error {
+    let noun = script.noun();
+    let (check_log, next) = log_and_next(script, nickname);
     Err::<(), _>(anyhow::anyhow!(
-        "`{nickname}` did not come back from its reboot after {attempts} {tries}"
+        "could not confirm that the {noun} of `{nickname}` finished: the reboot closed the \
+         connection before its output showed how its steps ended"
     ))
     .hint(format!(
-        "give it a few more minutes, {check_log}, then {next} if the {} did not finish",
-        script.noun()
+        "wait a minute or two for it to come back, {check_log}, and if the {noun} did not \
+         finish, {next}"
     ))
     .unwrap_err()
 }
