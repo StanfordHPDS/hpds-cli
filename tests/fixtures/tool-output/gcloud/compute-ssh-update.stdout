@@ -1,0 +1,7 @@
+Updating hpds... done
+hpds setup --profile server: 2 steps. Full log: /home/alice-example/hpds-setup.log
+[1/2] system updates (apt upgrade) ✓
+[2/2] Quarto ✓
+All 2 steps succeeded. Details: /home/alice-example/hpds-setup.log
+Next steps:
+  - a reboot is pending to finish the system updates; run `sudo reboot` when convenient

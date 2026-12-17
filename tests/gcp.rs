@@ -15,11 +15,13 @@
 //! `GCLOUD_POWER_FAIL`. `instances create` copies the registry as it stands
 //! to `$GCLOUD_SHIM_LOG.at-create`, then appends `GCLOUD_SIDE_ENTRY` to it
 //! (standing in for an `hpds gcp add` while the create ran), and exits
-//! with `GCLOUD_CREATE_EXIT`. The ssh probe (`compute ssh ... --command
+//! with `GCLOUD_CREATE_EXIT`, printing gcloud's recorded create output when
+//! it succeeds and a warning and an error when it fails. The ssh probe (`compute ssh ... --command
 //! true`) fails with 255 and the recorded output of a refused connection
 //! for its first `GCLOUD_PROBE_FAILS` runs. Any other `compute ssh` prints
-//! `GCLOUD_SSH_OUTPUT` and exits with `GCLOUD_SSH_EXIT`, or is killed by
-//! SIGTERM when `GCLOUD_SSH_SIGNAL` is set.
+//! `GCLOUD_SSH_OUTPUT` on stdout and `GCLOUD_SSH_STDERR` on stderr and
+//! exits with `GCLOUD_SSH_EXIT`, or is killed by SIGTERM when
+//! `GCLOUD_SSH_SIGNAL` is set.
 //! `HPDS_CONFIG_DIR` points at a temp dir so the
 //! registry never touches the developer's config.
 //!
@@ -69,9 +71,12 @@ case "$1 $2 $3" in
       printf '%s\n' "$GCLOUD_SIDE_ENTRY" >> "$HPDS_CONFIG_DIR/gcp.toml"
     fi
     if [ "${GCLOUD_CREATE_EXIT:-0}" != 0 ]; then
+      echo "WARNING: You have selected a disk size of under [200GB]." >&2
       echo "ERROR: (gcloud.compute.instances.create) Could not fetch resource: quota exceeded" >&2
       exit "$GCLOUD_CREATE_EXIT"
     fi
+    cat "$GCLOUD_FIXTURES/instances-create.stdout"
+    cat "$GCLOUD_FIXTURES/instances-create.stderr" >&2
     exit 0
     ;;
   "compute instances start" | "compute instances stop" | "compute instances resume")
@@ -98,6 +103,9 @@ case "$1 $2" in
     esac
     if [ -n "$GCLOUD_SSH_OUTPUT" ]; then
       printf '%s\n' "$GCLOUD_SSH_OUTPUT"
+    fi
+    if [ -n "$GCLOUD_SSH_STDERR" ]; then
+      printf '%s\n' "$GCLOUD_SSH_STDERR" >&2
     fi
     if [ -n "$GCLOUD_SSH_SIGNAL" ]; then
       kill -TERM $$
@@ -1582,7 +1590,8 @@ fn setup_creates_the_instance_saves_it_waits_for_ssh_and_runs_the_lab_setup() {
         .env("GCLOUD_SSH_OUTPUT", "Installing hpds... done")
         .assert()
         .success()
-        .stdout(predicate::str::contains("Installing hpds... done"))
+        .stdout(predicate::str::contains("  ✓ Installing hpds\n"))
+        .stdout(predicate::str::contains("Installing hpds... done").not())
         .stdout(predicate::str::contains("hpds gcp ssh gamma"))
         .stdout(predicate::str::contains("http://localhost:8787"))
         .stdout(predicate::str::contains("hpds gcp stop gamma"));
@@ -1721,7 +1730,12 @@ fn a_failed_create_saves_nothing_and_runs_nothing_more() {
         .env("GCLOUD_CREATE_EXIT", "1")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("quota exceeded"))
+        .stdout(predicate::str::contains("[1/4] create instance ✗"))
+        .stdout(predicate::str::contains("[2/4]").not())
+        .stderr(predicate::str::contains(
+            "caused by: Could not fetch resource: quota exceeded",
+        ))
+        .stderr(predicate::str::contains("WARNING").not())
         .stderr(predicate::str::contains("could not create `gamma-box`"))
         .stderr(predicate::str::contains("hint:"))
         .stderr(predicate::str::contains("hpds gcp setup"));
@@ -2216,4 +2230,293 @@ fn add_and_remove_keep_comments_and_unknown_keys_in_the_registry() {
         assert!(text.contains(kept), "{kept}: text was:\n{text}");
     }
     assert!(!text.contains("beta"), "text was:\n{text}");
+}
+
+/// The recorded fixture `name`, as the remote output the shim prints.
+fn fixture(name: &str) -> String {
+    fs::read_to_string(fixtures().join(name)).expect("read fixture")
+}
+
+/// stdout and stderr of a finished run, as text.
+fn texts(output: &std::process::Output) -> (String, String) {
+    (
+        String::from_utf8(output.stdout.clone()).unwrap(),
+        String::from_utf8(output.stderr.clone()).unwrap(),
+    )
+}
+
+/// Where `needle` starts in `haystack`, failing the test when it is
+/// missing.
+fn at(haystack: &str, needle: &str) -> usize {
+    haystack
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle:?} is missing from:\n{haystack}"))
+}
+
+#[test]
+fn setup_hides_the_create_output_when_the_create_succeeds() {
+    let env = setup();
+    let output = setup_gamma(&env).output().unwrap();
+    assert!(output.status.success());
+    let (stdout, stderr) = texts(&output);
+    for text in [&stdout, &stderr] {
+        assert!(!text.contains("Created ["), "output was:\n{text}");
+        assert!(!text.contains("MACHINE_TYPE"), "output was:\n{text}");
+    }
+}
+
+#[test]
+fn a_failed_create_quotes_gcloud_after_the_error() {
+    let env = setup();
+    let output = setup_gamma(&env)
+        .env("GCLOUD_CREATE_EXIT", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (_, stderr) = texts(&output);
+    assert!(
+        at(&stderr, "error: could not create `gamma-box`") < at(&stderr, "quota exceeded"),
+        "stderr was:\n{stderr}"
+    );
+    assert!(stderr.contains("hint:"), "stderr was:\n{stderr}");
+}
+
+#[test]
+fn setup_shows_its_four_phases_in_order() {
+    let env = setup();
+    let output = setup_gamma(&env)
+        .env("GCLOUD_SSH_OUTPUT", fixture("compute-ssh-update.stdout"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let (stdout, _) = texts(&output);
+    let create = at(&stdout, "[1/4] create instance ✓\n");
+    let ssh = at(&stdout, "[2/4] wait for ssh ✓\n");
+    let lab = at(&stdout, "[3/4] lab setup ✓\n");
+    let reboot = at(&stdout, "[4/4] reboot not needed ✓\n");
+    assert!(
+        create < ssh && ssh < lab && lab < reboot,
+        "stdout was:\n{stdout}"
+    );
+    assert!(
+        at(&stdout, "if this is interrupted") < create,
+        "stdout was:\n{stdout}"
+    );
+}
+
+#[test]
+fn setup_re_renders_the_remote_steps_under_the_lab_setup_phase() {
+    let env = setup();
+    let output = setup_gamma(&env)
+        .env("GCLOUD_SSH_OUTPUT", fixture("compute-ssh-setup.stdout"))
+        .env("GCLOUD_SSH_EXIT", "255")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let (stdout, _) = texts(&output);
+    for expected in [
+        "Downloading the lab setup helpers\n",
+        "  ✓ Updating the package lists\n",
+        "  ✓ Installing hpds\n",
+        "  hpds setup: 4 steps; full log: /home/alice-example/hpds-setup.log\n",
+        "  ✓ system updates (apt upgrade)\n",
+        "  ✓ R (rig)\n",
+        "  ✗ git defaults\n",
+        "        user.name is not set; set it with `git config --global user.name \"Your Name\"`\n",
+        "  ✓ Quarto\n",
+        "  3 of 4 steps succeeded. Details: /home/alice-example/hpds-setup.log\n",
+        "  on the instance:\n    - set your git identity with `git config --global user.email you@example.org`\n    - log out and back in so the docker group membership takes effect\n",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "{expected:?}; stdout was:\n{stdout}"
+        );
+    }
+    for raw in [
+        "[1/4] system updates (apt upgrade) ✓",
+        "Installing hpds... done",
+        "Next steps:",
+        "hpds setup --profile server:",
+    ] {
+        assert!(!stdout.contains(raw), "{raw:?}; stdout was:\n{stdout}");
+    }
+    let lab = at(&stdout, "[3/4] lab setup ✗\n");
+    assert!(at(&stdout, "  ✓ Quarto\n") < lab, "stdout was:\n{stdout}");
+    assert!(
+        lab < at(&stdout, "[4/4] reboot ✓\n"),
+        "stdout was:\n{stdout}"
+    );
+}
+
+#[test]
+fn setup_filters_gcloud_chatter_but_keeps_real_complaints_on_stderr() {
+    let env = setup();
+    let output = setup_gamma(&env)
+        .env("GCLOUD_SSH_STDERR", fixture("compute-ssh-script.stderr"))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let (stdout, stderr) = texts(&output);
+    assert!(
+        stderr.contains(
+            "Last lines of output:\n  E: Unable to locate package example-missing-package\n"
+        ),
+        "stderr was:\n{stderr}"
+    );
+    for chatter in [
+        "Updating project ssh metadata",
+        "Waiting for SSH key to propagate",
+        "Permanently added",
+    ] {
+        assert!(
+            !stderr.contains(chatter),
+            "{chatter}; stderr was:\n{stderr}"
+        );
+        assert!(
+            !stdout.contains(chatter),
+            "{chatter}; stdout was:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn setup_that_needs_no_reboot_says_so_in_the_last_phase() {
+    let env = setup();
+    setup_gamma(&env)
+        .env("GCLOUD_SSH_OUTPUT", "Installing hpds... done")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[4/4] reboot not needed ✓"))
+        .stdout(predicate::str::contains("rebooting").not());
+}
+
+#[test]
+fn setup_that_reboots_marks_the_reboot_phase_done() {
+    let env = setup();
+    setup_gamma(&env)
+        .env(
+            "GCLOUD_SSH_OUTPUT",
+            "Installing hpds... done\n\nRebooting to finish the system updates. Reconnect in a minute or two.",
+        )
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("[4/4] reboot ✓"))
+        .stdout(predicate::str::contains("give it a minute or two"))
+        .stdout(predicate::str::contains("Reconnect in a minute or two").not());
+}
+
+#[test]
+fn a_failed_setup_script_marks_the_lab_setup_phase_failed() {
+    let env = setup();
+    setup_gamma(&env)
+        .env("GCLOUD_SSH_EXIT", "1")
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("[3/4] lab setup ✗"))
+        .stdout(predicate::str::contains("[4/4]").not());
+}
+
+#[test]
+fn setup_with_quiet_hides_phases_and_successes_but_keeps_failures() {
+    let env = setup();
+    let output = setup_gamma(&env)
+        .arg("--quiet")
+        .env("GCLOUD_SSH_OUTPUT", fixture("compute-ssh-setup.stdout"))
+        .env("GCLOUD_SSH_STDERR", fixture("compute-ssh-script.stderr"))
+        .env("GCLOUD_SSH_EXIT", "255")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let (stdout, stderr) = texts(&output);
+    for hidden in [
+        "[1/4] create instance",
+        "[2/4] wait for ssh",
+        "[4/4] reboot",
+        "  ✓ Installing hpds",
+        "  ✓ system updates (apt upgrade)",
+        "  hpds setup: 4 steps",
+    ] {
+        assert!(
+            !stdout.contains(hidden),
+            "{hidden:?}; stdout was:\n{stdout}"
+        );
+    }
+    for shown in [
+        "  ✗ git defaults\n",
+        "        user.name is not set",
+        "  3 of 4 steps succeeded.",
+        "  on the instance:\n",
+        "Downloading the lab setup helpers\n",
+    ] {
+        assert!(stdout.contains(shown), "{shown:?}; stdout was:\n{stdout}");
+    }
+    assert!(
+        stderr.contains("  E: Unable to locate package example-missing-package"),
+        "stderr was:\n{stderr}"
+    );
+}
+
+#[test]
+fn update_shows_its_phase_and_re_renders_the_remote_steps() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    let output = hpds(&env)
+        .env("GCLOUD_SSH_OUTPUT", fixture("compute-ssh-update.stdout"))
+        .env("GCLOUD_SSH_STDERR", fixture("compute-ssh-script.stderr"))
+        .args(["gcp", "update", "alpha"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let (stdout, stderr) = texts(&output);
+    for expected in [
+        "  ✓ Updating hpds\n",
+        "  ✓ system updates (apt upgrade)\n",
+        "  All 2 steps succeeded. Details: /home/alice-example/hpds-setup.log\n",
+        "  on the instance:\n    - a reboot is pending",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "{expected:?}; stdout was:\n{stdout}"
+        );
+    }
+    assert!(
+        at(&stdout, "  ✓ Quarto\n") < at(&stdout, "[1/1] lab update ✓\n"),
+        "stdout was:\n{stdout}"
+    );
+    assert!(!stdout.contains("Next steps:"), "stdout was:\n{stdout}");
+    assert!(
+        !stderr.contains("Updating project ssh metadata"),
+        "stderr was:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("  E: Unable to locate package example-missing-package"),
+        "stderr was:\n{stderr}"
+    );
+}
+
+#[test]
+fn a_failed_update_marks_its_phase_failed() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .env("GCLOUD_SSH_EXIT", "1")
+        .args(["gcp", "update", "alpha"])
+        .assert()
+        .failure()
+        .stdout(predicate::str::contains("[1/1] lab update ✗"));
+}
+
+#[test]
+fn update_with_quiet_hides_its_phase_line() {
+    let env = setup();
+    write_registry(&env, TWO_ENTRIES);
+    hpds(&env)
+        .arg("--quiet")
+        .env("GCLOUD_SSH_OUTPUT", fixture("compute-ssh-update.stdout"))
+        .args(["gcp", "update", "alpha"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("lab update").not())
+        .stdout(predicate::str::contains("✓").not())
+        .stdout(predicate::str::contains("  on the instance:"));
 }

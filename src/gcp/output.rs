@@ -1,0 +1,699 @@
+//! How `hpds gcp setup` and `hpds gcp update` show their progress: the
+//! numbered phase lines, and the remote lab script's output re-rendered
+//! line by line. The remote runs `hpds setup --profile server` through a
+//! pipe, so its output arrives uncolored and only as each step finishes;
+//! here it is split into lines, classified, and rendered with checks and
+//! crosses, while lines hpds does not recognize pass through unchanged so
+//! an older or newer remote hpds still reads well. gcloud's stderr is
+//! filtered line by line, dropping its own progress chatter. Everything
+//! here is pure; the command layer runs gcloud and prints.
+
+use crate::ui::{ERROR_STYLE, SUCCESS_STYLE, WARN_STYLE, paint};
+
+use super::create::{REBOOT_NOTICE, is_gcloud_chatter, is_ssh_exit_report};
+
+/// The style of the remote run's opening line.
+pub(crate) const HEADER_STYLE: anstyle::Style = anstyle::Style::new().bold();
+
+/// The style of remote lines hpds passes through unchanged.
+pub(crate) const PASSTHROUGH_STYLE: anstyle::Style = anstyle::Style::new().dimmed();
+
+/// How far the remote run's lines are indented under their phase line.
+const INDENT: &str = "  ";
+
+/// `[n/total] title`: the label of phase `number` (counting from 1).
+pub(crate) fn phase_label(number: usize, total: usize, title: &str) -> String {
+    let _ = (number, total, title);
+    todo!()
+}
+
+/// The line that closes phase `number`: its label followed by a `✓` when
+/// `ok`, else a `✗`, green or red with `use_color`.
+pub(crate) fn phase_line(
+    number: usize,
+    total: usize,
+    title: &str,
+    ok: bool,
+    use_color: bool,
+) -> String {
+    let _ = (number, total, title, ok, use_color);
+    todo!()
+}
+
+/// Splits a stream of bytes into lines as the chunks arrive, holding a
+/// partial line until its end comes. Lines lose their `\n` or `\r\n` and
+/// are decoded as lossy UTF-8.
+#[derive(Debug, Default)]
+pub(crate) struct LineSplitter {
+    pending: Vec<u8>,
+}
+
+impl LineSplitter {
+    /// The lines `chunk` completes, in order.
+    pub(crate) fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
+        let _ = (chunk, &self.pending);
+        todo!()
+    }
+
+    /// The partial line left at the end of the stream, if any.
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        todo!()
+    }
+}
+
+/// What one line of the remote lab script's output is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RemoteLine<'a> {
+    /// `hpds setup --profile server: N steps. Full log: <path>`.
+    Header {
+        /// How many steps the run has.
+        steps: usize,
+        /// Where the run's log is on the instance, if it has one.
+        log: Option<&'a str>,
+    },
+    /// `[i/N] title ✓` or `[i/N] title ✗`: one step of `hpds setup` ended.
+    Step {
+        /// The step's title.
+        title: &'a str,
+        /// Whether it succeeded.
+        ok: bool,
+    },
+    /// `<label>... done` or `<label>... failed`: one of the lab script's
+    /// own steps ended.
+    Labeled {
+        /// What the step did, such as `Installing hpds`.
+        label: &'a str,
+        /// Whether it succeeded.
+        ok: bool,
+    },
+    /// `All N steps succeeded. ...` or `k of N steps succeeded. ...`.
+    Tally {
+        /// How many steps succeeded.
+        succeeded: usize,
+        /// How many steps ran.
+        total: usize,
+    },
+    /// `Next steps:`, which opens a list of `  - ` items.
+    NextSteps,
+    /// `  - item`: an item of a list, with the item's text.
+    Bullet(&'a str),
+    /// The lab script's notice that it is rebooting the instance.
+    Reboot,
+    /// An empty or blank line.
+    Blank,
+    /// Anything else.
+    Other(&'a str),
+}
+
+/// What kind of line `line` (without its line ending) of the remote
+/// output is.
+pub(crate) fn classify(line: &str) -> RemoteLine<'_> {
+    let _ = line;
+    todo!()
+}
+
+/// One line to show for the remote output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Shown {
+    /// The text, styled when colors are on.
+    pub text: String,
+    /// Whether the line still shows under `--quiet`: failures, lines hpds
+    /// does not recognize, and the instance's next steps.
+    pub essential: bool,
+}
+
+/// Re-renders the remote lab script's output one line at a time, and keeps
+/// count of the steps that have ended for the progress message.
+#[derive(Debug)]
+pub(crate) struct RemoteRender {
+    use_color: bool,
+    /// The progress message until the run's opening line arrives.
+    waiting: String,
+    /// How many steps the run has, once its opening line arrived.
+    total: Option<usize>,
+    /// How many steps have ended so far.
+    done: usize,
+    /// Whether a step failed or the tally counted a failure.
+    failed: bool,
+    /// Whether the closing tally arrived.
+    tallied: bool,
+    /// Whether the lines now arriving are the items of `Next steps:`.
+    in_next_steps: bool,
+    /// Whether the `on the instance:` heading has been shown.
+    heading_shown: bool,
+}
+
+impl RemoteRender {
+    /// A renderer whose progress reads `waiting` until the run's opening
+    /// line arrives, styling its lines when `use_color`.
+    pub(crate) fn new(waiting: &str, use_color: bool) -> Self {
+        RemoteRender {
+            use_color,
+            waiting: waiting.to_string(),
+            total: None,
+            done: 0,
+            failed: false,
+            tallied: false,
+            in_next_steps: false,
+            heading_shown: false,
+        }
+    }
+
+    /// The lines to show for the next `line` of remote output.
+    pub(crate) fn line(&mut self, line: &str) -> Vec<Shown> {
+        let _ = (line, INDENT, HEADER_STYLE, PASSTHROUGH_STYLE);
+        let _ = (
+            ERROR_STYLE,
+            SUCCESS_STYLE,
+            WARN_STYLE,
+            paint(HEADER_STYLE, "", false),
+        );
+        todo!()
+    }
+
+    /// How far the run has got, for the spinner beside the phase.
+    pub(crate) fn progress(&self) -> String {
+        todo!()
+    }
+
+    /// Whether a step failed, or the tally counted a failure.
+    pub(crate) fn failed(&self) -> bool {
+        todo!()
+    }
+}
+
+/// Filters gcloud's stderr line by line, dropping gcloud's own progress
+/// and warnings and its closing report that ssh exited with an error, so
+/// the lines left are real complaints.
+#[derive(Debug, Default)]
+pub(crate) struct StderrFilter {
+    lines: LineSplitter,
+}
+
+impl StderrFilter {
+    /// The lines `chunk` completes that are worth showing.
+    pub(crate) fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
+        let _ = (chunk, &self.lines, REBOOT_NOTICE);
+        let _ = (is_gcloud_chatter, is_ssh_exit_report);
+        todo!()
+    }
+
+    /// The partial line left at the end of the stream, if it is worth
+    /// showing.
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        todo!()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `text` without its ANSI SGR sequences.
+    fn strip_ansi(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for c in chars.by_ref() {
+                    if c == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    fn shown(text: &str, essential: bool) -> Shown {
+        Shown {
+            text: text.to_string(),
+            essential,
+        }
+    }
+
+    /// Every line of `lines` through one plain renderer, flattened.
+    fn render_all(lines: &[&str]) -> Vec<Shown> {
+        let mut render = RemoteRender::new("installing hpds", false);
+        lines.iter().flat_map(|line| render.line(line)).collect()
+    }
+
+    const LOG: &str = "/home/alice-example/hpds-setup.log";
+
+    #[test]
+    fn phases_are_numbered_from_one() {
+        assert_eq!(
+            phase_label(1, 4, "create instance"),
+            "[1/4] create instance"
+        );
+        assert_eq!(phase_label(4, 4, "reboot"), "[4/4] reboot");
+    }
+
+    #[test]
+    fn a_phase_ends_with_a_check_or_a_cross() {
+        assert_eq!(
+            phase_line(2, 4, "wait for ssh", true, false),
+            "[2/4] wait for ssh ✓"
+        );
+        assert_eq!(
+            phase_line(1, 4, "create instance", false, false),
+            "[1/4] create instance ✗"
+        );
+    }
+
+    #[test]
+    fn phase_marks_are_green_and_red_only_with_color() {
+        let ok = phase_line(3, 4, "lab setup", true, true);
+        assert!(ok.contains(&paint(SUCCESS_STYLE, "✓", true)), "{ok:?}");
+        assert_eq!(strip_ansi(&ok), "[3/4] lab setup ✓");
+        let failed = phase_line(3, 4, "lab setup", false, true);
+        assert!(
+            failed.contains(&paint(ERROR_STYLE, "✗", true)),
+            "{failed:?}"
+        );
+        assert_eq!(strip_ansi(&failed), "[3/4] lab setup ✗");
+    }
+
+    #[test]
+    fn lines_split_across_chunks_come_out_whole() {
+        let mut lines = LineSplitter::default();
+        assert!(lines.feed(b"Installing hp").is_empty());
+        assert_eq!(
+            lines.feed(b"ds... done\n[1/2] R "),
+            ["Installing hpds... done"]
+        );
+        assert_eq!(lines.feed(b"(rig) \xe2\x9c"), Vec::<String>::new());
+        assert_eq!(lines.feed(b"\x93\nlast"), ["[1/2] R (rig) ✓"]);
+        assert_eq!(lines.finish().as_deref(), Some("last"));
+        assert_eq!(lines.finish(), None);
+    }
+
+    #[test]
+    fn crlf_line_endings_are_removed() {
+        let mut lines = LineSplitter::default();
+        assert_eq!(lines.feed(b"one\r\ntwo\r"), ["one"]);
+        assert_eq!(lines.feed(b"\n\r\n"), ["two", ""]);
+        assert_eq!(lines.finish(), None);
+    }
+
+    #[test]
+    fn every_byte_split_gives_the_same_lines() {
+        let text = "Installing hpds... done\r\n[1/2] R (rig) ✓\nAll 2 steps succeeded.\n";
+        for split in 0..text.len() {
+            let (first, second) = text.as_bytes().split_at(split);
+            let mut lines = LineSplitter::default();
+            let mut got = lines.feed(first);
+            got.extend(lines.feed(second));
+            assert_eq!(
+                got,
+                [
+                    "Installing hpds... done",
+                    "[1/2] R (rig) ✓",
+                    "All 2 steps succeeded."
+                ],
+                "split at {split}"
+            );
+            assert_eq!(lines.finish(), None);
+        }
+    }
+
+    #[test]
+    fn the_remote_header_gives_the_step_count_and_log() {
+        assert_eq!(
+            classify(&format!(
+                "hpds setup --profile server: 16 steps. Full log: {LOG}"
+            )),
+            RemoteLine::Header {
+                steps: 16,
+                log: Some(LOG)
+            }
+        );
+        assert_eq!(
+            classify("hpds setup --profile server: 1 step. No log file."),
+            RemoteLine::Header {
+                steps: 1,
+                log: None
+            }
+        );
+    }
+
+    #[test]
+    fn remote_step_lines_are_recognized() {
+        assert_eq!(
+            classify("[1/16] system updates (apt upgrade) ✓"),
+            RemoteLine::Step {
+                title: "system updates (apt upgrade)",
+                ok: true
+            }
+        );
+        assert_eq!(
+            classify("[12/16] git defaults ✗"),
+            RemoteLine::Step {
+                title: "git defaults",
+                ok: false
+            }
+        );
+    }
+
+    #[test]
+    fn lab_script_labels_are_recognized() {
+        assert_eq!(
+            classify("Installing hpds... done"),
+            RemoteLine::Labeled {
+                label: "Installing hpds",
+                ok: true
+            }
+        );
+        assert_eq!(
+            classify("Updating hpds... failed"),
+            RemoteLine::Labeled {
+                label: "Updating hpds",
+                ok: false
+            }
+        );
+    }
+
+    #[test]
+    fn tallies_are_recognized() {
+        assert_eq!(
+            classify(&format!("All 16 steps succeeded. Details: {LOG}")),
+            RemoteLine::Tally {
+                succeeded: 16,
+                total: 16
+            }
+        );
+        assert_eq!(
+            classify("15 of 16 steps succeeded."),
+            RemoteLine::Tally {
+                succeeded: 15,
+                total: 16
+            }
+        );
+        assert_eq!(
+            classify("All 1 step succeeded."),
+            RemoteLine::Tally {
+                succeeded: 1,
+                total: 1
+            }
+        );
+    }
+
+    #[test]
+    fn next_steps_reboots_and_blanks_are_recognized() {
+        assert_eq!(classify("Next steps:"), RemoteLine::NextSteps);
+        assert_eq!(
+            classify("  - run `gh auth login`"),
+            RemoteLine::Bullet("run `gh auth login`")
+        );
+        assert_eq!(
+            classify("Rebooting to finish the system updates. Reconnect in a minute or two."),
+            RemoteLine::Reboot
+        );
+        assert_eq!(classify(""), RemoteLine::Blank);
+        assert_eq!(classify("   "), RemoteLine::Blank);
+    }
+
+    #[test]
+    fn unknown_lines_are_other() {
+        for line in [
+            "        user.name is not set",
+            "Downloading the hpds installer",
+            "[x/16] not a step ✓",
+            "hpds setup --profile server: many steps.",
+            "Some of the steps succeeded.",
+            "... done",
+        ] {
+            assert_eq!(classify(line), RemoteLine::Other(line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn remote_lines_are_re_rendered_under_the_phase() {
+        let header = format!("hpds setup --profile server: 3 steps. Full log: {LOG}");
+        let tally = format!("2 of 3 steps succeeded. Details: {LOG}");
+        assert_eq!(
+            render_all(&[
+                "Installing hpds... done",
+                &header,
+                "[1/3] system updates (apt upgrade) ✓",
+                "[2/3] git defaults ✗",
+                "        user.name is not set",
+                "[3/3] Quarto ✓",
+                &tally,
+            ]),
+            [
+                shown("  ✓ Installing hpds", false),
+                shown(&format!("  hpds setup: 3 steps; full log: {LOG}"), false),
+                shown("  ✓ system updates (apt upgrade)", false),
+                shown("  ✗ git defaults", true),
+                shown("        user.name is not set", true),
+                shown("  ✓ Quarto", false),
+                shown(&format!("  2 of 3 steps succeeded. Details: {LOG}"), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_header_without_a_log_says_only_the_count() {
+        assert_eq!(
+            render_all(&["hpds setup --profile server: 1 step. No log file."]),
+            [shown("  hpds setup: 1 step", false)]
+        );
+    }
+
+    #[test]
+    fn a_full_tally_is_not_essential_and_a_failed_label_is() {
+        assert_eq!(
+            render_all(&["All 2 steps succeeded.", "Updating hpds... failed"]),
+            [
+                shown("  All 2 steps succeeded.", false),
+                shown("  ✗ Updating hpds", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn next_steps_show_under_one_heading() {
+        assert_eq!(
+            render_all(&[
+                "Next steps:",
+                "  - run `gh auth login`",
+                "  - log out and back in",
+                "",
+                "Next steps:",
+                "  - reboot later",
+            ]),
+            [
+                shown("  on the instance:", true),
+                shown("    - run `gh auth login`", true),
+                shown("    - log out and back in", true),
+                shown("    - reboot later", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bullet_outside_next_steps_passes_through() {
+        assert_eq!(
+            render_all(&["  - not a next step"]),
+            [shown("  - not a next step", true)]
+        );
+        assert_eq!(
+            render_all(&["Next steps:", "  - one", "Other text", "  - two"]),
+            [
+                shown("  on the instance:", true),
+                shown("    - one", true),
+                shown("Other text", true),
+                shown("  - two", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn blank_lines_and_the_reboot_notice_show_nothing() {
+        assert!(
+            render_all(&[
+                "",
+                "Rebooting to finish the system updates. Reconnect in a minute or two.",
+            ])
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn unknown_lines_pass_through_unchanged() {
+        for line in ["Downloading the hpds installer", "  E: boom", "[x] odd ✓"] {
+            assert_eq!(render_all(&[line]), [shown(line, true)], "{line:?}");
+        }
+    }
+
+    #[test]
+    fn colors_style_marks_tallies_and_passthrough() {
+        let mut render = RemoteRender::new("installing hpds", true);
+        let lines: Vec<Shown> = [
+            "hpds setup --profile server: 2 steps.",
+            "[1/2] R (rig) ✓",
+            "[2/2] Quarto ✗",
+            "1 of 2 steps succeeded.",
+            "All 2 steps succeeded.",
+            "0 of 2 steps succeeded.",
+            "odd line",
+        ]
+        .iter()
+        .flat_map(|line| render.line(line))
+        .collect();
+        let texts: Vec<&str> = lines.iter().map(|line| line.text.as_str()).collect();
+        assert!(
+            texts[0].contains(&paint(HEADER_STYLE, "hpds setup", true)),
+            "{texts:?}"
+        );
+        assert!(
+            texts[1].contains(&paint(SUCCESS_STYLE, "✓", true)),
+            "{texts:?}"
+        );
+        assert!(
+            texts[2].contains(&paint(ERROR_STYLE, "✗", true)),
+            "{texts:?}"
+        );
+        assert!(
+            texts[3].contains(&paint(WARN_STYLE, "1 of 2 steps succeeded.", true)),
+            "{texts:?}"
+        );
+        assert!(
+            texts[4].contains(&paint(SUCCESS_STYLE, "All 2 steps succeeded.", true)),
+            "{texts:?}"
+        );
+        assert!(
+            texts[5].contains(&paint(ERROR_STYLE, "0 of 2 steps succeeded.", true)),
+            "{texts:?}"
+        );
+        assert_eq!(texts[6], paint(PASSTHROUGH_STYLE, "odd line", true));
+        let plain: Vec<String> = texts.iter().map(|text| strip_ansi(text)).collect();
+        assert_eq!(
+            plain,
+            [
+                "  hpds setup: 2 steps",
+                "  ✓ R (rig)",
+                "  ✗ Quarto",
+                "  1 of 2 steps succeeded.",
+                "  All 2 steps succeeded.",
+                "  0 of 2 steps succeeded.",
+                "odd line",
+            ]
+        );
+    }
+
+    #[test]
+    fn without_color_nothing_is_styled() {
+        let lines = render_all(&[
+            "hpds setup --profile server: 2 steps.",
+            "[1/2] R (rig) ✓",
+            "[2/2] Quarto ✗",
+            "1 of 2 steps succeeded.",
+            "odd line",
+        ]);
+        for line in lines {
+            assert!(!line.text.contains('\x1b'), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn progress_counts_the_steps_that_ended() {
+        let mut render = RemoteRender::new("installing hpds", false);
+        assert_eq!(render.progress(), "installing hpds");
+        render.line("Installing hpds... done");
+        assert_eq!(render.progress(), "installing hpds");
+        render.line("hpds setup --profile server: 16 steps.");
+        assert_eq!(render.progress(), "0 of 16 steps done");
+        render.line("[1/16] system updates (apt upgrade) ✓");
+        render.line("[2/16] R (rig) ✓");
+        render.line("        an error line");
+        render.line("[3/16] Quarto ✗");
+        assert_eq!(render.progress(), "3 of 16 steps done");
+        render.line("2 of 16 steps succeeded.");
+        assert_eq!(render.progress(), "finishing up");
+    }
+
+    #[test]
+    fn progress_of_a_one_step_run_is_singular() {
+        let mut render = RemoteRender::new("updating hpds", false);
+        render.line("hpds setup --profile server: 1 step.");
+        assert_eq!(render.progress(), "0 of 1 step done");
+    }
+
+    #[test]
+    fn failures_are_remembered() {
+        for failing in [
+            "[2/3] git defaults ✗",
+            "Installing hpds... failed",
+            "2 of 3 steps succeeded.",
+        ] {
+            let mut render = RemoteRender::new("installing hpds", false);
+            render.line("[1/3] R (rig) ✓");
+            assert!(!render.failed());
+            render.line(failing);
+            render.line("All 3 steps succeeded.");
+            assert!(render.failed(), "{failing}");
+        }
+        let mut render = RemoteRender::new("installing hpds", false);
+        render.line("Installing hpds... done");
+        render.line("All 3 steps succeeded.");
+        assert!(!render.failed());
+    }
+
+    #[test]
+    fn gcloud_chatter_is_dropped_from_stderr() {
+        let mut filter = StderrFilter::default();
+        let kept = filter.feed(
+            b"Updating project ssh metadata...done.\n\
+              Waiting for SSH key to propagate.\n\
+              Warning: Permanently added 'compute.1' (ED25519) to the list of known hosts.\n\
+              \n\
+              Last lines of output:\n\
+              \x20 E: Unable to locate package nope\n\
+              ERROR: (gcloud.compute.ssh) [/usr/bin/ssh] exited with return code [1].\n",
+        );
+        assert_eq!(
+            kept,
+            [
+                "Last lines of output:",
+                "  E: Unable to locate package nope"
+            ]
+        );
+        assert_eq!(filter.finish(), None);
+    }
+
+    #[test]
+    fn real_complaints_survive_the_stderr_filter() {
+        let mut filter = StderrFilter::default();
+        assert_eq!(
+            filter.feed(b"ssh: connect to host 203.0.113.10 port 22: Connection refused\r\n"),
+            ["ssh: connect to host 203.0.113.10 port 22: Connection refused"]
+        );
+        assert_eq!(
+            filter.feed(b"ERROR: (gcloud.compute.start-iap-tunnel) Error while connecting.\n"),
+            ["ERROR: (gcloud.compute.start-iap-tunnel) Error while connecting."]
+        );
+    }
+
+    #[test]
+    fn the_stderr_filter_joins_partial_lines() {
+        let mut filter = StderrFilter::default();
+        assert!(filter.feed(b"Updating project ssh ").is_empty());
+        assert!(
+            filter
+                .feed(b"metadata...done.\nbash: line 1: cur")
+                .is_empty()
+        );
+        assert_eq!(
+            filter.feed(b"l: command not found\nWARNING: x"),
+            ["bash: line 1: curl: command not found"]
+        );
+        assert_eq!(filter.finish(), None);
+        let mut filter = StderrFilter::default();
+        assert!(filter.feed(b"partial complaint").is_empty());
+        assert_eq!(filter.finish().as_deref(), Some("partial complaint"));
+    }
+}

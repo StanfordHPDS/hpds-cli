@@ -1,0 +1,15 @@
+Downloading the lab setup helpers
+Updating the package lists... done
+Installing hpds... done
+hpds setup --profile server: 4 steps. Full log: /home/alice-example/hpds-setup.log
+[1/4] system updates (apt upgrade) ✓
+[2/4] R (rig) ✓
+[3/4] git defaults ✗
+        user.name is not set; set it with `git config --global user.name "Your Name"`
+[4/4] Quarto ✓
+3 of 4 steps succeeded. Details: /home/alice-example/hpds-setup.log
+Next steps:
+  - set your git identity with `git config --global user.email you@example.org`
+  - log out and back in so the docker group membership takes effect
+
+Rebooting to finish the system updates. Reconnect in a minute or two.

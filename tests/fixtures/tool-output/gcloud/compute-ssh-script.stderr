@@ -1,0 +1,5 @@
+Updating project ssh metadata...done.
+Waiting for SSH key to propagate.
+Warning: Permanently added 'compute.4815162342' (ED25519) to the list of known hosts.
+Last lines of output:
+  E: Unable to locate package example-missing-package

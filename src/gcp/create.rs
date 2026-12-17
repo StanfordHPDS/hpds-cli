@@ -560,7 +560,8 @@ pub(crate) fn missing_answers(
 /// with the failure `code`, or by a signal when `code` is `None`. Nothing
 /// is saved before the create succeeds; an interrupted create may still
 /// finish on GCP's side, so its hint says how to check and save it.
-pub(crate) fn create_failure(new: &NewInstance, code: Option<i32>) -> anyhow::Error {
+pub(crate) fn create_failure(new: &NewInstance, code: Option<i32>, stderr: &str) -> anyhow::Error {
+    let _ = stderr;
     let how = match code {
         Some(code) => format!("exited with status {code}"),
         None => "was interrupted".to_string(),
@@ -592,7 +593,7 @@ pub(crate) fn create_failure(new: &NewInstance, code: Option<i32>) -> anyhow::Er
 
 /// Whether `line` of a failed `gcloud compute ssh` is gcloud's own
 /// progress or a warning rather than what went wrong.
-fn is_gcloud_chatter(line: &str) -> bool {
+pub(crate) fn is_gcloud_chatter(line: &str) -> bool {
     const PREFIXES: [&str; 7] = [
         "Updating project ssh metadata",
         "Updating instance ssh metadata",
@@ -607,7 +608,7 @@ fn is_gcloud_chatter(line: &str) -> bool {
 
 /// Whether `line` is gcloud's closing report that ssh failed, which says
 /// only that ssh exited with an error.
-fn is_ssh_exit_report(line: &str) -> bool {
+pub(crate) fn is_ssh_exit_report(line: &str) -> bool {
     line.starts_with("ERROR: (gcloud.compute.ssh)") && line.contains("exited with return code")
 }
 
@@ -1049,16 +1050,35 @@ mod tests {
 
     #[test]
     fn a_failed_create_saved_nothing_and_says_to_rerun_setup() {
-        let out = render_error(&create_failure(&gamma(), Some(1)), false);
+        let out = render_error(&create_failure(&gamma(), Some(1), QUOTA), false);
         assert!(out.contains("gamma-box"), "out was: {out}");
         assert!(out.contains("status 1"), "out was: {out}");
         assert!(out.contains("nothing was saved"), "out was: {out}");
         assert!(out.contains("hpds gcp setup"), "out was: {out}");
     }
 
+    const QUOTA: &str = "WARNING: You have selected a disk size of under [200GB].\n\
+        ERROR: (gcloud.compute.instances.create) Could not fetch resource:\n \
+        - Quota 'CPUS' exceeded.  Limit: 8.0 in region us-west1.\n";
+
+    #[test]
+    fn a_failed_create_quotes_gcloud_complaint() {
+        let out = render_error(&create_failure(&gamma(), Some(1), QUOTA), false);
+        assert!(
+            out.contains("caused by: Could not fetch resource:\n"),
+            "out was: {out}"
+        );
+        assert!(
+            out.contains("- Quota 'CPUS' exceeded.  Limit: 8.0 in region us-west1."),
+            "out was: {out}"
+        );
+        assert!(!out.contains("WARNING"), "out was: {out}");
+        assert!(!out.contains("message above"), "out was: {out}");
+    }
+
     #[test]
     fn an_interrupted_create_says_how_to_check_and_save_it() {
-        let out = render_error(&create_failure(&gamma(), None), false);
+        let out = render_error(&create_failure(&gamma(), None, ""), false);
         assert!(out.contains("interrupted"), "out was: {out}");
         assert!(
             out.contains("gcloud compute instances list --project example-lab-analysis"),
@@ -1242,13 +1262,26 @@ mod tests {
             assert!(!help.is_empty());
             assert!(!help.contains('\n'), "help was: {help}");
         }
-        for rule in ["lowercase letters, digits, and hyphens", "letter", "63"] {
+        for rule in [
+            "lowercase letters, digits, and hyphens",
+            "letter",
+            "63",
+            "does not end with a hyphen",
+        ] {
             assert!(
                 INSTANCE_NAME_HELP.contains(rule),
                 "{rule}: {INSTANCE_NAME_HELP}"
             );
         }
         assert!(INSTANCE_NAME_HELP.contains("<your-name>-<project>"));
+        assert!(
+            MACHINE_TYPE_HELP.contains("type to filter, ↑↓ to move, Enter to choose"),
+            "{MACHINE_TYPE_HELP}"
+        );
+        assert!(
+            MACHINE_TYPE_HELP.contains("n2d types are not offered in every zone"),
+            "{MACHINE_TYPE_HELP}"
+        );
         assert!(ZONE_HELP.contains(DEFAULT_ZONE), "{ZONE_HELP}");
         assert!(ZONE_HELP.contains("Stanford"), "{ZONE_HELP}");
         assert!(

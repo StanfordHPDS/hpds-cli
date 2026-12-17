@@ -229,17 +229,30 @@ impl<'a> Gcloud<'a> {
         command
     }
 
-    /// Run gcloud with `args`, handing its stdout to `on_output` as it
-    /// arrives; stdin and stderr stay attached to the terminal.
+    /// Run gcloud with `args` with its output captured and no input, for a
+    /// command whose output is shown only when it fails. Returns its exit
+    /// status, so a caller can tell an interruption from a failure, with
+    /// the output.
+    pub(crate) fn run_captured(
+        &self,
+        args: &[&str],
+    ) -> anyhow::Result<(std::process::ExitStatus, CommandOutput)> {
+        let _ = args;
+        todo!()
+    }
+
+    /// Run gcloud with `args`, handing its stdout and stderr to `on_output`
+    /// as they arrive; stdin stays attached to the terminal.
     ///
     /// For a command the user watches while hpds reads its output too:
-    /// `on_output` gets every chunk in order, as soon as gcloud writes it,
-    /// and is expected to show it. Returns gcloud's exit status. A failure
-    /// to read the output stops the reading but still waits for gcloud.
+    /// `on_output` gets every chunk of each pipe in order, as soon as gcloud
+    /// writes it, and is expected to show it. Returns gcloud's exit status.
+    /// A failure to read the output stops the reading but still waits for
+    /// gcloud.
     pub(crate) fn run_watching(
         &self,
         args: &[&str],
-        mut on_output: impl FnMut(&[u8]),
+        mut on_output: impl FnMut(Pipe, &[u8]),
     ) -> anyhow::Result<std::process::ExitStatus> {
         let mut child = self
             .command(args)
@@ -252,7 +265,7 @@ impl<'a> Gcloud<'a> {
             loop {
                 match std::io::Read::read(&mut stdout, &mut buffer) {
                     Ok(0) => break,
-                    Ok(read) => on_output(buffer.get(..read).unwrap_or_default()),
+                    Ok(read) => on_output(Pipe::Stdout, buffer.get(..read).unwrap_or_default()),
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
@@ -360,6 +373,15 @@ impl<'a> Gcloud<'a> {
         listing::parse_instances(&output.stdout)
             .hint("update the Google Cloud CLI with `gcloud components update`, then retry")
     }
+}
+
+/// Which of a watched command's output pipes a chunk came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pipe {
+    /// Its standard output.
+    Stdout,
+    /// Its standard error.
+    Stderr,
 }
 
 /// The context for a gcloud with `args` that could not be started.
@@ -933,24 +955,97 @@ mod tests {
         assert!(status.success());
     }
 
+    /// What `run_watching` handed over, by pipe.
+    #[cfg(unix)]
+    fn watch(path: &std::path::Path) -> (std::process::ExitStatus, String, String) {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let status = Gcloud::new(program(path), &crate::install::SystemRunner)
+            .run_watching(&["compute", "ssh"], |pipe, chunk| match pipe {
+                Pipe::Stdout => stdout.extend_from_slice(chunk),
+                Pipe::Stderr => stderr.extend_from_slice(chunk),
+            })
+            .unwrap();
+        (
+            status,
+            String::from_utf8(stdout).unwrap(),
+            String::from_utf8(stderr).unwrap(),
+        )
+    }
+
     #[cfg(unix)]
     #[test]
-    fn run_watching_hands_over_stdout_and_keeps_the_exit_code() {
+    fn run_watching_hands_over_stdout_and_stderr_and_keeps_the_exit_code() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gcloud");
         crate::tools::test_support::write_executable_shim(
             &path,
-            "#!/bin/sh\nprintf 'step one... '\nprintf 'done\\n%s\\n' \"$*\"\nexit 7\n",
+            "#!/bin/sh\nprintf 'step one... '\necho 'Updating project ssh metadata...done.' >&2\n\
+             printf 'done\\n%s\\n' \"$*\"\necho 'E: boom' >&2\nexit 7\n",
         );
-        let mut seen = Vec::new();
-        let status = Gcloud::new(program(&path), &crate::install::SystemRunner)
-            .run_watching(&["compute", "ssh"], |chunk| seen.extend_from_slice(chunk))
-            .unwrap();
+        let (status, stdout, stderr) = watch(&path);
         assert_eq!(status.code(), Some(7));
-        assert_eq!(
-            String::from_utf8(seen).unwrap(),
-            "step one... done\ncompute ssh\n"
+        assert_eq!(stdout, "step one... done\ncompute ssh\n");
+        assert_eq!(stderr, "Updating project ssh metadata...done.\nE: boom\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_watching_drains_both_pipes_without_blocking_the_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gcloud");
+        // Far more than a pipe buffer on stderr before stdout says
+        // anything, then far more on stdout: a reader that waits on one
+        // pipe while the other fills would hang here.
+        crate::tools::test_support::write_executable_shim(
+            &path,
+            "#!/bin/sh\ni=0\nwhile [ $i -lt 4000 ]; do\n  echo 'stderr line of some length to fill the pipe' >&2\n  i=$((i + 1))\ndone\n\
+             i=0\nwhile [ $i -lt 4000 ]; do\n  echo 'stdout line of some length to fill the pipe'\n  i=$((i + 1))\ndone\nexit 0\n",
         );
+        let (status, stdout, stderr) = watch(&path);
+        assert!(status.success());
+        assert_eq!(stdout.lines().count(), 4000);
+        assert_eq!(stderr.lines().count(), 4000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_captured_keeps_the_output_and_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gcloud");
+        crate::tools::test_support::write_executable_shim(
+            &path,
+            "#!/bin/sh\nread answer || echo 'no input' >&2\necho 'Created [x].'\n\
+             echo 'ERROR: (gcloud.compute.instances.create) quota' >&2\nexit 2\n",
+        );
+        let (status, output) = Gcloud::new(program(&path), &crate::install::SystemRunner)
+            .run_captured(&["compute", "instances", "create"])
+            .unwrap();
+        assert_eq!(status.code(), Some(2));
+        assert!(!output.success);
+        assert_eq!(output.stdout, "Created [x].\n");
+        assert_eq!(
+            output.stderr,
+            "no input\nERROR: (gcloud.compute.instances.create) quota\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_captured_of_a_missing_program_is_an_error_with_a_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = Gcloud::new(
+            program(&dir.path().join("no-such-gcloud")),
+            &crate::install::SystemRunner,
+        )
+        .run_captured(&["compute", "instances", "create"])
+        .unwrap_err();
+        let out = render_error(&err, false);
+        assert!(
+            out.contains("gcloud compute instances create"),
+            "out was: {out}"
+        );
+        assert!(out.contains("hint:"), "out was: {out}");
     }
 
     #[cfg(unix)]
@@ -961,7 +1056,7 @@ mod tests {
             program(&dir.path().join("no-such-gcloud")),
             &crate::install::SystemRunner,
         )
-        .run_watching(&["compute", "ssh"], |_| {})
+        .run_watching(&["compute", "ssh"], |_, _| {})
         .unwrap_err();
         let out = render_error(&err, false);
         assert!(out.contains("gcloud compute ssh"), "out was: {out}");

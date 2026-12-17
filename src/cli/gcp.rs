@@ -719,7 +719,7 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
     let create_refs: Vec<&str> = create_args.iter().map(String::as_str).collect();
     let status = gcloud.run_interactive(&create_refs)?;
     if !status.success() {
-        return Err(create::create_failure(&new, status.code()));
+        return Err(create::create_failure(&new, status.code(), ""));
     }
     save_new_instance(&path, &nickname, &entry, replace_approved)?;
     ui::success(&format!(
@@ -735,9 +735,11 @@ fn setup(args: SetupArgs, verbose: bool) -> anyhow::Result<()> {
     let setup_args = remote::script_args(LabScript::Setup, &entry);
     let setup_refs: Vec<&str> = setup_args.iter().map(String::as_str).collect();
     let mut watch = RebootWatch::default();
-    let status = gcloud.run_watching(&setup_refs, |chunk| {
-        ui::passthrough(chunk);
-        watch.feed(chunk);
+    let status = gcloud.run_watching(&setup_refs, |pipe, chunk| {
+        if pipe == gcloud::Pipe::Stdout {
+            ui::passthrough(chunk);
+            watch.feed(chunk);
+        }
     })?;
     let nick = shell_word(&nickname);
     match create::setup_outcome(status.code(), watch.seen(), &nickname)? {
